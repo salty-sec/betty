@@ -112,6 +112,18 @@ impl ToolCall {
     pub fn args_broken(&self) -> bool {
         self.args.is_string()
     }
+
+    /// The arguments as they go back to a server: the model's own text, except when it isn't valid JSON (a call cut
+    /// off by the reply limit), when it is `{}`. Servers that turn the conversation into a prompt with a chat
+    /// template parse every call's arguments, and llama.cpp's server refuses the whole request (HTTP 500) when one
+    /// doesn't parse. The tool's result already tells the model what happened to the call.
+    pub fn args_to_send(&self) -> String {
+        if self.args_broken() {
+            "{}".to_string()
+        } else {
+            self.args_text()
+        }
+    }
 }
 
 /// Where a user message came from when the person didn't write it. Servers see these as ordinary user messages; Betty
@@ -242,7 +254,14 @@ impl Message {
             Message::User { .. } => self.user_text().len() + self.images().len() * IMAGE_CHARS,
             Message::Assistant {
                 text, thinking, calls, ..
-            } => text.len() + thinking.len() + calls.iter().map(|c| c.name.len() + c.args_text().len()).sum::<usize>(),
+            } => {
+                text.len()
+                    + thinking.len()
+                    + calls
+                        .iter()
+                        .map(|c| c.name.len() + c.args_to_send().len())
+                        .sum::<usize>()
+            }
             Message::Tool { output, images, .. } => output.len() + images.len() * IMAGE_CHARS,
         }
     }
@@ -265,6 +284,14 @@ mod tests {
     fn broken_arguments_are_kept_as_a_string() {
         let call = ToolCall::from_raw("1", "write", r#"{"path": "b.txt", "content": "unfinish"#);
         assert!(call.args_broken());
+    }
+
+    #[test]
+    fn broken_arguments_go_back_as_an_empty_object() {
+        let broken = ToolCall::from_raw("1", "write", r#"{"path": "b.txt", "content": "unfin"#);
+        assert_eq!(broken.args_to_send(), "{}");
+        let fine = ToolCall::from_raw("2", "write", r#"{"path":  "b.txt"}"#);
+        assert_eq!(fine.args_to_send(), r#"{"path":  "b.txt"}"#);
     }
 
     #[test]

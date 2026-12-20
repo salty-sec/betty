@@ -108,6 +108,9 @@ pub struct Agent {
     recount: bool,
     /// For each of the person's requests in the conversation: where it is, and the turn it started.
     requests: Vec<(usize, u32)>,
+    /// The turn in which compacting by itself last failed. It isn't tried again in that turn, so a model that can't
+    /// write a summary doesn't cost an extra call on every step.
+    compact_failed: Option<u32>,
 }
 
 /// What a rewind removed.
@@ -144,6 +147,7 @@ impl Agent {
             sent_len: 0,
             recount: false,
             requests: Vec::new(),
+            compact_failed: None,
         }
     }
 
@@ -658,8 +662,13 @@ impl Agent {
         }
         if let Some(at) = self.limits.compact_at
             && share(self.prompt_estimate()) >= at
+            && self.compact_failed != Some(self.turns)
         {
-            return self.compact_inner(cancel, None, true).await;
+            let result = self.compact_inner(cancel, None, true).await;
+            if !matches!(result, Ok(true)) {
+                self.compact_failed = Some(self.turns);
+            }
+            return result;
         }
         Ok(false)
     }

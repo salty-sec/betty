@@ -69,6 +69,8 @@ fn kinds(events: &[Event]) -> Vec<&'static str> {
             Event::EffortChanged { .. } => "effort_changed",
             Event::ModeChanged { .. } => "mode_changed",
             Event::Question { .. } => "question",
+            Event::ApprovalRequest { .. } => "approval_request",
+            Event::PlanReady { .. } => "plan_ready",
         })
         .collect()
 }

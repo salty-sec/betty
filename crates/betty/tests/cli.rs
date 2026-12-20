@@ -125,7 +125,7 @@ fn profiles_lists_the_built_in_ones() {
 fn ask_says_plainly_when_the_server_cant_be_reached() {
     // Nothing listens on port 9 here, so the connection is refused at once (after Betty's two retries).
     let out = betty()
-        .args(["ask", "--url", "http://127.0.0.1:9/v1", "hello"])
+        .args(["ask", "--no-log", "--url", "http://127.0.0.1:9/v1", "hello"])
         .output()
         .unwrap();
     assert!(!out.status.success());

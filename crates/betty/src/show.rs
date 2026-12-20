@@ -169,8 +169,8 @@ impl Sink for Terminal {
                 }
             }
             Event::ModeChanged { mode } => eprintln!("[mode: {}]", mode.replace('_', " ")),
-            // The terminal's questioner prints the question itself, with its options.
-            Event::Question { .. } => {}
+            // The terminal's prompts print questions, approval requests and plans themselves.
+            Event::Question { .. } | Event::ApprovalRequest { .. } | Event::PlanReady { .. } => {}
         }
     }
 }

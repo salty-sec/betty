@@ -1,8 +1,9 @@
 //! The `betty` command.
 //!
-//! - `betty ask` talks to a real model server through a model profile: one question, or a conversation when no
-//!   question is given. Betty has no tools of its own yet (they arrive in milestone 3), so this is a conversation
-//!   with the model through Betty's loop, with every call's costs shown.
+//! - `betty ask` works with a model through a model profile, with Betty's tools, the permission modes, the
+//!   sandbox, hooks, skills and MCP servers: one request, or a conversation when no request is given.
+//! - `betty mcp` serves Betty's own tools to another program over MCP.
+//! - `betty sandbox` checks the sandbox and says what it allows, or runs a command inside it.
 //! - `betty check` runs the conformance checks against a server and says which pass (see docs/models.md).
 //! - `betty profiles` lists the model profiles Betty can find.
 //! - `betty script FILE` runs the loop against a scripted model and scripted tools, so you can watch a whole turn
@@ -10,7 +11,9 @@
 //! - `betty prompt` prints the system prompt Betty would send from a folder, with its rough size in tokens.
 
 mod approve;
+mod front;
 mod models;
+mod session;
 mod show;
 
 use betty_core::{
@@ -31,21 +34,54 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Ask a model a question through a model profile, or talk with it when no question is given.
+    /// Work with a model on the current folder: one request, or a conversation when no request is given.
     Ask {
         #[command(flatten)]
         model: models::ModelArgs,
-        /// What to ask. Without it, Betty reads one message per line from standard input until it ends.
+        /// What to ask. Without it, Betty reads one request per line from standard input until it ends.
         question: Option<String>,
-        /// Print every event as one JSON object per line (the form an app reads), instead of text for people.
+        /// Speak JSON lines (the form an app reads and writes) instead of text for people. See docs/protocol.md.
         #[arg(long)]
         jsonl: bool,
-        /// Write a session log into this folder.
+        /// The permission mode to start in: default, accept_edits, plan or full_access.
+        #[arg(long, value_name = "MODE")]
+        mode: Option<String>,
+        /// Start in full access: no questions, and commands outside the sandbox. Deny rules still hold.
+        #[arg(long, conflicts_with = "mode")]
+        full_access: bool,
+        /// Say yes to every approval request without asking. Unlike full access, the sandbox stays on.
+        #[arg(long)]
+        yes: bool,
+        /// Run commands without the sandbox (they still ask first in the default mode).
+        #[arg(long)]
+        no_sandbox: bool,
+        /// No tools: just a conversation with the model.
+        #[arg(long)]
+        no_tools: bool,
+        /// Carry on a saved session: `last` (the newest one started in this folder), its id, or its log file.
+        #[arg(long, value_name = "SESSION")]
+        resume: Option<String>,
+        /// Keep session logs in this folder instead of ~/.local/share/betty/sessions.
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
+        /// Don't save this session.
+        #[arg(long)]
+        no_log: bool,
         /// A prompt folder to use instead of the built-in prompt.
         #[arg(long, value_name = "DIR")]
         prompt_dir: Option<PathBuf>,
+    },
+    /// Serve Betty's own tools to another program over MCP (standard input and output).
+    Mcp {
+        /// Run commands without the sandbox.
+        #[arg(long)]
+        no_sandbox: bool,
+    },
+    /// Check the sandbox and say what it allows; with a command after `--`, run it inside the sandbox.
+    Sandbox {
+        /// A command to run inside the sandbox, such as: betty sandbox -- touch /etc/x
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// Run the conformance checks against a model server and say which pass.
     Check {
@@ -123,18 +159,34 @@ async fn run(cli: Cli) -> ExitCode {
             model,
             question,
             jsonl,
+            mode,
+            full_access,
+            yes,
+            no_sandbox,
+            no_tools,
+            resume,
             log_dir,
+            no_log,
             prompt_dir,
         } => {
-            models::ask(models::AskArgs {
+            session::ask(session::AskArgs {
                 model,
                 question,
                 jsonl,
                 log_dir,
+                no_log,
                 prompt_dir,
+                mode,
+                full_access,
+                no_tools,
+                no_sandbox,
+                yes,
+                resume,
             })
             .await
         }
+        Command::Mcp { no_sandbox } => session::serve_mcp(no_sandbox).await,
+        Command::Sandbox { command } => session::sandbox(command).await,
         Command::Check {
             model,
             only,

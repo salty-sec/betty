@@ -136,7 +136,7 @@ pub fn input(req: &Request<'_>, vision: bool) -> Vec<Value> {
                 }
                 for c in calls {
                     out.push(
-                        json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": c.args_text()}),
+                        json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": c.args_to_send()}),
                     );
                 }
             }

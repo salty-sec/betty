@@ -133,7 +133,7 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
                             json!({
                                 "id": c.id,
                                 "type": "function",
-                                "function": {"name": c.name, "arguments": c.args_text()}
+                                "function": {"name": c.name, "arguments": c.args_to_send()}
                             })
                         })
                         .collect();

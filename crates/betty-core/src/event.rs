@@ -108,6 +108,21 @@ pub enum Event {
     EffortChanged { level: String },
     /// The permission mode changed: `default`, `accept_edits`, `plan` or `full_access`.
     ModeChanged { mode: String },
+    /// A person is being asked to approve a tool call, because the permission rules didn't settle it (sent by the
+    /// front end that asks). `approval_needed` comes first for every call that changes things, including the ones
+    /// the rules then allow; this one means someone is really being asked. `session` says what "allow for the rest
+    /// of the session" would allow.
+    ApprovalRequest {
+        id: String,
+        name: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+        why: String,
+        session: String,
+    },
+    /// In plan mode, the model's plan is ready and waits for the person's go-ahead (sent by the front end that asks).
+    PlanReady { id: String, plan: String },
     /// The model asked the person a question (sent by the front end that asks it, so an app can show a card).
     Question {
         id: String,
