@@ -5,6 +5,10 @@
 //! arrived), read the streamed events as they come, and hand back the whole reply with its timings. A reply whose
 //! stream ends before the server said it was finished is an error, not a short reply, so a dropped connection can't
 //! pass for a model that stopped talking.
+//!
+//! When the profile has a `[server]` table (see [`crate::server`]), the client also owns a [`ServerKeeper`]. A request
+//! that can't reach the server then waits for the keeper to bring it back (restarting a server Betty started, or
+//! waiting a little for one it didn't) and is sent again, still only when nothing of its reply had arrived.
 
 use crate::{
     chat::{self, ChatStream, clip, error_text},
@@ -12,6 +16,7 @@ use crate::{
     messages::{self, MessagesStream},
     profile::{Api, Profile, ProfileError},
     responses::{self, ResponsesStream},
+    server::{Notify, Recovery, ServerKeeper},
     sse::{SseEvent, SseParser},
 };
 use betty_core::{BoxFuture, Delta, Model, ModelError, Reply, Request};
@@ -45,6 +50,10 @@ pub struct CallOptions {
     pub trust_server_stop: bool,
 }
 
+/// How many times one request may wait for the server to come back. A request that makes the server crash every time
+/// (one too big for its memory, say) would otherwise restart it forever.
+const MAX_RECOVERIES: u32 = 2;
+
 /// The most a reply that isn't streamed (or an error's body) may hold before it is refused, so a server that never
 /// stops sending can't fill the memory.
 const MAX_WHOLE_REPLY: usize = 64 * 1024 * 1024;
@@ -59,6 +68,8 @@ pub struct Client {
     name: String,
     /// The effort level in use, which starts as the profile's `effort_level` and can be changed during a session.
     effort: std::sync::RwLock<String>,
+    /// Looks after the server, when the profile has an allowed `[server]` table.
+    server: Option<ServerKeeper>,
 }
 
 /// Written by hand so that the API key and the headers' values (which may hold a key too) never show up in a debug
@@ -73,6 +84,7 @@ impl std::fmt::Debug for Client {
             .field("model", &self.profile.model)
             .field("key", &self.key.as_ref().map(|_| "(hidden)"))
             .field("headers", &header_names)
+            .field("server", &self.server.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -110,6 +122,11 @@ impl Client {
             profile.base_url.clone()
         };
         let effort = std::sync::RwLock::new(profile.effort_level.clone());
+        let server = ServerKeeper::new(
+            &profile,
+            http.clone(),
+            auth_headers(profile.api, key.as_deref(), &headers),
+        );
         Ok(Client {
             profile,
             http,
@@ -117,11 +134,27 @@ impl Client {
             headers,
             name,
             effort,
+            server,
         })
     }
 
     pub fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// The keeper of the model server, when the profile has a `[server]` table that may run (see
+    /// [`Profile::server_allowed`]; [`Profile::server_blocked`] says why one was left out).
+    pub fn server(&self) -> Option<&ServerKeeper> {
+        self.server.as_ref()
+    }
+
+    /// Send the server keeper's messages ("the model server stopped; restarting it") to `notify`. Does nothing for a
+    /// profile without a server keeper.
+    pub fn with_notices(self, notify: Notify) -> Client {
+        if let Some(keeper) = &self.server {
+            keeper.set_notices(notify);
+        }
+        self
     }
 
     fn url(&self, path: &str) -> String {
@@ -296,10 +329,14 @@ impl Client {
         Ok(col.finish(req.tools))
     }
 
-    /// Send the request, trying again while the server can't be reached or is busy.
+    /// Send the request, trying again while the server can't be reached or is busy, and, when the server keeper looks
+    /// after this server, waiting for it to come back.
     async fn send(&self, path: &str, body: &Value) -> Result<reqwest::Response, ModelError> {
         let url = self.url(path);
         let mut attempt = 0;
+        let mut recoveries = 0;
+        // What the keeper said the person can do, when it had nothing to wait for; added to the final error.
+        let mut hint = String::new();
         loop {
             let rb = self
                 .with_auth(self.http.post(&url))
@@ -308,17 +345,42 @@ impl Client {
             // Nothing of the reply has arrived before the headers, so trying again can't repeat anything seen.
             let wait = match self.send_once(rb).await {
                 Err(e) => {
+                    let back = self
+                        .recover(&mut recoveries, false, &mut hint)
+                        .await
+                        .map_err(|why| ModelError::Unreachable(format!("{url}: {e}. {why}")))?;
+                    if back {
+                        attempt = 0;
+                        continue;
+                    }
                     if attempt >= self.profile.retries {
-                        return Err(ModelError::Unreachable(format!("{url}: {e}")));
+                        return Err(with_note(ModelError::Unreachable(format!("{url}: {e}")), &hint));
                     }
                     backoff(attempt)
                 }
-                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) if resp.status().is_success() => {
+                    if let Some(keeper) = &self.server {
+                        keeper.mark_seen();
+                    }
+                    return Ok(resp);
+                }
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     let busy = matches!(status, 429 | 502 | 503 | 504);
                     if !busy || attempt >= self.profile.retries {
                         let text = self.read_all(&mut resp).await.unwrap_or_default();
+                        // A server that is still loading its model answers 503 to everything; if the keeper can
+                        // wait for it to be ready, do that rather than fail.
+                        if status == 503 {
+                            let back = self
+                                .recover(&mut recoveries, true, &mut hint)
+                                .await
+                                .map_err(|why| with_note(server_error(status, &text), &why))?;
+                            if back {
+                                attempt = 0;
+                                continue;
+                            }
+                        }
                         return Err(server_error(status, &text));
                     }
                     resp.headers()
@@ -331,6 +393,39 @@ impl Client {
             };
             attempt += 1;
             tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// After a request couldn't reach the server (or, with `answered`, the server said 503, not ready): when the
+    /// keeper looks after it and it is down, wait for it to come back. `Ok(true)` means it is back and the request
+    /// should be sent again. `Ok(false)` means there was nothing to wait for (no keeper, the server looks fine, or
+    /// nobody has started it and Betty may not start it by itself, in which case `hint` says what the person can
+    /// do), so the usual retries go on. An error says why the server didn't come back, or that this request has
+    /// already waited [`MAX_RECOVERIES`] times.
+    async fn recover(&self, recoveries: &mut u32, answered: bool, hint: &mut String) -> Result<bool, String> {
+        let Some(keeper) = &self.server else {
+            return Ok(false);
+        };
+        if !keeper.looks_down().await {
+            return Ok(false);
+        }
+        if *recoveries >= MAX_RECOVERIES {
+            return Err(format!(
+                "The model server went away {MAX_RECOVERIES} times while this request was being sent, so it wasn't \
+                 sent again; the request itself may be what stops the server (one too large for its memory, for \
+                 example). Its log is {}.",
+                keeper.log_path().display()
+            ));
+        }
+        match keeper.recover(answered).await? {
+            Recovery::Back => {
+                *recoveries += 1;
+                Ok(true)
+            }
+            Recovery::Nothing(note) => {
+                *hint = note;
+                Ok(false)
+            }
         }
     }
 
@@ -488,6 +583,41 @@ pub(crate) fn expand_env(value: &str) -> Result<String, String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// An error with a sentence added saying what was tried about it (or the error as it is, for an empty note).
+fn with_note(e: ModelError, note: &str) -> ModelError {
+    if note.is_empty() {
+        return e;
+    }
+    match e {
+        ModelError::Server { status, message } => ModelError::Server {
+            status,
+            message: format!("{message}. {note}"),
+        },
+        ModelError::Unreachable(m) => ModelError::Unreachable(format!("{m}. {note}")),
+        ModelError::BadReply(m) => ModelError::BadReply(format!("{m}. {note}")),
+    }
+}
+
+/// The headers that authenticate a request to the server, for the server keeper's health checks.
+fn auth_headers(api: Api, key: Option<&str>, extra: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match api {
+        Api::Messages => {
+            out.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+            if let Some(key) = key {
+                out.push(("x-api-key".to_string(), key.to_string()));
+            }
+        }
+        Api::Chat | Api::Responses => {
+            if let Some(key) = key {
+                out.push(("authorization".to_string(), format!("Bearer {key}")));
+            }
+        }
+    }
+    out.extend(extra.iter().cloned());
+    out
 }
 
 /// 1, 2, 4 ... seconds, at most 8.

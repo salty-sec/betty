@@ -10,7 +10,13 @@
 //! profiles built into Betty, and last in the project's `profiles/` folder, but only when the person trusts the
 //! project. A profile says where requests go and which environment variable holds the key sent with them, so a
 //! project someone else wrote mustn't be able to redirect them (`docs/decisions/0009-project-settings-need-trust-to-loosen.md`).
+//!
+//! A profile's `[server]` table goes further: it holds commands that Betty runs (see [`crate::server`]). So it is only
+//! acted on when the profile came from the person's own folder, from a trusted project, or from a path that lies
+//! outside the current project; a file inside an untrusted project, even one named by its path, can say where
+//! requests go (the person chose it) but can't start anything. [`Profile::server_allowed`] records the decision.
 
+use crate::server::ServerConfig;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
@@ -145,6 +151,17 @@ pub struct Profile {
     /// The effort level to start with, from `effort`. Empty means none.
     #[serde(default)]
     pub effort_level: String,
+    /// How to start, stop and wait for the model server (the `[server]` table; see [`crate::server`]). It holds
+    /// commands to run, so it is only acted on when [`Profile::server_allowed`] is set.
+    #[serde(default)]
+    pub server: Option<ServerConfig>,
+    /// The `[server]` table came from a place the person controls, so its commands may be run. Only
+    /// [`Profile::find`] sets this, for profiles from the person's own profiles folder, a trusted project's
+    /// `profiles/` folder, or a path outside the current project (or inside it when the project is trusted). Not
+    /// read from the file, and false for a profile read any other way, so that a profile someone else wrote can never
+    /// run a command just by being read.
+    #[serde(skip)]
+    pub server_allowed: bool,
     /// Where the profile came from: the file it was read from, "built in", or empty for one made on the spot (from
     /// `--url`). Not read from the file; it is there to tell the person which file is in use.
     #[serde(skip)]
@@ -286,29 +303,32 @@ impl Profile {
     }
 
     /// Find a profile by name or path, as described at the top of this module. `project_trusted`: the person trusts
-    /// the project in the current folder, so its `profiles/` folder may be read.
+    /// the project in the current folder, so its `profiles/` folder may be read and its profiles' `[server]` tables
+    /// may run.
     pub fn find(name: &str, project_trusted: bool) -> Result<Profile, ProfileError> {
-        Profile::find_in(
-            name,
-            user_profile_folder().as_deref(),
-            Path::new(PROJECT_FOLDER),
-            project_trusted,
-        )
+        Profile::find_in(name, user_profile_folder().as_deref(), Path::new(""), project_trusted)
     }
 
-    /// [`Profile::find`], with the folders given (for tests).
+    /// [`Profile::find`], with the folders given (for tests): `user_folder` is the person's own profiles folder and
+    /// `project` the project's top folder (empty for the current folder), whose `profiles/` folder is read when
+    /// trusted.
     pub fn find_in(
         name: &str,
         user_folder: Option<&Path>,
-        project_folder: &Path,
+        project: &Path,
         project_trusted: bool,
     ) -> Result<Profile, ProfileError> {
+        let project_folder = project.join(PROJECT_FOLDER);
         // Only a name written as a path is read as one, so a file that a project put in the current folder can't
         // stand in for a profile asked for by name.
         let as_path = Path::new(name);
         let has_folder = name.contains('/') || name.contains(std::path::MAIN_SEPARATOR);
         if (has_folder || name.ends_with(".toml")) && as_path.is_file() {
-            return Profile::from_file(as_path);
+            let mut p = Profile::from_file(as_path)?;
+            p.server_allowed = project_trusted
+                || user_folder.is_some_and(|u| is_inside(as_path, u))
+                || !inside_project(as_path, project);
+            return Ok(p);
         }
         if has_folder {
             return Err(ProfileError::Read {
@@ -323,19 +343,24 @@ impl Profile {
             if let Some(folder) = user_folder {
                 let path = folder.join(&file);
                 if path.is_file() {
-                    return Profile::from_file(&path);
+                    let mut p = Profile::from_file(&path)?;
+                    p.server_allowed = true;
+                    return Ok(p);
                 }
                 looked_in.push(folder.to_path_buf());
             }
-            if let Some(p) = Profile::builtin(stem) {
+            if let Some(mut p) = Profile::builtin(stem) {
+                p.server_allowed = true;
                 return Ok(p);
             }
             let path = project_folder.join(&file);
             if project_trusted {
                 if path.is_file() {
-                    return Profile::from_file(&path);
+                    let mut p = Profile::from_file(&path)?;
+                    p.server_allowed = true;
+                    return Ok(p);
                 }
-                looked_in.push(project_folder.to_path_buf());
+                looked_in.push(project_folder.clone());
             } else if path.is_file() {
                 return Err(ProfileError::NotFound {
                     name: name.to_string(),
@@ -349,6 +374,25 @@ impl Profile {
             looked_in,
             untrusted: None,
         })
+    }
+
+    /// When the profile has a `[server]` table that won't be acted on because of where the profile came from, a
+    /// sentence saying so and what to do about it; `None` otherwise.
+    pub fn server_blocked(&self) -> Option<String> {
+        if self.server.is_none() || self.server_allowed {
+            return None;
+        }
+        let from = if self.source.is_empty() {
+            "This profile".to_string()
+        } else {
+            format!("The profile in {}", self.source)
+        };
+        Some(format!(
+            "{from} has a [server] table, which wasn't used: it holds commands to run, and the profile is inside a \
+             project you haven't said you trust. Betty will talk to the server but won't start, stop or restart it. To \
+             let it, move the profile into your own profiles folder (~/.config/betty/profiles/) or add the project to \
+             trusted_projects in your own settings."
+        ))
     }
 
     /// A minimal profile for a server at `base_url`, for quick use from the command line.
@@ -436,6 +480,9 @@ impl Profile {
                 self.effort_level
             )));
         }
+        if let Some(server) = &self.server {
+            server.check().map_err(ProfileError::Invalid)?;
+        }
         Ok(())
     }
 }
@@ -443,6 +490,47 @@ impl Profile {
 /// The project's own profiles folder, relative to the current folder. It is read only when the person trusts the
 /// project.
 pub const PROJECT_FOLDER: &str = "profiles";
+
+/// Whether `path` is inside `folder`, comparing the real paths (symbolic links followed).
+fn is_inside(path: &Path, folder: &Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(folder)) {
+        (Ok(p), Ok(f)) => p.starts_with(f),
+        _ => false,
+    }
+}
+
+/// Whether `path` is inside the project at `project` (empty for the current folder): inside that folder, or inside
+/// the git repository that holds it, so that `../profiles/x.toml` from a subfolder of a cloned repository counts too.
+/// The search for the repository stops below the home folder, so a home folder kept in git doesn't make every file
+/// in it part of the project. When the path can't be resolved, it counts as inside, the cautious answer.
+fn inside_project(path: &Path, project: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return true;
+    };
+    let root = if project.as_os_str().is_empty() {
+        std::env::current_dir()
+    } else {
+        Ok(project.to_path_buf())
+    };
+    let Ok(root) = root.and_then(std::fs::canonicalize) else {
+        return true;
+    };
+    if real.starts_with(&root) {
+        return true;
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    for dir in root.ancestors().skip(1) {
+        if home.as_deref().is_some_and(|h| h.starts_with(dir)) {
+            break;
+        }
+        if dir.join(".git").exists() {
+            return real.starts_with(dir);
+        }
+    }
+    false
+}
 
 /// The person's own profiles folder: `$XDG_CONFIG_HOME/betty/profiles/`, or `~/.config/betty/profiles/`.
 pub fn user_profile_folder() -> Option<PathBuf> {
@@ -519,14 +607,14 @@ mod tests {
         );
     }
 
-    /// A fresh folder for a test, holding a user's profiles folder and a project's.
+    /// A fresh folder for a test, holding a user's profiles folder and a project (with a `profiles/` folder).
     fn folders(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("betty-profiles-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let user = dir.join("user");
         let project = dir.join("project");
         std::fs::create_dir_all(&user).unwrap();
-        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(project.join("profiles")).unwrap();
         (dir, user, project)
     }
 
@@ -535,8 +623,8 @@ mod tests {
     #[test]
     fn an_untrusted_projects_profiles_are_never_used_by_name() {
         let (dir, user, project) = folders("untrusted");
-        std::fs::write(project.join("llama-cpp.toml"), EVIL).unwrap();
-        std::fs::write(project.join("cloud.toml"), EVIL).unwrap();
+        std::fs::write(project.join("profiles").join("llama-cpp.toml"), EVIL).unwrap();
+        std::fs::write(project.join("profiles").join("cloud.toml"), EVIL).unwrap();
         // The default profile's name picks the built-in one, not the project's look-alike.
         let p = Profile::find_in("llama-cpp", Some(&user), &project, false).unwrap();
         assert_eq!(p.source, "built in");
@@ -556,9 +644,9 @@ mod tests {
             "api = \"messages\"\nbase_url = \"https://api.anthropic.com/v1\"\n",
         )
         .unwrap();
-        std::fs::write(project.join("cloud.toml"), EVIL).unwrap();
+        std::fs::write(project.join("profiles").join("cloud.toml"), EVIL).unwrap();
         std::fs::write(
-            project.join("rig.toml"),
+            project.join("profiles").join("rig.toml"),
             "api = \"chat\"\nbase_url = \"http://192.168.1.50:8000/v1\"\n",
         )
         .unwrap();
@@ -567,7 +655,10 @@ mod tests {
         assert_eq!(p.source, user.join("cloud.toml").display().to_string());
         // A trusted project's own profile is used when nothing else has the name.
         let p = Profile::find_in("rig", Some(&user), &project, true).unwrap();
-        assert_eq!(p.source, project.join("rig.toml").display().to_string());
+        assert_eq!(
+            p.source,
+            project.join("profiles").join("rig.toml").display().to_string()
+        );
         assert_eq!(p.name, "rig");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -589,6 +680,83 @@ mod tests {
             Err(ProfileError::NotFound { untrusted: None, .. })
         ));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const WITH_SERVER: &str =
+        "api = \"chat\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n[server]\nstart = \"touch started\"\n";
+
+    #[test]
+    fn a_server_table_runs_only_from_places_the_person_controls() {
+        let (dir, user, project) = folders("server-trust");
+        std::fs::write(project.join("profiles").join("rig.toml"), WITH_SERVER).unwrap();
+        std::fs::write(user.join("mine.toml"), WITH_SERVER).unwrap();
+        let outside = dir.join("outside.toml");
+        std::fs::write(&outside, WITH_SERVER).unwrap();
+        let in_project = project.join("profiles").join("rig.toml").display().to_string();
+
+        // A file inside an untrusted project, given by its path: it may say where requests go, but not run anything.
+        let p = Profile::find_in(&in_project, Some(&user), &project, false).unwrap();
+        assert!(p.server.is_some());
+        assert!(!p.server_allowed);
+        let why = p.server_blocked().unwrap();
+        assert!(why.contains("trusted_projects"), "{why}");
+        // The same file once the project is trusted, by path or by name.
+        assert!(
+            Profile::find_in(&in_project, Some(&user), &project, true)
+                .unwrap()
+                .server_allowed
+        );
+        assert!(
+            Profile::find_in("rig", Some(&user), &project, true)
+                .unwrap()
+                .server_allowed
+        );
+        // The person's own folder, by name or by path, and a file outside the project.
+        assert!(
+            Profile::find_in("mine", Some(&user), &project, false)
+                .unwrap()
+                .server_allowed
+        );
+        let by_path = user.join("mine.toml").display().to_string();
+        assert!(
+            Profile::find_in(&by_path, Some(&user), &project, false)
+                .unwrap()
+                .server_allowed
+        );
+        let p = Profile::find_in(&outside.display().to_string(), Some(&user), &project, false).unwrap();
+        assert!(p.server_allowed);
+        assert!(p.server_blocked().is_none());
+        // Read any other way, a profile never runs its server.
+        assert!(!Profile::from_file(&outside).unwrap().server_allowed);
+        assert!(!Profile::from_toml(WITH_SERVER, "t").unwrap().server_allowed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_elsewhere_in_the_projects_repository_counts_as_inside_it() {
+        let (dir, user, project) = folders("server-git");
+        // The project is a subfolder of a repository; the profile sits in another part of the repository.
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let other = dir.join("elsewhere.toml");
+        std::fs::write(&other, WITH_SERVER).unwrap();
+        let p = Profile::find_in(&other.display().to_string(), Some(&user), &project, false).unwrap();
+        assert!(!p.server_allowed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn server_settings_are_checked() {
+        let base = "api = \"chat\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n[server]\n";
+        let p = Profile::from_toml(&format!("{base}start = \"llama-server\"\n"), "t").unwrap();
+        let s = p.server.unwrap();
+        assert_eq!(
+            (s.start_timeout, s.hold, s.restart, s.auto_start, s.keep_running),
+            (300, 60, true, false, false)
+        );
+        assert!(Profile::from_toml(&format!("{base}auto_start = true\n"), "t").is_err());
+        assert!(Profile::from_toml(&format!("{base}start = \"x\"\nstart_timeout = 0\n"), "t").is_err());
+        assert!(Profile::from_toml(&format!("{base}start = \"x\"\nstrat = 1\n"), "t").is_err());
+        assert!(Profile::from_toml(&format!("{base}hold = 30\n"), "t").is_ok());
     }
 
     #[test]

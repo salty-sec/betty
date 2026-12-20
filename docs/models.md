@@ -188,6 +188,140 @@ session starts; `/effort LEVEL` in `betty ask` changes it for the calls that fol
 
 Betty refuses a profile with a misspelt field name rather than silently ignoring it, so a typo shows up straight away.
 
+## Looking after the server: `[server]`
+
+Local model servers are long-running programs that someone has to start, that can take minutes to load a big model,
+and that sometimes crash (running out of memory is the usual way). A profile can carry a `[server]` table that tells
+Betty how to start the server, how to stop it and how to tell that it is ready. With one, Betty can:
+
+- start the server for you (`betty server start -p PROFILE`, or `/server start` in a session) and wait until it
+  answers, telling you how the wait goes;
+- stop it again (`betty server stop -p PROFILE`, `/server stop`);
+- say whether it is answering and who started it (`betty server status -p PROFILE`, `/server status`);
+- restart it if it crashes during a session, and hold your request while it comes back instead of failing it;
+- wait a while for a server it didn't start, if that server goes away (someone restarting it by hand, say);
+- stop the server it started when the session ends, unless you ask it to leave the server running.
+
+Here is a profile for Qwen 3 on llama.cpp's server, which Betty starts by itself at the start of a session:
+
+```toml
+api = "chat"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3"
+context = 32768
+
+[server]
+start = "exec llama-server -m ~/models/Qwen3-30B-A3B-Q4_K_M.gguf -c 32768 --jinja --port 8080"
+health = "/health"
+auto_start = true
+```
+
+And one for vLLM, which needs its own Python environment and takes a few minutes to load:
+
+```toml
+api = "chat"
+base_url = "http://127.0.0.1:8000/v1"
+model = "Qwen/Qwen3-32B"
+
+[server]
+dir = "~/vllm"
+start = ". .venv/bin/activate && exec vllm serve Qwen/Qwen3-32B --port 8000"
+start_timeout = 900
+env = { CUDA_VISIBLE_DEVICES = "0,1" }
+```
+
+Ollama's installer usually sets it up as a system service that is always running, and then it needs no `[server]`
+table at all (or one with only `hold`, so that requests wait while the service restarts). If you run Ollama yourself:
+
+```toml
+api = "chat"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3:8b"
+
+[server]
+start = "exec ollama serve"
+env = { OLLAMA_KEEP_ALIVE = "30m" }
+```
+
+The settings, all optional:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `start` | none | The command line that starts the server. It runs with `sh -c` in `dir`, so `~`, `$VARIABLES`, `&&` and `.` work. Without one, Betty can't start the server, and the table only says how to wait for it. |
+| `stop` | none | A command line that stops the server. Without one, Betty stops a server it started by sending SIGTERM to the server's process group, then SIGKILL after `stop_grace`. A server Betty didn't start can only be stopped with a `stop` command. |
+| `dir` | your home folder | The folder the commands run in. `~` stands for your home folder. |
+| `health` | see below | How to tell that the server is ready: a path on the server (`/health`), a path under `base_url` (`models`), a full URL, or `tcp`, which only checks that something accepts a connection. Ready means an HTTP 2xx answer. The profile's key goes with the check only when it is on the same server as `base_url`. |
+| `start_timeout` | 300 | Seconds to wait for the server to become ready after starting it. If it isn't ready by then, Betty stops the server it started, because a server that never became ready is only holding memory. |
+| `auto_start` | false | Start the server at the start of a session, or for the first request, when it isn't answering. Off by default: Betty starts a server only when you ask, unless the profile says otherwise. |
+| `restart` | true | Restart a server Betty started if it exits during a session. |
+| `hold` | 60 | Seconds to hold a request while a server Betty didn't start comes back, or finishes loading. 0 turns holding off. |
+| `stop_grace` | 10 | Seconds between asking the server to stop and killing it. |
+| `keep_running` | false | Leave a server Betty started running when the session ends, instead of stopping it. |
+| `log` | `~/.local/state/betty/servers/<profile>.log` | Where the server's output goes (`$XDG_STATE_HOME/betty/servers/` if you set that variable). A relative path is taken from `dir`. A log larger than 10 MB is moved to `<log>.1` the next time the server starts. |
+| `env` | none | Environment variables for the commands, on top of Betty's own, such as `{ CUDA_VISIBLE_DEVICES = "0" }`. |
+
+The default health check is `GET {base_url}/models` for the OpenAI APIs, which every engine above serves and which
+llama.cpp's server answers only once its model is loaded. For the Anthropic Messages API it is a connection to the
+server's port, because not every engine that speaks it lists its models. llama.cpp's server and vLLM also serve
+`/health`, which is the most exact check for them.
+
+**Write `start` so the server stays in the foreground.** Betty watches the process it started: when it exits, the
+server has stopped. Use `exec` in front of the server's command (so the server takes the shell's place and gets
+Betty's signals directly), and don't end the line with `&` or use a "daemon" option, because when the command exits
+Betty sweeps up anything it left in its process group. A command that hands the server to something else and exits
+with status 0, such as `systemctl start` or `docker start`, is understood: Betty keeps waiting for the server to
+answer, but since it isn't Betty's process any more, Betty won't restart it, and stops it only with a `stop` command.
+
+### What happens when the server goes away
+
+A request only waits for the server when it couldn't reach it at all, or the server answered "503, not ready" (what
+llama.cpp's server says while it loads), and never once any of the reply has arrived, so nothing you have seen is
+ever repeated.
+
+- **Betty started the server and it exited** (a crash, or the kernel ending it for want of memory). Betty says so,
+  starts it again, waits up to `start_timeout` for it to answer, and sends the request again. With `restart = false`
+  the request fails instead, saying how the server ended. If the server goes away twice while one request is being
+  sent, Betty stops trying, because the request itself may be what stops it (one too large for its memory).
+- **Betty started the server and it is running but not answering.** It may still be loading, or be busy; Betty
+  waits up to `start_timeout`.
+- **Betty didn't start the server** and it had been answering. Betty waits up to `hold` seconds for it to come back,
+  checking every quarter of a second, then fails the request with a note saying what to do. With `auto_start` and a
+  `start` command, it starts the server itself once `hold` runs out.
+- **The server is up but still loading** (it answers 503). Betty waits up to `hold` seconds for it to be ready.
+- **Nobody has started the server.** Without `auto_start`, Betty doesn't wait: the request fails (after the profile's
+  usual `retries`) with a note saying how to start it.
+- **You stopped the server** with `/server stop`. Betty doesn't wait for it or start it again by itself.
+
+Pressing Esc while a request waits stops the wait, but not a server that is starting: Betty still looks after it, and
+the next request waits for that same server rather than starting another.
+
+### Servers that outlive a session
+
+`betty server start` starts the server and leaves it running when the command exits. Betty keeps a record of it next
+to its log (`<log>.pid`, holding the process id and the moment the process started), so a later `betty server stop`
+or a session's `/server stop` can still stop it, and a session that finds it still loading waits for it rather than
+starting a second one. The record is checked against the running process before anything is signalled, so a stale
+record never stops someone else's program. The same goes for a server a session started with `keep_running = true`.
+This needs Linux; elsewhere, give the profile a `stop` command for such servers.
+
+### Who may run a `[server]` table
+
+A `[server]` table holds commands that Betty runs on your computer, so Betty acts on it only when the profile comes
+from a place you control:
+
+- your own profiles folder (`~/.config/betty/profiles/`);
+- a project you trust (its `profiles/` folder, or a profile file inside it given by its path);
+- a file outside the current project, given by its path (`--profile ~/models/qwen.toml`). "Inside the project" means
+  inside the current folder or inside the git repository that holds it.
+
+A profile file inside a project you haven't said you trust can still be used by giving its path (it can say where
+requests go, because you chose the file), but its `[server]` table is ignored: Betty talks to the server but never
+starts, stops or restarts it, and says so when the session starts. Otherwise a repository you cloned could ship a
+profile whose `start` runs anything at all the moment you used it. To let such a table run, move the profile into
+your own profiles folder, or add the project to `trusted_projects` in your own `settings.toml`. The profiles built
+into Betty have no `[server]` table. Which profile is used is only ever decided by you (`--profile`), never by a
+project's settings.
+
 ## Trying a model
 
 `betty ask` sends a question through Betty's loop and prints the answer, with each model call's token counts and
