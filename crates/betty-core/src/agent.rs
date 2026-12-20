@@ -565,6 +565,17 @@ impl Agent {
             return CallOutcome::Finished(ToolOutput::err(text));
         }
 
+        // A refusal that holds whatever the call is (a deny rule) applies to the tools that only look, too.
+        if let Some(why) = self.approver.refuses(call) {
+            let why = why.trim();
+            let text = if why.is_empty() {
+                "It isn't allowed, so it didn't run.".to_string()
+            } else {
+                format!("It isn't allowed, so it didn't run. The reason given: {why}")
+            };
+            return CallOutcome::Finished(ToolOutput::err(text));
+        }
+
         if tool.changes_things() {
             self.sink.emit(Event::ApprovalNeeded {
                 id: call.id.clone(),

@@ -6,9 +6,10 @@
 //!
 //! A project's settings come with the project, which may be someone else's code. So the parts that would loosen
 //! what Betty may do (allow rules, hooks and MCP servers, which run programs, turning the sandbox off or the network
-//! on, and full access) are only taken from a project the person has said they trust, by listing it under
-//! `trusted_projects` in their own settings. The parts that make Betty stricter (ask and deny rules, plan mode) are
-//! always taken. Whatever is left out is named in a notice, with how to trust the project.
+//! on, and a mode looser than the person's own) are only taken from a project the person has said they trust, by
+//! listing it under `trusted_projects` in their own settings. The parts that make Betty stricter (ask and deny rules,
+//! and a mode that lets through no more than the person's own, in the order plan, default, accept_edits,
+//! full_access) are always taken. Whatever is left out is named in a notice, with how to trust the project.
 
 use crate::{
     paths,
@@ -40,7 +41,8 @@ pub struct PermissionSettings {
     pub allow: Vec<String>,
     pub ask: Vec<String>,
     pub deny: Vec<String>,
-    /// "allow" (the default): commands that run inside the sandbox don't ask. "ask": every command asks.
+    /// "allow" (the default): commands that run inside the sandbox don't ask. "ask": every command asks, even one
+    /// that only looks; an allow rule still allows.
     pub sandboxed_commands: Option<String>,
 }
 
@@ -103,12 +105,10 @@ pub struct McpServerDef {
     pub disabled: bool,
 }
 
-/// Where the settings files are.
+/// Where the settings files are. The user's is in the configuration folder ([`paths::config_dir`]), the same one
+/// the user's skills are looked for in.
 pub fn user_settings_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| paths::home().map(|h| h.join(".config")))
-        .map(|c| c.join("betty/settings.toml"))
+    paths::config_dir().map(|c| c.join("betty/settings.toml"))
 }
 
 pub fn project_settings_path(project: &Path) -> PathBuf {
@@ -158,11 +158,14 @@ pub fn load_from(user_file: Option<&Path>, project_file: &Path, project: &Path) 
         if proj.context != ContextSettings::default() {
             merged.context = proj.context.clone();
         }
+        // A project's mode tightens when it lets through no more than the person's own (plan < default <
+        // accept_edits < full_access); a mode Betty can't read counts as loosening, because it would start in the
+        // default mode, which may be looser than the person's.
+        let user_mode = user.mode.as_deref().and_then(Mode::parse).unwrap_or(Mode::Default);
         let loosens_mode = proj
             .mode
             .as_deref()
-            .and_then(Mode::parse)
-            .is_some_and(|m| m == Mode::FullAccess || m == Mode::AcceptEdits);
+            .is_some_and(|m| Mode::parse(m).is_none_or(|m| m.looseness() > user_mode.looseness()));
         if trusted {
             merged.permissions.allow.extend(proj.permissions.allow.iter().cloned());
             if proj.permissions.sandboxed_commands.is_some() {
@@ -342,6 +345,37 @@ mod tests {
         assert!(l.settings.mcp.servers.contains_key("files"));
         assert!(l.notices.is_empty(), "{:?}", l.notices);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_untrusted_project_takes_only_a_mode_no_looser_than_the_users() {
+        let cases = [
+            // (the user's mode, the project's mode, the mode that results, left out)
+            (Some("plan"), "default", Some("plan"), true),
+            (Some("plan"), "accept_edits", Some("plan"), true),
+            (Some("plan"), "sideways", Some("plan"), true),
+            (None, "plan", Some("plan"), false),
+            (Some("accept_edits"), "default", Some("default"), false),
+            (Some("default"), "default", Some("default"), false),
+            (None, "accept_edits", None, true),
+            (None, "full_access", None, true),
+        ];
+        for (i, (user_mode, project_mode, want, left_out)) in cases.into_iter().enumerate() {
+            let dir = temp(&format!("modes-{i}"));
+            let user = dir.join("user.toml");
+            let user_text = user_mode.map(|m| format!("mode = {m:?}\n")).unwrap_or_default();
+            std::fs::write(&user, user_text).unwrap();
+            std::fs::write(dir.join(".betty/settings.toml"), format!("mode = {project_mode:?}\n")).unwrap();
+            let l = load_from(Some(&user), &dir.join(".betty/settings.toml"), &dir);
+            assert_eq!(l.settings.mode.as_deref(), want, "{user_mode:?} and {project_mode:?}");
+            assert_eq!(
+                l.notices.iter().any(|n| n.contains("its mode")),
+                left_out,
+                "{user_mode:?} and {project_mode:?}: {:?}",
+                l.notices
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
