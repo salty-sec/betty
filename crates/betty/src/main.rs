@@ -99,9 +99,26 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match Cli::parse().command {
+fn main() -> ExitCode {
+    // The sandbox helper runs before anything else, and before any threads start: making a namespace of its own
+    // only works in a process with a single thread. It is how Betty runs a command inside the sandbox, not a
+    // command for people, so it isn't in --help.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("sandbox-exec") {
+        return ExitCode::from(betty_tools::sandbox::helper_main(&args[2..]).clamp(0, 255) as u8);
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("betty: couldn't start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(run(Cli::parse()))
+}
+
+async fn run(cli: Cli) -> ExitCode {
+    match cli.command {
         Command::Ask {
             model,
             question,

@@ -25,6 +25,14 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 # The HTTP client for model servers. rustls instead of the system's OpenSSL, so building Betty needs no C library
 # headers; the root certificates for cloud APIs come built in (webpki-roots).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+betty-tools = { path = "crates/betty-tools" }
+betty-mcp = { path = "crates/betty-mcp" }
+# Walking a project's files the way git sees them (.gitignore respected), and matching glob patterns.
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+# Pictures travel as base64.
+base64 = "0.22"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

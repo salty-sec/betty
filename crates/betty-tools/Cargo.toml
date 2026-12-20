@@ -1,0 +1,38 @@
+[package]
+name = "betty-tools"
+description = "Betty's own tools (commands, files, search, todos, questions, skills, plan mode), the permission modes and rules, the sandbox, hooks and settings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+betty-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ignore.workspace = true
+globset.workspace = true
+regex.workspace = true
+base64.workspace = true
+tokio = { workspace = true, features = ["process", "fs", "io-util", "time", "sync", "rt", "macros"] }
+
+# The sandbox uses the kernel's own features, so these are only for Linux: Landlock (which files a command may
+# write, and on newer kernels which ports it may reach), seccomp (which system calls it may make), and namespaces
+# (a network of its own, with nothing in it).
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
+nix = { version = "0.30", features = ["sched", "signal", "process", "user"] }
+libc = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal", "process"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
+
+[lints]
+workspace = true
