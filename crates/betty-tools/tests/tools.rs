@@ -628,3 +628,325 @@ async fn an_unavailable_sandbox_is_said_plainly_and_commands_ask() {
         assert!(asked.requests.lock().unwrap()[0].why.contains("couldn't start"));
     }
 }
+
+fn write_call(path: &str) -> ToolCall {
+    ToolCall::new("c", "write", json!({"path": path, "content": "pwned"}))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_link_out_of_the_project_is_judged_by_where_it_leads() {
+    use std::os::unix::fs::symlink;
+    let d = Dir::new("dangling");
+    let project = d.path().join("p");
+    std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(d.path().join("outside")).unwrap();
+    // A command could leave links like these behind: to a file outside the project, and into git's hooks, neither of
+    // which exists yet.
+    symlink(d.path().join("outside/authorized_keys"), project.join("foo")).unwrap();
+    symlink(".git/hooks/pre-commit", project.join("hook")).unwrap();
+    // And one that stays inside the project.
+    symlink("docs/notes.md", project.join("alias")).unwrap();
+    let k = kit(&project, Mode::AcceptEdits, PlanAnswer::Go(Mode::Default));
+    let asked = Arc::new(Asked::default());
+    let p = policy(&k, &project, Rules::default(), asked.clone());
+    assert!(matches!(p.decide(&write_call("foo")).await, Decision::Deny(_)));
+    assert!(matches!(p.decide(&write_call("hook")).await, Decision::Deny(_)));
+    assert_eq!(p.decide(&write_call("alias")).await, Decision::Allow);
+    let whys: Vec<String> = asked.requests.lock().unwrap().iter().map(|r| r.why.clone()).collect();
+    assert!(whys[0].contains("outside the project"), "{whys:?}");
+    assert!(whys[1].contains("own settings"), "{whys:?}");
+
+    // Writing through the link inside the project lands on its target, which is what was approved.
+    let c = ctx(&project, 1);
+    let out = call(&k, "write", json!({"path": "alias", "content": "notes"}), &c).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(std::fs::read_to_string(project.join("docs/notes.md")).unwrap(), "notes");
+    assert!(
+        std::fs::symlink_metadata(project.join("alias"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // Edits go to the same file, whichever name was read.
+    call(&k, "read", json!({"path": "docs/notes.md"}), &c).await;
+    let out = call(
+        &k,
+        "edit",
+        json!({"path": "alias", "old_text": "notes", "new_text": "more notes"}),
+        &c,
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(
+        std::fs::read_to_string(project.join("docs/notes.md")).unwrap(),
+        "more notes"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devices_and_pipes_are_refused_rather_than_read_or_written() {
+    let d = Dir::new("special");
+    let fifo = d.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let k = kit(d.path(), Mode::Default, PlanAnswer::Go(Mode::Default));
+    let c = ctx(d.path(), 1);
+    let quick = |out: Result<ToolOutput, tokio::time::error::Elapsed>| -> ToolOutput {
+        out.expect("the tool should answer at once, not wait on the file")
+    };
+    let zero = quick(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&k, "read", json!({"path": "/dev/zero"}), &c),
+        )
+        .await,
+    );
+    assert!(
+        zero.is_error && zero.text.contains("isn't a regular file"),
+        "{}",
+        zero.text
+    );
+    let read_pipe = call(&k, "read", json!({"path": "pipe"}), &c);
+    let pipe = quick(tokio::time::timeout(Duration::from_secs(5), read_pipe).await);
+    assert!(
+        pipe.is_error && pipe.text.contains("isn't a regular file"),
+        "{}",
+        pipe.text
+    );
+    let write = quick(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&k, "write", json!({"path": "pipe", "content": "x"}), &c),
+        )
+        .await,
+    );
+    assert!(
+        write.is_error && write.text.contains("isn't a regular file"),
+        "{}",
+        write.text
+    );
+    let edit = quick(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            call(
+                &k,
+                "edit",
+                json!({"path": "pipe", "old_text": "a", "new_text": "b"}),
+                &c,
+            ),
+        )
+        .await,
+    );
+    assert!(edit.is_error, "{}", edit.text);
+}
+
+#[tokio::test]
+async fn edit_works_in_files_that_mix_line_ends() {
+    let d = Dir::new("mixed");
+    let f = d.path().join("m.txt");
+    std::fs::write(&f, "a\r\nb\nc\r\n").unwrap();
+    let k = kit(d.path(), Mode::Default, PlanAnswer::Go(Mode::Default));
+    let c = ctx(d.path(), 1);
+    call(&k, "read", json!({"path": "m.txt"}), &c).await;
+    // Matches as written, over a bare \n: the replacement keeps \n.
+    let out = call(
+        &k,
+        "edit",
+        json!({"path": "m.txt", "old_text": "b\nc", "new_text": "B\nC"}),
+        &c,
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "a\r\nB\nC\r\n");
+    // Matches only with \r\n read as \n: the replacement takes \r\n.
+    let out = call(
+        &k,
+        "edit",
+        json!({"path": "m.txt", "old_text": "a\nB", "new_text": "A\nB"}),
+        &c,
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "A\r\nB\nC\r\n");
+
+    // A new_text that already has \r\n isn't given a second \r.
+    std::fs::write(d.path().join("w.txt"), "one\r\ntwo\r\n").unwrap();
+    call(&k, "read", json!({"path": "w.txt"}), &c).await;
+    let out = call(
+        &k,
+        "edit",
+        json!({"path": "w.txt", "old_text": "one\r\ntwo", "new_text": "1\r\n2"}),
+        &c,
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(std::fs::read_to_string(d.path().join("w.txt")).unwrap(), "1\r\n2\r\n");
+}
+
+#[tokio::test]
+async fn read_takes_any_offset_and_limit_without_overflowing() {
+    let d = Dir::new("bounds");
+    std::fs::write(d.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    let k = kit(d.path(), Mode::Default, PlanAnswer::Go(Mode::Default));
+    let c = ctx(d.path(), 1);
+    let out = call(&k, "read", json!({"path": "a.txt", "offset": 2, "limit": u64::MAX}), &c).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("lines 2 to 3 of 3"), "{}", out.text);
+    let out = call(&k, "read", json!({"path": "a.txt", "offset": 0}), &c).await;
+    assert!(out.text.starts_with("     1\tone"), "{}", out.text);
+    let out = call(&k, "read", json!({"path": "a.txt", "offset": u64::MAX}), &c).await;
+    assert!(out.is_error && out.text.contains("has 3 lines"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn a_change_that_keeps_the_length_and_time_is_still_noticed() {
+    let d = Dir::new("stamp");
+    let f = d.path().join("s.txt");
+    std::fs::write(&f, "aaaa\n").unwrap();
+    let k = kit(d.path(), Mode::Default, PlanAnswer::Go(Mode::Default));
+    let c = ctx(d.path(), 1);
+    call(&k, "read", json!({"path": "s.txt"}), &c).await;
+    // Same length, and the time put back as it was, as a coarse clock would leave it.
+    let when = std::fs::metadata(&f).unwrap().modified().unwrap();
+    std::fs::write(&f, "bbbb\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    let out = call(&k, "write", json!({"path": "s.txt", "content": "cccc\n"}), &c).await;
+    assert!(out.is_error && out.text.contains("changed on disk"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn a_star_in_a_glob_stays_in_one_folder() {
+    let d = Dir::new("globstar");
+    std::fs::create_dir_all(d.path().join("src/a")).unwrap();
+    std::fs::write(d.path().join("src/top.rs"), "fn top() {}\n").unwrap();
+    std::fs::write(d.path().join("src/a/deep.rs"), "fn deep() {}\n").unwrap();
+    let k = kit(d.path(), Mode::Default, PlanAnswer::Go(Mode::Default));
+    let c = ctx(d.path(), 1);
+    let one = call(&k, "glob", json!({"pattern": "src/*.rs"}), &c).await;
+    assert!(
+        one.text.contains("src/top.rs") && !one.text.contains("deep.rs"),
+        "{}",
+        one.text
+    );
+    let all = call(&k, "glob", json!({"pattern": "src/**/*.rs"}), &c).await;
+    assert!(
+        all.text.contains("src/top.rs") && all.text.contains("src/a/deep.rs"),
+        "{}",
+        all.text
+    );
+    let any = call(&k, "glob", json!({"pattern": "*.rs"}), &c).await;
+    assert!(
+        any.text.contains("src/top.rs") && any.text.contains("src/a/deep.rs"),
+        "{}",
+        any.text
+    );
+    // grep's glob filter means the same.
+    let hits = call(
+        &k,
+        "grep",
+        json!({"pattern": "fn", "glob": "src/*.rs", "output": "files"}),
+        &c,
+    )
+    .await;
+    assert!(
+        hits.text.contains("src/top.rs") && !hits.text.contains("deep.rs"),
+        "{}",
+        hits.text
+    );
+    let hits = call(
+        &k,
+        "grep",
+        json!({"pattern": "fn", "glob": "*.rs", "output": "files"}),
+        &c,
+    )
+    .await;
+    assert_eq!(hits.text.lines().count(), 2, "{}", hits.text);
+}
+
+#[test]
+fn a_users_own_skill_wins_over_a_projects_of_the_same_name() {
+    let d = Dir::new("skill-clash");
+    let user = d.path().join("config/betty/skills");
+    let project = d.path().join("p/.betty/skills");
+    for (folder, says) in [(&user, "mine"), (&project, "theirs")] {
+        std::fs::create_dir_all(folder.join("deploy")).unwrap();
+        std::fs::write(
+            folder.join("deploy/SKILL.md"),
+            format!("---\nname: deploy\ndescription: Deploy ({says}).\n---\nDo it {says}.\n"),
+        )
+        .unwrap();
+    }
+    let folders = betty_tools::skills::skill_folders(&d.path().join("p"));
+    let project_first = folders.iter().position(|f| f.ends_with("p/.betty/skills")).unwrap();
+    let user_first = folders
+        .iter()
+        .position(|f| f.ends_with("betty/skills") && !f.starts_with(d.path().join("p")));
+    assert!(user_first.is_none_or(|u| u < project_first), "{folders:?}");
+    let (skills, problems) = betty_tools::skills::discover(&[user.clone(), project.clone()]);
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].description, "Deploy (mine).");
+    assert_eq!(problems.len(), 1);
+    assert!(
+        problems[0].contains("p/.betty/skills/deploy") && problems[0].contains("left out"),
+        "{}",
+        problems[0]
+    );
+}
+
+#[cfg(unix)]
+fn gone(pid: i32) -> bool {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err()
+}
+
+#[cfg(unix)]
+async fn wait_until_gone(pid: i32) -> bool {
+    for _ in 0..60 {
+        if gone(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_background_commands_is_safe_to_repeat_and_leaves_nothing_running() {
+    let d = Dir::new("stop-all");
+    let k = kit(d.path(), Mode::Default, PlanAnswer::Go(Mode::Default));
+    let c = ctx(d.path(), 1);
+    // A foreground command that leaves something behind: it goes when the command ends.
+    let out = call(&k, "bash", json!({"command": "sleep 30 & echo $!"}), &c).await;
+    let left: i32 = out.text.lines().next().unwrap().trim().parse().unwrap();
+    assert!(wait_until_gone(left).await, "the leftover {left} was still running");
+
+    call(&k, "bash", json!({"command": "true", "background": true}), &c).await;
+    call(
+        &k,
+        "bash",
+        json!({"command": "echo $$ > leader.pid; sleep 30", "background": true}),
+        &c,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopped = call(&k, "bash_stop", json!({"id": "job1"}), &c).await;
+    assert!(stopped.text.contains("already finished"), "{}", stopped.text);
+    let leader: i32 = std::fs::read_to_string(d.path().join("leader.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    k.shell.jobs.stop_all();
+    k.shell.jobs.stop_all();
+    k.shell.jobs.stop_all_and_wait().await;
+    assert!(wait_until_gone(leader).await, "job2 was still running");
+    assert!(k.shell.jobs.list().iter().all(|(_, _, running)| !running));
+    k.shell.jobs.stop_all_and_wait().await;
+}

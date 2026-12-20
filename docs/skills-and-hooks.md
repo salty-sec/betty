@@ -26,12 +26,18 @@ say what the skill does and when to use it. A skill with no description is left 
 in the folder (templates, examples, scripts) can be referred to by name; when a skill is loaded, the model is told
 the folder's path and the files in it.
 
-Betty looks for skills in these folders, and a skill found earlier in the list wins over one of the same name later:
+Betty looks for skills in these folders, and a skill found earlier in the list wins over one of the same name later
+(names are compared without regard to case):
 
-1. `.betty/skills/` in the project;
-2. `.claude/skills/` in the project;
-3. `~/.config/betty/skills/` (or `$XDG_CONFIG_HOME/betty/skills/`);
-4. `~/.claude/skills/`.
+1. `~/.config/betty/skills/` (or `$XDG_CONFIG_HOME/betty/skills/`, when that is an absolute path; a relative one is
+   ignored);
+2. `~/.claude/skills/`;
+3. `.betty/skills/` in the project;
+4. `.claude/skills/` in the project.
+
+Your own skills come first on purpose. A skill is instructions the model follows, so a repository you clone mustn't be
+able to replace a skill you rely on with its own under the same name. When a project's skill is left out this way,
+Betty tells you which one and why.
 
 Only each skill's name and description go into the opening prompt, inside the description of the `skill` tool. The
 model loads a skill's instructions by calling that tool. The lab found that skills only work this way: instructions
@@ -95,8 +101,13 @@ What the exit code means follows Claude Code, so hooks written for one work with
   what the hook printed on standard error (or standard output, if it printed nothing on standard error).
 - **anything else**: the hook went wrong. You are told; the turn carries on as if the hook weren't there.
 
-A hook has 60 seconds unless `timeout` (in seconds) says otherwise. Hooks can send the model back to work at most
-three times in one turn, so two hooks that disagree can't keep a turn going forever.
+A hook has 60 seconds unless `timeout` (in seconds) says otherwise. The time covers everything: handing over the input,
+reading what the hook prints, and waiting for it to end, so a hook that never reads its input or prints a lot first
+can't hold the turn up past it. A hook still running at the limit is killed with everything it started (each hook runs
+in a process group of its own). Only the first 64 KB of what a hook prints on each of standard output and standard
+error is kept; the rest is read and dropped. Something a hook leaves running in the background after it has finished
+is left alone, but Betty doesn't wait more than a second for it to let go of the hook's output. Hooks can send the
+model back to work at most three times in one turn, so two hooks that disagree can't keep a turn going forever.
 
 Hooks run outside the sandbox, with your own access, because they are your programs. For the same reason, a
 project's own hooks only run when you trust the project (see `settings.md`).

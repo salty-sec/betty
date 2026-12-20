@@ -10,10 +10,16 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::Notify,
+};
 
 /// How long a foreground command may run when no limit is given.
 const DEFAULT_TIMEOUT: u64 = 120;
@@ -44,42 +50,170 @@ impl Output {
     }
 }
 
-/// Kills a command's whole process group when dropped, so a command stopped partway leaves nothing running.
-struct GroupGuard {
-    pgid: Option<u32>,
+/// How long a command asked to stop gets to finish cleanly before it is killed.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// The two signals Betty sends a command's group.
+#[derive(Clone, Copy, Debug)]
+enum Sig {
+    /// Asks it to finish (SIGTERM).
+    Term,
+    /// Ends it at once (SIGKILL).
+    Kill,
 }
 
-impl GroupGuard {
-    fn kill(&mut self) {
-        if let Some(pgid) = self.pgid.take() {
-            kill_group(pgid);
+/// A command's process group, for as long as signalling it is safe.
+///
+/// Each command starts a group of its own (`process_group(0)`), whose id is the process id of its first process,
+/// the leader. A group id is just a number, and the system gives numbers out again once nothing uses them, so a
+/// signal sent to a group that has gone could reach a stranger's processes. The rules this follows:
+///
+/// - **While the leader hasn't been reaped, signalling is safe.** A process keeps its id until it has been waited
+///   for, even after it has exited, so no one else can have it, and no new group can take it.
+/// - **When the leader has been reaped, what it left running is killed straight away, once, and the group is never
+///   signalled again.** Any member still running keeps the group's id in use, so the signal reaches only them; if
+///   none is left, nothing gets it. The only gap is the moment between the reap and the signal, and the id can only
+///   be reused in that moment if the system has gone through every other process id and the new process has made
+///   itself a group leader, which in practice doesn't happen. Waiting longer (a grace period for the leftovers)
+///   would widen that gap to the whole wait, so leftovers are killed outright.
+/// - Asking a command to stop sends SIGTERM, gives it [`GRACE`] to finish, and sends SIGKILL only if the leader is
+///   still unreaped then (so still safe), or right after the reap, as above.
+#[derive(Debug)]
+struct Group {
+    /// None where there are no process groups, or the id couldn't be known.
+    pgid: Option<u32>,
+    /// The leader hasn't been reaped and nothing has said to forget the group.
+    live: AtomicBool,
+}
+
+impl Group {
+    fn new(pgid: Option<u32>) -> Arc<Group> {
+        Arc::new(Group {
+            pgid,
+            live: AtomicBool::new(pgid.is_some()),
+        })
+    }
+
+    /// Signal the group, if it is still safe to.
+    fn signal(&self, sig: Sig) {
+        if self.live.load(Ordering::SeqCst)
+            && let Some(pgid) = self.pgid
+        {
+            send(pgid, sig);
         }
     }
-    fn disarm(&mut self) {
-        self.pgid = None;
-    }
-}
 
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        self.kill();
+    /// The leader has just been reaped: kill whatever it left running, now, and never signal the group again.
+    fn leader_reaped(&self) {
+        if self.live.swap(false, Ordering::SeqCst)
+            && let Some(pgid) = self.pgid
+        {
+            send(pgid, Sig::Kill);
+        }
+    }
+
+    /// Never signal the group again (its leader is being handed to someone else to reap).
+    fn forget(&self) {
+        self.live.store(false, Ordering::SeqCst);
     }
 }
 
 #[cfg(unix)]
-fn kill_group(pgid: u32) {
+fn send(pgid: u32, sig: Sig) {
     use nix::{sys::signal, unistd::Pid};
-    let pid = Pid::from_raw(pgid as i32);
-    let _ = signal::killpg(pid, signal::Signal::SIGTERM);
-    // Give it a moment to finish cleanly, then make sure.
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = signal::killpg(pid, signal::Signal::SIGKILL);
-    });
+    let sig = match sig {
+        Sig::Term => signal::Signal::SIGTERM,
+        Sig::Kill => signal::Signal::SIGKILL,
+    };
+    let _ = signal::killpg(Pid::from_raw(pgid as i32), sig);
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pgid: u32) {}
+fn send(_pgid: u32, _sig: Sig) {}
+
+/// A command that has been started: its leader, until reaped, and its group. Dropping it (the call was cancelled, the
+/// session is ending) stops the group.
+struct Running {
+    child: Option<tokio::process::Child>,
+    group: Arc<Group>,
+    /// Set on the copy that finishes a stop in the background, so dropping that one doesn't start another.
+    detached: bool,
+}
+
+impl Running {
+    fn new(child: tokio::process::Child) -> Running {
+        Running {
+            group: Group::new(child.id()),
+            child: Some(child),
+            detached: false,
+        }
+    }
+
+    /// Wait for the leader to finish. Once it has, it has been reaped and anything it left running has been killed.
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(std::io::Error::other("the command has already been waited for"));
+        };
+        let status = child.wait().await;
+        if status.is_ok() {
+            self.child = None;
+            self.group.leader_reaped();
+        }
+        status
+    }
+
+    /// Stop the command and everything it started: SIGTERM, a moment to finish cleanly, then SIGKILL. None if it had
+    /// already been waited for.
+    async fn stop(&mut self) -> Option<std::io::Result<std::process::ExitStatus>> {
+        let child = self.child.as_mut()?;
+        self.group.signal(Sig::Term);
+        let status = match tokio::time::timeout(GRACE, child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                // The leader is still unreaped, so the group's id is still its own.
+                self.group.signal(Sig::Kill);
+                match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                    Ok(status) => status,
+                    Err(_) => return Some(Err(std::io::Error::other("it didn't end even when killed"))),
+                }
+            }
+        };
+        if status.is_ok() {
+            self.child = None;
+            self.group.leader_reaped();
+        }
+        Some(status)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        self.group.signal(Sig::Term);
+        if !self.detached
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            // Finish the stop (the grace period, SIGKILL, the reap) without holding anyone up.
+            let group = self.group.clone();
+            handle.spawn(async move {
+                let mut running = Running {
+                    child: Some(child),
+                    group,
+                    detached: true,
+                };
+                running.stop().await;
+            });
+        } else {
+            // There is no way to wait: kill the group now, while the leader is still unreaped and the id safe, and
+            // leave the reaping to tokio (the child is killed and reaped when dropped).
+            self.group.signal(Sig::Kill);
+            self.group.forget();
+            drop(child);
+        }
+    }
+}
 
 fn spawn(sandbox: &Sandbox, script: &str, ctx: &ToolCtx) -> std::io::Result<tokio::process::Child> {
     let mut cmd = sandbox.command(script, &ctx.cwd);
@@ -134,7 +268,24 @@ struct Job {
     /// How much of the output has been shown to the model already.
     shown: usize,
     status: Arc<Mutex<Option<String>>>,
-    guard: GroupGuard,
+    group: Arc<Group>,
+    /// Asks the task waiting for the command to stop it.
+    stop: Arc<Notify>,
+}
+
+impl Job {
+    fn running(&self) -> bool {
+        self.status.lock().is_ok_and(|s| s.is_none())
+    }
+
+    /// Ask the command to stop: SIGTERM now, and the task waiting for it sends SIGKILL after the grace period if it
+    /// is still running. Nothing is sent to a command that has finished.
+    fn stop(&self) {
+        if self.running() {
+            self.group.signal(Sig::Term);
+            self.stop.notify_one();
+        }
+    }
 }
 
 /// The background commands of one session. When the session ends, every one still running is stopped.
@@ -163,12 +314,40 @@ impl Jobs {
             .unwrap_or_default()
     }
 
-    /// Stop every background command.
+    /// Stop every background command that is still running: SIGTERM to each now, and SIGKILL after a moment to any
+    /// that is still running then, as long as the runtime keeps going.
+    ///
+    /// It returns at once, does nothing to a command that has finished, and is safe to call any number of times,
+    /// from any thread, including from a task that handles SIGTERM or SIGHUP with `tokio::signal` (it takes a lock,
+    /// so it isn't for a raw signal handler). Before the program exits, prefer [`Jobs::stop_all_and_wait`], which
+    /// also makes sure of the SIGKILL.
     pub fn stop_all(&self) {
-        if let Ok(mut jobs) = self.jobs.lock() {
-            for job in jobs.values_mut() {
-                job.guard.kill();
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs.values() {
+            job.stop();
+        }
+    }
+
+    /// Stop every background command and wait, at most a second or two, until each has ended; any still running
+    /// after that is killed outright (while it can still be safely signalled). Safe to call more than once.
+    pub async fn stop_all_and_wait(&self) {
+        self.stop_all();
+        let deadline = Instant::now() + GRACE + Duration::from_secs(1);
+        loop {
+            let left: Vec<Arc<Group>> = {
+                let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.values().filter(|j| j.running()).map(|j| j.group.clone()).collect()
+            };
+            if left.is_empty() {
+                return;
             }
+            if Instant::now() >= deadline {
+                for group in left {
+                    group.signal(Sig::Kill);
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 }
@@ -240,22 +419,24 @@ impl Bash {
             Ok(c) => c,
             Err(e) => return ToolOutput::err(format!("Couldn't start the command: {e}")),
         };
-        let mut guard = GroupGuard { pgid: child.id() };
         let output = Arc::new(Mutex::new(Output::default()));
         let out_task = child.stdout.take().map(|s| tokio::spawn(pump(s, output.clone())));
         let err_task = child.stderr.take().map(|s| tokio::spawn(pump(s, output.clone())));
+        // From here on, a cancelled call (Ctrl-C) stops the command's whole group when this is dropped.
+        let mut running = Running::new(child);
         let started = Instant::now();
-        let status = tokio::time::timeout(limit, child.wait()).await;
-        let timed_out = status.is_err();
-        if timed_out {
-            guard.kill();
-        } else {
-            // The shell has finished; anything it left running in the background goes too.
-            guard.kill();
+        // When the shell finishes, anything it left running in the background is killed with it (see `Group`).
+        let status = tokio::time::timeout(limit, running.wait()).await;
+        if status.is_err() {
+            running.stop().await;
         }
-        // Wait briefly for the last of the output to be read.
+        // Wait briefly for the last of the output to be read. The whole group has gone by now, so the pipes close at
+        // once unless something escaped the group; the wait is kept short so that the grace period and this together
+        // stay inside the two seconds left before the loop's own limit.
+        let drain_until = Instant::now() + Duration::from_secs(1);
         for task in [out_task, err_task].into_iter().flatten() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            let left = drain_until.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left, task).await;
         }
         let text = output.lock().map(|o| o.text.clone()).unwrap_or_default();
         let mut text = text.trim_end().to_string();
@@ -310,10 +491,24 @@ impl Bash {
         if let Some(s) = child.stderr.take() {
             tokio::spawn(pump(s, output.clone()));
         }
-        let guard = GroupGuard { pgid: child.id() };
+        let mut running = Running::new(child);
+        let group = running.group.clone();
+        let stop = Arc::new(Notify::new());
+        let asked = stop.clone();
         let st = status.clone();
         tokio::spawn(async move {
-            let done = match child.wait().await {
+            let finished = tokio::select! {
+                status = running.wait() => Some(status),
+                _ = asked.notified() => None,
+            };
+            let status = match finished {
+                Some(status) => status,
+                None => running
+                    .stop()
+                    .await
+                    .unwrap_or_else(|| Err(std::io::Error::other("it had already been waited for"))),
+            };
+            let done = match status {
                 Ok(s) => match s.code() {
                     Some(c) => format!("finished with exit code {c}"),
                     None => "stopped by a signal".into(),
@@ -333,7 +528,8 @@ impl Bash {
                     output,
                     shown: 0,
                     status,
-                    guard,
+                    group,
+                    stop,
                 },
             );
         }
@@ -480,8 +676,8 @@ impl Tool for BashStop {
                 Ok(mut jobs) => match jobs.get_mut(id) {
                     None => ToolOutput::err(format!("There is no background command {id:?}.")),
                     Some(job) => {
-                        let running = job.status.lock().is_ok_and(|s| s.is_none());
-                        job.guard.kill();
+                        let running = job.running();
+                        job.stop();
                         if running {
                             ToolOutput::ok(format!("Stopped {id}."))
                         } else {
@@ -499,10 +695,5 @@ impl Tool for BashStop {
 impl Drop for Shell {
     fn drop(&mut self) {
         self.jobs.stop_all();
-        if let Ok(mut jobs) = self.jobs.jobs.lock() {
-            for job in jobs.values_mut() {
-                job.guard.disarm();
-            }
-        }
     }
 }

@@ -21,8 +21,11 @@ together, in the order they arrived) and, when it fails, its exit code. Argument
 - Commands run in the sandbox unless the person has switched it off (see `permissions-and-sandbox.md`). When a
   command fails in a way the sandbox causes ("permission denied" while writing outside the project, or no network),
   the result says so, so the model can ask for what it needs instead of trying the same thing again.
-- Each command gets a process group of its own. When it finishes, times out, or the person stops the turn, everything
-  it started is stopped too, so nothing is left running by accident.
+- Each command gets a process group of its own. When it times out or the person stops the turn, the whole group is
+  asked to stop (SIGTERM) and, half a second later, killed (SIGKILL). When the shell finishes, anything it left
+  running in the background is killed straight away. A group is never signalled once its first process has been
+  waited for and everything in it has gone, because the system may have given its number to someone else; the
+  comment on `Group` in `shell.rs` explains the reasoning.
 - Tools that page or colour their output are told not to (`PAGER=cat`, `NO_COLOR=1`, `TERM=dumb`).
 - With `background`, the command starts and the call returns at once with an id such as `job1`. This is for servers
   and other things that keep running.
@@ -30,23 +33,36 @@ together, in the order they arrived) and, when it fails, its exit code. Argument
 **`bash_output`** returns what a background command has printed since the model last asked, and whether it is still
 running. Without an `id`, it lists the background commands. Only looks.
 
-**`bash_stop`** stops a background command and everything it started. When the session ends, every background
-command still running is stopped. Doesn't ask, since it only stops what the model itself started.
+**`bash_stop`** stops a background command and everything it started, the same way: SIGTERM, then SIGKILL after half a
+second if it is still running. A command that has already finished is left alone. When the session ends, every
+background command still running is stopped (`Jobs::stop_all`, which is safe to call more than once, and
+`Jobs::stop_all_and_wait` before the program exits). Doesn't ask, since it only stops what the model itself started.
 
 ## Files
 
 **`read`** reads a file. Text comes back with line numbers (`offset` and `limit` read part of a long file; 2,000 lines
 at most by default, and lines longer than 2,000 characters are cut). A picture (PNG, JPEG, GIF or WebP, recognised by
 its first bytes rather than its name) comes back as a picture, for a model that can see; a model that can't gets a
-short note in its place. A folder lists its entries. A binary file is refused, with its size. Only looks.
+short note in its place, and a picture over 5 MB is refused. A folder lists its entries. A binary file is refused, with
+its size, and so is a text file over 20 MB (the model is pointed to `grep` or `bash` for part of it). Only regular files
+are read: a device such as `/dev/zero`, a pipe or a socket is refused rather than read for ever. Only looks.
 
 **`write`** writes a whole file, creating it and its folders, or replacing it. Changes things.
 
 **`edit`** changes part of a file by replacing exact text: `old_text` must appear in the file exactly once, unless
 `replace_all` is set. The result shows the lines around the change, so the model can see what it did without reading
 the file again. When `old_text` isn't found, the error says the likeliest reason: the text is there with different
-spacing, or its first line is there but the lines after it differ (with the line number to look at). A file with
-Windows line ends (`\r\n`) keeps them. Changes things.
+spacing, or its first line is there but the lines after it differ (with the line number to look at). Line ends are
+kept as the file has them: `old_text` is looked for exactly as given first, and then with every `\r\n` read as `\n`,
+so a model writing `\n` still matches a file written on Windows or one that mixes the two; the replacement takes the
+line ends of the text it replaces. Changes things.
+
+`write` and `edit` change the file a path really leads to: symbolic links are followed, including one whose target
+doesn't exist yet, and that real path is what the permission rules judge. So `notes -> ~/.ssh/authorized_keys` in the
+project counts as a change outside the project, and a link into `.git/` or Betty's settings asks like any change
+there. The file is then opened without following a link at the end of the path, so a link that appears after the
+check (a command running in the background can make one) is refused rather than written through. Devices, pipes and
+sockets are refused too.
 
 `write` and `edit` share two guards and a record:
 
@@ -54,19 +70,22 @@ Windows line ends (`\r\n`) keeps them. Changes things.
   that changes a file it hasn't seen tends to write over what was there.
 - **Nothing changed behind your back.** If the file changed on disk after the model read it (the person saved it in
   their editor, or a command rewrote it), the change is refused and the model is asked to read it again, rather than
-  writing over someone else's work.
+  writing over someone else's work. A change is noticed by the file's length, its inode, the time it last changed and a
+  hash of its content, so it is caught even where the file system keeps times only to the second.
 - **Undo.** Before a tool first changes a file in a turn, the file's old content is kept in memory. Going back to an
   earlier request with `/rewind` or `/undo` puts the files back as they were. Changes made by commands can't be put
   back this way, because Betty can't see inside a command; the rewind says so.
 
 ## Searching
 
-**`glob`** finds files by name with a pattern such as `**/*.rs` or `src/**/test_*.py`, newest first. A pattern with no
+**`glob`** finds files by name with a pattern such as `**/*.rs` or `src/**/test_*.py`, newest first. `*` and `?` stay
+within one folder and `**` crosses folders, so `src/*.rs` finds `src/main.rs` but not `src/a/b.rs`. A pattern with no
 folder in it (`*.rs`) matches at any depth. Only looks.
 
 **`grep`** searches file contents with a regular expression (Rust's regex syntax). By default it shows each matching
 line with its file and line number; `context` adds lines before and after, `output: "files"` lists only the files,
-`output: "count"` counts matches per file, `glob` limits the files searched, `ignore_case` does what it says, and
+`output: "count"` counts matches per file, `glob` limits the files searched (a pattern read the same way as `glob`'s,
+against the path below the folder searched), `ignore_case` does what it says, and
 `limit` caps the results (200 by default). Only looks.
 
 Both walk the project the way git sees it: files that `.gitignore` leaves out (build output, `node_modules`,
