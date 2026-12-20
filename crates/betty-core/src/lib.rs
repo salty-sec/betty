@@ -35,7 +35,7 @@ pub mod tool;
 pub use agent::{Agent, Limits, NOT_RUN_CANCELLED, Rewound};
 pub use cancel::Cancel;
 pub use event::{EndReason, Event, PROTOCOL_VERSION, Sink};
-pub use hooks::{HookVerdict, Hooks, NoHooks};
+pub use hooks::{HookList, HookVerdict, Hooks, NoHooks};
 pub use message::{Image, Message, Origin, Part, ToolCall};
 pub use model::{Delta, Model, ModelError, Reply, Request, Stop, ToolSpec, Usage};
 pub use session::SessionLog;

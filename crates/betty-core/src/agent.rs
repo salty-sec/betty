@@ -808,6 +808,9 @@ impl Agent {
                  Carry on with it from where the summary leaves off."
             ));
         }
+        if let Some(kept) = self.hooks.keep_through_compaction().await {
+            text.push_str(&format!("\n\n{kept}"));
+        }
         self.history = vec![Message::from_betty(Origin::Summary, text)];
         self.requests.clear();
         self.recount = true;

@@ -588,7 +588,7 @@ impl Policy {
             if command_looks && self.ask_in_sandbox {
                 return Verdict::Ask("your settings ask first for every command".into());
             }
-            return if kind == ToolKind::Talk || kind == ToolKind::Read || command_looks {
+            return if matches!(kind, ToolKind::Talk | ToolKind::Read | ToolKind::Isolated) || command_looks {
                 Verdict::Allow
             } else {
                 Verdict::Deny(PLAN_REFUSAL.into())
@@ -607,7 +607,8 @@ impl Policy {
             return Verdict::Allow;
         }
         match kind {
-            ToolKind::Talk | ToolKind::Read => Verdict::Allow,
+            // Work inside a throwaway machine changes nothing of the person's, like a sandboxed command.
+            ToolKind::Talk | ToolKind::Read | ToolKind::Isolated => Verdict::Allow,
             ToolKind::Execute => {
                 if self.ask_in_sandbox {
                     return Verdict::Ask("your settings ask first for every command".into());

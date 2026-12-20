@@ -90,6 +90,9 @@ pub enum ToolKind {
     Talk,
     /// Anything else that changes something (a tool from an MCP server, say).
     Other,
+    /// Works only inside a throwaway machine, cut off from the person's own system and network (a VM). Like a
+    /// sandboxed command, it runs without asking; plan mode allows it, since it changes nothing of the person's.
+    Isolated,
 }
 
 /// A tool the model can call.
