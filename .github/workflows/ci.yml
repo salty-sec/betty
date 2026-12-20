@@ -1,5 +1,6 @@
-# Checks every push and pull request: formatting, lints, tests, a run of the example scripts, and the conformance
-# checks against a real model server (llama.cpp's, with a tiny test model).
+# Checks every push and pull request: formatting, lints, tests (including whole sessions of `betty ask` against a
+# stand-in server, and the sandbox), a run of the example scripts, and the conformance checks against a real model
+# server (llama.cpp's, with a tiny test model).
 # BUILDING.md explains what each of these commands does, for anyone running them by hand.
 name: CI
 
@@ -42,6 +43,10 @@ jobs:
           cargo run --locked -- script examples/scripts/read-and-fix.json --yes
           cargo run --locked -- script examples/scripts/read-and-fix.json --yes --jsonl > /dev/null
           cargo run --locked -- profiles
+      # Says whether the sandbox can start on this runner. The sandbox's own test is skipped where it can't, so this
+      # line is where to look to know whether it ran.
+      - name: The sandbox on this runner
+        run: cargo run --locked -- sandbox || echo "The sandbox can't start on this runner, so its test was skipped."
 
   oldest-rust:
     name: Build and test on the oldest supported Rust (1.88)

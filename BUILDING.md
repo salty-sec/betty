@@ -23,6 +23,12 @@ You do not need a GPU, a model, or a model server to build Betty or run its test
 that plays back replies written in advance, and a stand-in server on your own machine that answers in each API's
 format with recorded replies.
 
+The sandbox that Betty runs commands in uses features of the Linux kernel itself (Landlock, seccomp and namespaces),
+so it needs no extra libraries or packages to build. To work, it needs a kernel with Landlock switched on, which is
+Linux 5.13 or newer with `landlock` in its list of security modules; Ubuntu, Debian, Fedora and Arch kernels all have
+it. Step 7 below shows how to check. One test runs a tiny MCP server written in Python, and is skipped (with a note)
+on a machine without `python3`.
+
 ## Step 1: install Rust
 
 The usual way to install Rust is `rustup`, the official installer. It puts the toolchain in your home folder, so it
@@ -86,9 +92,13 @@ This runs every test in the workspace. Most of them drive the agent loop against
 it did: that tool results go back to the model, that changes wait for approval, that stopping a turn leaves the
 conversation in a valid state, that tool calls are sent back exactly as the model wrote them, and so on. The model
 clients' tests start a small stand-in server on your own machine (on a free local port) that answers in the wire
-format of each API, and check both what Betty sends and how it reads the replies. The rest run the `betty` program
-itself with the example scripts. All of them should pass on a fresh checkout. They need no network beyond your own
-machine and finish in a few seconds.
+format of each API, and check both what Betty sends and how it reads the replies. The tools' tests work on real files
+in a temporary folder, and run real commands. The last group runs the `betty` program itself: with the example
+scripts, and with a stand-in model server that plays back tool calls, so that whole sessions (approvals, plan mode,
+the sandbox, hooks, MCP, going back to an earlier request and carrying a session on) run from end to end. All of them
+should pass on a fresh checkout. They need no network beyond your own machine and finish in a few seconds.
+
+The sandbox test is skipped, with a note, on a machine where the sandbox can't start; every other test runs.
 
 CI also checks formatting and lints. To run the same checks yourself before sending a change:
 
@@ -113,8 +123,14 @@ Anthropic's and OpenAI's cloud APIs. For example, with llama.cpp's server starte
 cargo run --release -- ask -p llama-cpp "What is the capital of Norway?"
 ```
 
-The answer goes to standard output and each model call's costs (tokens read, read from cache, written, and the
-server's speeds) go to standard error. Leave out the question to hold a conversation, one message per line.
+The answer goes to standard output and everything else (the tools the model calls, their results, each model call's
+costs) goes to standard error. Leave out the question to hold a conversation, one request per line, with commands
+such as `/mode`, `/compact` and `/rewind` between requests (`/help` lists them).
+
+`betty ask` works on the folder it is started in, with Betty's own tools: it can read and search the files there,
+run commands, and edit files. In the default mode it asks before changing a file, and it runs commands in the
+sandbox, where they can write only inside that folder and the temporary folder and have no network. `README.md`
+explains the modes, and `docs/permissions-and-sandbox.md` explains exactly what asks first and why.
 
 To see how well the server keeps to its API, run the conformance checks:
 
@@ -162,6 +178,24 @@ cargo run -- prompt
 
 `docs/scripts.md` explains how to write your own scripts.
 
+## Step 7: check the sandbox
+
+```sh
+cargo run --release -- sandbox
+```
+
+This checks that the sandbox can start on your machine and says what it allows. On most Linux systems it answers
+that it works, using Betty's own sandbox (Landlock for files, an empty network namespace and a seccomp filter for the
+network). You can watch it refuse something:
+
+```sh
+cargo run --release -- sandbox -- touch ~/outside-the-project.txt
+```
+
+If it says it can't start, it says why. The usual reason is a kernel without Landlock switched on. Betty then tries
+bubblewrap (`bwrap`), if it is installed, and if neither works, `betty ask` tells you so when it starts and asks you
+before every command, because each would run outside the sandbox.
+
 ## The layout of the code
 
 The repository is a Cargo workspace: one repository holding several Rust packages that are built together.
@@ -171,14 +205,19 @@ The repository is a Cargo workspace: one repository holding several Rust package
   whole loop can be tested against a scripted model.
 - `crates/betty-models` holds the model clients, one for each of the three APIs, together with model profiles and
   the conformance checks.
-- `crates/betty` is the `betty` command, which wires the core and the clients to your terminal.
+- `crates/betty-tools` holds Betty's own tools (commands, files, search, the todo list, questions, skills, plan
+  mode), the permission modes and rules, the sandbox, hooks and the settings files.
+- `crates/betty-mcp` holds the MCP client, which brings in tools from MCP servers, and the MCP server, which offers
+  Betty's tools to other programs.
+- `crates/betty` is the `betty` command, which wires all of these to your terminal, or to an app over JSON lines.
 - `profiles/` holds the model profiles that come with Betty (they are also built into the program).
 - `prompts/` holds the system prompt Betty ships with, as plain text.
 - `examples/scripts/` holds example scripts for the scripted model.
 - `scripts/` holds the conformance run against llama.cpp's server and the tool that makes its test model.
 - `docs/` holds the design: `SPEC.md` (the agreed plan), `architecture.md` (how the code fits together),
-  `models.md` (profiles and the checks), `compatibility.md` (engines tried), `protocol.md` (the events an app reads),
-  `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were made).
+  `tools.md` (Betty's tools), `permissions-and-sandbox.md`, `settings.md`, `skills-and-hooks.md`, `mcp.md`,
+  `models.md` (profiles and the checks), `compatibility.md` (engines tried), `protocol.md` (what an app reads and
+  sends), `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were made).
 
 ## When something goes wrong
 
@@ -208,6 +247,13 @@ or firewall, set the usual `HTTPS_PROXY` variable, and if the proxy uses its own
 **`git clone` asks for a password or says the repository doesn't exist.** While the repository is private, GitHub
 answers "not found" to anyone without access. Make sure your account has been given access and that `git` is signed
 in to it.
+
+**`betty sandbox` says the sandbox can't start.** It says why. "This kernel doesn't have Landlock switched on" means
+the kernel is older than 5.13, or was built or booted without Landlock in its list of security modules (check with
+`cat /sys/kernel/security/lsm`). Installing bubblewrap (`sudo apt install bubblewrap`) gives Betty a second way to
+build the sandbox. On Ubuntu 24.04 and later, AppArmor stops bubblewrap making the user namespaces it needs unless a
+profile allows it; Betty's own sandbox doesn't need them, so this only matters when Landlock is missing too. Changing
+any of this is a system setting, and your choice: Betty works without a sandbox, asking before every command.
 
 **A test fails on a fresh checkout.** That shouldn't happen, and it's worth reporting. Run `cargo test -- --nocapture`
 to see the full output, and include it with your system and `cargo --version`.

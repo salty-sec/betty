@@ -99,11 +99,13 @@ async fn fake_http_server() -> String {
                         }})
                         .to_string();
                         format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: s-42\r\ncontent-length: {}\r\n\r\n{b}",
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: s-42\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{b}",
                             b.len()
                         )
                     }
-                    "notifications/initialized" => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".into(),
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".into()
+                    }
                     "tools/list" if has_session => {
                         let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {}});
                         let b = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [
@@ -112,7 +114,7 @@ async fn fake_http_server() -> String {
                         ]}});
                         let events = format!("data: {note}\n\ndata: {b}\n\n");
                         format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{events}",
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{events}",
                             events.len()
                         )
                     }

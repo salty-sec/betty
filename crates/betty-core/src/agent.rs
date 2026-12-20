@@ -607,7 +607,7 @@ impl Agent {
             r = tokio::time::timeout(timeout, tool.call(&call.args, &ctx)) => match r {
                 Ok(out) => out,
                 Err(_) => ToolOutput::err(format!(
-                    "{} was still running after {} seconds, so Betty stopped waiting for it.",
+                    "{} was still running after {} seconds, so the wait for it was given up.",
                     call.name,
                     timeout.as_secs()
                 )),

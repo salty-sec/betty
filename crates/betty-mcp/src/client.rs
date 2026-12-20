@@ -300,7 +300,7 @@ impl McpClient {
                     let title = item.get("name").and_then(Value::as_str).unwrap_or(uri);
                     texts.push(format!("[a link: {title} ({uri})]"));
                 }
-                "audio" => texts.push("[audio, which Betty can't pass on]".into()),
+                "audio" => texts.push("[audio, which can't be passed on]".into()),
                 _ => {}
             }
         }
@@ -408,7 +408,18 @@ impl McpClient {
         for (k, v) in headers {
             rb = rb.header(k, expand_env(v));
         }
-        let resp = rb.send().await.map_err(|e| format!("couldn't reach {url}: {e}"))?;
+        // A connection kept open from an earlier request may have been closed by the server in the meantime; the
+        // request never reached it, so it is safe to send once more on a fresh connection.
+        let retry = rb.try_clone();
+        let resp = match rb.send().await {
+            Ok(r) => r,
+            Err(first) => match retry {
+                Some(again) if first.is_request() || first.is_connect() => {
+                    again.send().await.map_err(|e| format!("couldn't reach {url}: {e}"))?
+                }
+                _ => return Err(format!("couldn't reach {url}: {first}")),
+            },
+        };
         if let Some(s) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok())
             && let Ok(mut have) = session.lock()
         {

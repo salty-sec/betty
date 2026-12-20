@@ -17,6 +17,18 @@ pub fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str, ToolOutput> {
     }
 }
 
+/// A required path: text that isn't empty.
+pub fn path<'a>(args: &'a Value, name: &str) -> Result<&'a str, ToolOutput> {
+    let p = text(args, name)?;
+    if p.trim().is_empty() {
+        Err(ToolOutput::err(format!(
+            "The {name:?} argument is empty; give the file's path."
+        )))
+    } else {
+        Ok(p)
+    }
+}
+
 /// An optional text argument (empty text counts as missing).
 pub fn opt_text<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     args.get(name).and_then(Value::as_str).filter(|s| !s.is_empty())

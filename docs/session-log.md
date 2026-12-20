@@ -1,14 +1,16 @@
 # The session log
 
-When asked (`betty ask ... --log-dir DIR` or `betty script ... --log-dir DIR`), Betty writes a log of the session as it goes: one JSON object per
-line, in a file named after the session, such as `20261220-035650.jsonl`. The log is how a session can be read back,
+`betty ask` keeps a log of every session, in `~/.local/share/betty/sessions/` (or `$XDG_DATA_HOME/betty/sessions/`),
+unless it is told otherwise: `--log-dir DIR` puts the logs somewhere else and `--no-log` keeps none. `betty script`
+writes one only when given `--log-dir DIR`. Betty writes the log as the session goes: one JSON object per line, in a
+file named after the session, such as `20261220-035650.jsonl`. The log is how a session can be read back,
 carried on later and measured afterwards, and because it is written line by line, a crash loses at most the line
 being written.
 
 Each line is one record with a `t` field (seconds since the log was opened) and one of these:
 
 - **`session`**, written first, and again each time the log is opened to carry a session on: the log `format`
-  (currently 1), the session `id`, the working folder (`cwd`), the `model` name and when it `started`, as `YYYYMMDD-HHMMSS` in UTC.
+  (currently 2), the session `id`, the working folder (`cwd`), the `model` name and when it `started`, as `YYYYMMDD-HHMMSS` in UTC.
 - **`message`**: one entry of the conversation, exactly as Betty keeps it (a user message, a model reply with its tool
   calls, or a tool result). Read in order, the messages are the whole conversation. A model reply can carry a
   `server_state` field: whatever the server asked to have sent back with that reply (Anthropic's signed thinking, or
@@ -16,6 +18,14 @@ Each line is one record with a `t` field (seconds since the log was opened) and 
   `decisions/0004-what-the-server-asks-back.md`.
 - **`event`**: a `step` event (one model call's costs) or a `turn_end` event. Streaming events aren't logged, because
   the messages already hold the text.
+- **`rewind`** (format 2): the conversation was cut back to its first `keep` messages, when the person went back to an
+  earlier request (`/rewind`, `/undo`).
+- **`reset`** (format 2): the conversation was replaced by exactly the `messages` given, with `why` it happened
+  (`compacted`, when it was replaced by a summary).
+
+A user message can carry an `origin` field when the person didn't write it: `hook` for a message a hook sent the
+model back to work with, `summary` for the summary that replaced a compacted conversation. Servers see these as
+ordinary user messages; Betty keeps the difference so that a rewind goes back to the person's own requests.
 
 An example, shortened:
 
@@ -28,5 +38,10 @@ An example, shortened:
 {"t":0.005,"event":{"type":"turn_end","turn":1,"steps":4,"reason":"done"}}
 ```
 
-`betty_core::session::load` reads a log back into its messages and events, skipping (and counting) any line it can't
-read, such as one cut short by a crash. Commands to resume and rewind sessions arrive in milestone 3.
+`betty_core::session::load` reads a log back into its messages and events, applying `rewind` and `reset` records as
+it goes, and skipping (and counting) any line it can't read, such as one cut short by a crash.
+`betty ask --resume last` carries on the newest session started in the current folder (`--resume ID` or
+`--resume path/to/log.jsonl` picks another), adding to the same log.
+
+The record of how files were before the tools changed them, which lets `/rewind` put files back, is kept in memory
+for the session and isn't in the log yet, so a rewind after resuming puts back only the files changed since.

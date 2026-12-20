@@ -94,9 +94,13 @@ so a long reply stops cleanly at a known point instead of running off the end. S
 
 **`max_reply`** (default: 32768). The longest reply Betty ever asks for, in tokens.
 
-**`vision`** (default: false). Whether the model can read pictures. Pictures arrive in milestone 3; until then this
-is recorded only. Betty will never send a picture to a model without vision, because one picture makes every later
-request fail on such a server.
+**`vision`** (default: false). Whether the model can read pictures. With it, pictures (attached to a request with
+`@path`, read from a file by the `read` tool, or returned by an MCP tool) go to the server in the API's own form: as
+`image_url` parts in chat completions, `image` blocks in Anthropic Messages and `input_image` parts in Responses. Chat
+completions and Responses can't carry a picture inside a tool result, so the pictures from a run of tool results go
+in one user message straight after them, saying which call each came from. Without `vision`, Betty never sends a
+picture: each is replaced by a short note saying it was left out, because one picture makes every later request fail
+on a server without vision.
 
 **`stream`** (default: true). Stream replies as they are written. Turn it off only for a server that streams badly.
 
@@ -155,8 +159,8 @@ chat_template_kwargs = { enable_thinking = true }
 
 **`[effort.LEVEL]`** and **`effort_level`**. Effort levels in the engine's own words: each level names the fields it
 adds to a request (a thinking budget, `reasoning_effort`, a template switch), and `effort_level` picks one. The
-Anthropic profile, for instance, maps `low`, `medium` and `high` to thinking budgets. Changing effort during a session
-arrives with milestone 3; for now the level holds for the whole session.
+Anthropic profile, for instance, maps `low`, `medium` and `high` to thinking budgets. `effort_level` is where a
+session starts; `/effort LEVEL` in `betty ask` changes it for the calls that follow, and `/effort none` turns it off.
 
 Betty refuses a profile with a misspelt field name rather than silently ignoring it, so a typo shows up straight away.
 
@@ -183,9 +187,9 @@ betty ask --url http://127.0.0.1:11434/v1 --model qwen3:8b "hello"
 betty ask --url http://127.0.0.1:8080/v1 --api messages "hello"
 ```
 
-Betty has no tools of its own yet (they arrive in milestone 3), so for now this is a conversation with the model
-through Betty's loop. `--jsonl` prints every event as JSON, the way an app reads them, and `--log-dir DIR` keeps a
-session log.
+This works on the current folder with Betty's own tools (see `tools.md`), the permission modes and the sandbox (see
+`permissions-and-sandbox.md`). `--no-tools` makes it a plain conversation with the model. `--jsonl` speaks JSON lines,
+the way an app does (see `protocol.md`), and sessions are saved so they can be carried on (see `session-log.md`).
 
 ## Checking an engine: `betty check`
 
@@ -213,7 +217,7 @@ The checks, in the order they run:
 | `long_prompt` | Read a long prompt (half the profile's context, up to 8,000 tokens) and count it correctly. |
 | `cache_reuse` | After the model calls a tool, take the conversation with that call sent back and read it from cache. |
 | `stop_midway` | Have a streamed reply stopped partway, then answer the next request normally. |
-| `image` | Read a picture (skipped until pictures arrive in milestone 3). |
+| `image` | Read a picture: a small red square, which a model that can see should call red. Skipped for a profile without `vision`, since Betty never sends such a model a picture. |
 
 Each check ends one of four ways. **pass**: the server did what the API says. **FAIL**: the server broke the API or
 answered with an error; the detail says what happened. **unproven**: the server accepted the request, but the model's

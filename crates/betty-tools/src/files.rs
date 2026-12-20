@@ -201,7 +201,7 @@ impl Tool for Read {
 
 impl Read {
     fn run(&self, args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
-        let shown = args::text(args, "path")?;
+        let shown = args::path(args, "path")?;
         let path = paths::resolve(&ctx.cwd, shown);
         let meta = std::fs::metadata(&path).map_err(|e| ToolOutput::err(not_found(shown, &e, &ctx.cwd)))?;
         if meta.is_dir() {
@@ -318,7 +318,7 @@ impl Tool for Write {
 
 impl Write {
     fn run(&self, args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
-        let shown = args::text(args, "path")?;
+        let shown = args::path(args, "path")?;
         let content = args::text(args, "content")?;
         let path = paths::resolve(&ctx.cwd, shown);
         if path.is_dir() {
@@ -382,7 +382,7 @@ impl Tool for Edit {
 
 impl Edit {
     fn run(&self, args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
-        let shown = args::text(args, "path")?;
+        let shown = args::path(args, "path")?;
         let old = args::text(args, "old_text")?;
         let new = args::text(args, "new_text")?;
         let all = args::opt_bool(args, "replace_all").unwrap_or(false);

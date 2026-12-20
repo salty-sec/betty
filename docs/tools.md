@@ -1,0 +1,97 @@
+# Betty's tools
+
+These are the tools Betty gives the model in `betty ask`, in the order the model sees them. The order never changes
+during a session, so that a local server's cache of what it has already read keeps matching. Each description the
+model reads is kept short on purpose: on local hardware, every word of the opening prompt is time spent before the
+model can answer (the twelve tools come to about 1,400 tokens together with the system prompt).
+
+Tools from MCP servers come after these, named `mcp__<server>__<tool>` (see `mcp.md`).
+
+Whether a tool runs at once or asks first is decided by the permission mode and the person's rules, not by the tool;
+`permissions-and-sandbox.md` explains how. Below, "changes things" means the tool goes to the permission policy
+before it runs, and "only looks" means it never needs approval.
+
+## Running commands
+
+**`bash`** runs a shell command in the working folder and returns its output (standard output and standard error
+together, in the order they arrived) and, when it fails, its exit code. Arguments: `command`, `timeout` (seconds,
+120 by default, at most 600) and `background`. Changes things.
+
+- Each call starts fresh in the working folder: a `cd` in one call doesn't carry over to the next.
+- Commands run in the sandbox unless the person has switched it off (see `permissions-and-sandbox.md`). When a
+  command fails in a way the sandbox causes ("permission denied" while writing outside the project, or no network),
+  the result says so, so the model can ask for what it needs instead of trying the same thing again.
+- Each command gets a process group of its own. When it finishes, times out, or the person stops the turn, everything
+  it started is stopped too, so nothing is left running by accident.
+- Tools that page or colour their output are told not to (`PAGER=cat`, `NO_COLOR=1`, `TERM=dumb`).
+- With `background`, the command starts and the call returns at once with an id such as `job1`. This is for servers
+  and other things that keep running.
+
+**`bash_output`** returns what a background command has printed since the model last asked, and whether it is still
+running. Without an `id`, it lists the background commands. Only looks.
+
+**`bash_stop`** stops a background command and everything it started. When the session ends, every background
+command still running is stopped. Doesn't ask, since it only stops what the model itself started.
+
+## Files
+
+**`read`** reads a file. Text comes back with line numbers (`offset` and `limit` read part of a long file; 2,000 lines
+at most by default, and lines longer than 2,000 characters are cut). A picture (PNG, JPEG, GIF or WebP, recognised by
+its first bytes rather than its name) comes back as a picture, for a model that can see; a model that can't gets a
+short note in its place. A folder lists its entries. A binary file is refused, with its size. Only looks.
+
+**`write`** writes a whole file, creating it and its folders, or replacing it. Changes things.
+
+**`edit`** changes part of a file by replacing exact text: `old_text` must appear in the file exactly once, unless
+`replace_all` is set. The result shows the lines around the change, so the model can see what it did without reading
+the file again. When `old_text` isn't found, the error says the likeliest reason: the text is there with different
+spacing, or its first line is there but the lines after it differ (with the line number to look at). A file with
+Windows line ends (`\r\n`) keeps them. Changes things.
+
+`write` and `edit` share two guards and a record:
+
+- **Read before you change.** An existing file can only be changed after it has been read in this session. A model
+  that changes a file it hasn't seen tends to write over what was there.
+- **Nothing changed behind your back.** If the file changed on disk after the model read it (the person saved it in
+  their editor, or a command rewrote it), the change is refused and the model is asked to read it again, rather than
+  writing over someone else's work.
+- **Undo.** Before a tool first changes a file in a turn, the file's old content is kept in memory. Going back to an
+  earlier request with `/rewind` or `/undo` puts the files back as they were. Changes made by commands can't be put
+  back this way, because Betty can't see inside a command; the rewind says so.
+
+## Searching
+
+**`glob`** finds files by name with a pattern such as `**/*.rs` or `src/**/test_*.py`, newest first. A pattern with no
+folder in it (`*.rs`) matches at any depth. Only looks.
+
+**`grep`** searches file contents with a regular expression (Rust's regex syntax). By default it shows each matching
+line with its file and line number; `context` adds lines before and after, `output: "files"` lists only the files,
+`output: "count"` counts matches per file, `glob` limits the files searched, `ignore_case` does what it says, and
+`limit` caps the results (200 by default). Only looks.
+
+Both walk the project the way git sees it: files that `.gitignore` leaves out (build output, `node_modules`,
+downloaded dependencies) are skipped, as is the `.git` folder. Binary files and files over 4 MB aren't searched.
+
+## Working with the person
+
+**`todo`** keeps the model's own list of steps for work with several of them. The model sends the whole list each
+time, each item `pending`, `in_progress` or `done`, so the list always says where things stand. The person sees it in
+the tool's result, and with `/todos`. Only talks.
+
+**`ask_user`** asks the person a question, with the likely answers as `options` (and `multiple` when more than one may
+be picked). The person can always answer in their own words. When nobody is there to ask (Betty was run from a
+script), the model is told the question went unanswered. Only talks, so plan mode allows it.
+
+**`exit_plan_mode`** hands a finished plan to the person in plan mode. They can let the work start, either asking
+before each change (the default mode) or letting changes to files in the project go ahead (the accept-edits mode), or
+send the model back to keep planning, with what to change. Outside plan mode it says there is nothing to leave.
+
+**`skill`** loads a skill's instructions. It is only offered when skills are found, and its description lists each
+skill's name and what it is for. See `skills-and-hooks.md`.
+
+## Coming in milestone 4
+
+Shannon's tools and the rest of the feature list arrive next: the checks after each edit (syntax and page errors for
+Python, JavaScript, TypeScript, C, Rust, Java, shell and JSON), goals, the notebook, lasting memory, the page tools,
+web search and page reading, throwaway VMs, a Python session that keeps its state, serial ports, and taking care of
+the model server.
