@@ -96,6 +96,11 @@ pub enum Message {
         thinking: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         calls: Vec<ToolCall>,
+        /// Whatever the server asked to have sent back with this reply, kept exactly as it came and never read by
+        /// Betty: the signatures on Anthropic thinking blocks, or the reasoning items of the OpenAI Responses API.
+        /// Only the client for the API that wrote it uses it; the others leave it alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_state: Option<Value>,
     },
     /// The result of one tool call, matched to the call by `call_id`.
     Tool {
@@ -133,9 +138,9 @@ impl Message {
     pub fn approx_chars(&self) -> usize {
         match self {
             Message::User { .. } => self.user_text().len(),
-            Message::Assistant { text, thinking, calls } => {
-                text.len() + thinking.len() + calls.iter().map(|c| c.name.len() + c.args_text().len()).sum::<usize>()
-            }
+            Message::Assistant {
+                text, thinking, calls, ..
+            } => text.len() + thinking.len() + calls.iter().map(|c| c.name.len() + c.args_text().len()).sum::<usize>(),
             Message::Tool { output, .. } => output.len(),
         }
     }

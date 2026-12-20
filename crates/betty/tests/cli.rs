@@ -110,3 +110,34 @@ fn prompt_prints_the_prompt_and_its_size() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("Today's date:"));
     assert!(String::from_utf8_lossy(&out.stderr).contains("tokens"));
 }
+
+#[test]
+fn profiles_lists_the_built_in_ones() {
+    let out = betty().arg("profiles").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    for name in ["llama-cpp", "strata", "ollama", "vllm", "anthropic", "openai"] {
+        assert!(text.contains(name), "{name} is missing from:\n{text}");
+    }
+}
+
+#[test]
+fn ask_says_plainly_when_the_server_cant_be_reached() {
+    // Nothing listens on port 9 here, so the connection is refused at once (after Betty's two retries).
+    let out = betty()
+        .args(["ask", "--url", "http://127.0.0.1:9/v1", "hello"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("couldn't reach the model server"));
+}
+
+#[test]
+fn check_refuses_an_unknown_check() {
+    let out = betty()
+        .args(["check", "--only", "nonsense", "--url", "http://127.0.0.1:9/v1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("there is no check called nonsense"));
+}

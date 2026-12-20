@@ -1,0 +1,42 @@
+//! Betty's model clients: how Betty talks to model servers.
+//!
+//! Betty's core loop (in `betty-core`) knows nothing about HTTP. This crate does the talking, over the three open
+//! APIs that model servers speak:
+//!
+//! - **OpenAI chat completions** (`/v1/chat/completions`), which nearly every local engine serves: llama.cpp's
+//!   server, vLLM, Ollama, Strata, Basalt, LM Studio and the rest.
+//! - **Anthropic Messages** (`/v1/messages`), served by Anthropic's cloud API and by some local engines (Strata and
+//!   llama.cpp's server among them).
+//! - **OpenAI Responses** (`/v1/responses`), OpenAI's newer API, served by OpenAI's cloud and by some local engines.
+//!
+//! Which API to use, where the server is and what the model can do all come from a [`Profile`]: a small TOML file,
+//! so a new model or engine needs a file rather than a new build. [`Client`] reads a profile and implements
+//! [`betty_core::Model`], so the agent loop can use any of them.
+//!
+//! [`conformance`] holds the checks that prove an engine speaks its API the way Betty needs: plain and streamed
+//! replies, tool calls, cut-off replies, long prompts, and the server's cache being reused.
+//!
+//! A tour:
+//! - [`profile`]: model profiles, and finding them by name.
+//! - [`client`]: the client itself, and the HTTP around every call.
+//! - [`chat`], [`messages`], [`responses`]: one module per API, each turning Betty's conversation into that API's
+//!   request and its streamed reply back into a [`betty_core::Reply`].
+//! - [`sse`]: reading server-sent events, the streaming format all three APIs use.
+//! - [`text_calls`]: tool calls that a model wrote into its text because the server didn't pick them out, and
+//!   thinking written inline between `<think>` tags.
+//! - [`conformance`]: the checks.
+
+pub mod chat;
+pub mod client;
+pub mod conformance;
+pub mod messages;
+pub mod profile;
+pub mod responses;
+pub mod sse;
+pub mod text_calls;
+
+mod collect;
+mod progress;
+
+pub use client::{CallOptions, Client, ToolChoice};
+pub use profile::{Api, Profile, ProfileError, ToolCallMode};

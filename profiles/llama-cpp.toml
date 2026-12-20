@@ -1,0 +1,17 @@
+# llama.cpp's server (llama-server), speaking OpenAI chat completions.
+#
+# Start the server with its chat template's tool support turned on, for example:
+#   llama-server -m model.gguf --jinja --ctx-size 32768 --port 8080
+# --jinja makes the server use the model's own chat template and pick tool calls out of the reply.
+# docs/models.md explains every field below.
+
+name = "llama.cpp server"
+api = "chat"
+base_url = "http://127.0.0.1:8080/v1"
+# llama-server runs one model and ignores this.
+model = ""
+# Set this to the --ctx-size the server was started with, so replies are sized to the room left.
+context = 32768
+max_reply = 32768
+# The server's chat templates read the model's thinking back from reasoning_content.
+send_thinking = true

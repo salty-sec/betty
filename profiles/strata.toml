@@ -1,0 +1,12 @@
+# Strata, speaking OpenAI chat completions. Strata also serves /v1/messages and /v1/responses, so the api line can
+# be changed to "messages" or "responses" to use those instead. docs/models.md explains every field.
+
+name = "Strata"
+api = "chat"
+# Change the port to the one your Strata server listens on.
+base_url = "http://127.0.0.1:8080/v1"
+model = ""
+# Set this to the context size Strata was started with.
+context = 32768
+max_reply = 32768
+send_thinking = true

@@ -1,6 +1,6 @@
 # The session log
 
-When asked (`betty script ... --log-dir DIR`), Betty writes a log of the session as it goes: one JSON object per
+When asked (`betty ask ... --log-dir DIR` or `betty script ... --log-dir DIR`), Betty writes a log of the session as it goes: one JSON object per
 line, in a file named after the session, such as `20261220-035650.jsonl`. The log is how a session can be read back,
 carried on later and measured afterwards, and because it is written line by line, a crash loses at most the line
 being written.
@@ -10,7 +10,10 @@ Each line is one record with a `t` field (seconds since the log was opened) and 
 - **`session`**, written first, and again each time the log is opened to carry a session on: the log `format`
   (currently 1), the session `id`, the working folder (`cwd`), the `model` name and when it `started`, as `YYYYMMDD-HHMMSS` in UTC.
 - **`message`**: one entry of the conversation, exactly as Betty keeps it (a user message, a model reply with its tool
-  calls, or a tool result). Read in order, the messages are the whole conversation.
+  calls, or a tool result). Read in order, the messages are the whole conversation. A model reply can carry a
+  `server_state` field: whatever the server asked to have sent back with that reply (Anthropic's signed thinking, or
+  the Responses API's encrypted reasoning), kept exactly as it came. Betty never reads it; see
+  `decisions/0004-what-the-server-asks-back.md`.
 - **`event`**: a `step` event (one model call's costs) or a `turn_end` event. Streaming events aren't logged, because
   the messages already hold the text.
 

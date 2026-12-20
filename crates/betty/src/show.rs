@@ -27,12 +27,21 @@ impl Sink for JsonLines {
 pub struct Terminal {
     /// The last thing printed was the model's streaming text, with no newline after it yet.
     mid_text: AtomicBool,
+    /// The last thing printed was the model's streaming thinking (on standard error), with no newline after it yet.
+    mid_thinking: AtomicBool,
 }
 
 impl Terminal {
     fn end_text(&self) {
         if self.mid_text.swap(false, Ordering::SeqCst) {
             println!();
+        }
+        self.end_thinking();
+    }
+
+    fn end_thinking(&self) {
+        if self.mid_thinking.swap(false, Ordering::SeqCst) {
+            eprintln!();
         }
     }
 }
@@ -54,13 +63,20 @@ impl Sink for Terminal {
             }
             Event::TurnStart { .. } => {}
             Event::Text { delta } => {
+                self.end_thinking();
                 print!("{delta}");
                 let _ = std::io::stdout().flush();
                 self.mid_text.store(true, Ordering::SeqCst);
             }
             Event::Thinking { delta } => {
-                self.end_text();
-                eprintln!("(thinking) {}", delta.trim());
+                if self.mid_text.swap(false, Ordering::SeqCst) {
+                    println!();
+                }
+                if !self.mid_thinking.swap(true, Ordering::SeqCst) {
+                    eprint!("(thinking) ");
+                }
+                eprint!("{delta}");
+                let _ = std::io::stderr().flush();
             }
             Event::ToolProgress { name, chars, path } => {
                 eprintln!("  … {name} {}: {chars} characters so far", path.unwrap_or_default());

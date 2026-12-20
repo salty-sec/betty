@@ -1,0 +1,9 @@
+# llama.cpp's server (llama-server), speaking the Anthropic Messages API it also serves at /v1/messages.
+# Start the server the same way as for the llama-cpp profile (with --jinja). docs/models.md explains every field.
+
+name = "llama.cpp server (Messages API)"
+api = "messages"
+base_url = "http://127.0.0.1:8080/v1"
+model = "local"
+context = 32768
+max_reply = 32768

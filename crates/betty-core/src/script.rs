@@ -225,6 +225,7 @@ impl Model for ScriptedModel {
                 usage: reply.usage,
                 stop,
                 calls_from_text: false,
+                server_state: None,
             })
         })
     }

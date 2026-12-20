@@ -14,11 +14,24 @@ Betty is being built milestone by milestone, in the order `docs/SPEC.md` lists t
 
 Milestone 1, the skeleton, is in place: the agent loop at the heart of Betty, with its messages, events, approvals,
 time limits, clean stopping, session log and prompt assembly, all covered by tests that run against a scripted model.
-What Betty can't do yet is talk to a real model; the clients for model servers arrive in milestone 2, and the real
-tools (running commands, editing files and the rest) in milestone 3.
 
-You can already watch the loop work. After building (see below), this runs a whole turn against a scripted model
-that reads a file, fixes a typo and checks its work, asking you before each change:
+Milestone 2 connects Betty to real model servers. It has a client for each of the three open APIs that servers speak
+(OpenAI chat completions, Anthropic Messages and OpenAI Responses), model profiles kept in plain files, and a set of
+conformance checks that prove a server speaks its API the way Betty needs. CI runs those checks against llama.cpp's
+server on every change. What Betty can't do yet is use tools of its own; running commands, editing files and the rest
+arrive in milestone 3.
+
+With a model server running (llama.cpp's server on its usual port, for example), you can talk to the model through
+Betty, and check how well the server keeps to its API:
+
+```sh
+cargo run --release -- ask -p llama-cpp "What is the capital of Norway?"
+cargo run --release -- check -p llama-cpp
+```
+
+`docs/models.md` explains profiles, the checks and how to add your own engine, and `docs/compatibility.md` lists the
+engines tried so far. You can also watch the loop work with no server at all: this runs a whole turn against a
+scripted model that reads a file, fixes a typo and checks its work, asking you before each change:
 
 ```sh
 cargo run -- script examples/scripts/read-and-fix.json

@@ -18,9 +18,15 @@ from here.
   cancelling, time limits, output clipping, reply sizing, session log, prompt from files, scripted model and tools),
   the `betty` command (`betty script`, `betty prompt`), CI, `BUILDING.md` and the docs below. The loop has only been
   run against the scripted model: there is no model client yet.
-- **Milestone 2 (talks to any engine): next.** Three model clients (OpenAI chat completions, Anthropic Messages,
-  OpenAI Responses), each in its own crate implementing `betty_core::Model`; model profiles as data files; the
-  conformance suite. Clients must send `ToolCall::raw` back byte for byte (see `docs/decisions/0002`).
+- **Milestone 2 (talks to any engine): built.** `betty-models` has the three clients (OpenAI chat completions,
+  Anthropic Messages, OpenAI Responses) in one crate (`docs/decisions/0003`), model profiles as TOML files (`profiles/`,
+  also built in), tool calls written as text, and the conformance checks (`betty check`). Clients send `ToolCall::raw`
+  back byte for byte (`docs/decisions/0002`); replies keep what a server asks back in `server_state`
+  (`docs/decisions/0004`). CI runs the checks against llama.cpp's server with a tiny test model
+  (`scripts/conformance-llama-cpp.sh`). Tested by hand against llama.cpp's server and Ollama (`docs/compatibility.md`);
+  not yet against Strata, Basalt, vLLM, a real model, or the cloud APIs.
+- **Milestone 3 (Claude Code's features): next.** Tools, approvals and modes, plan mode, questions, skills, hooks,
+  compaction, resume and rewind, pictures, effort, MCP, the sandbox.
 
 ## Working rules
 

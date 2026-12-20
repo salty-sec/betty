@@ -1,0 +1,14 @@
+# vLLM's OpenAI-compatible server, speaking chat completions.
+#
+# Start it with tool calling on, for example:
+#   vllm serve Qwen/Qwen3-8B --enable-auto-tool-choice --tool-call-parser hermes --max-model-len 32768
+# vLLM also serves /v1/responses, so api can be "responses" too. docs/models.md explains every field.
+
+name = "vLLM"
+api = "chat"
+base_url = "http://127.0.0.1:8000/v1"
+# vLLM wants the model's name exactly as it was given to `vllm serve`.
+model = "Qwen/Qwen3-8B"
+# Set this to the --max-model-len the server was started with.
+context = 32768
+max_reply = 16384

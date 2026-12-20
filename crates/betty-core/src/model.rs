@@ -1,8 +1,9 @@
 //! What a model client provides, and what a model's reply looks like.
 //!
-//! Betty's core knows nothing about HTTP or any particular API. A model client (milestone 2 brings one for OpenAI
-//! chat completions, one for Anthropic Messages and one for OpenAI Responses) implements [`Model`]: it takes a
+//! Betty's core knows nothing about HTTP or any particular API. A model client (there is one for OpenAI chat
+//! completions, one for Anthropic Messages and one for OpenAI Responses) implements [`Model`]: it takes a
 //! [`Request`], streams pieces of the reply back as [`Delta`]s while they arrive, and returns the whole [`Reply`].
+//! The clients live in the `betty-models` crate.
 
 use crate::{
     BoxFuture,
@@ -95,6 +96,8 @@ pub struct Reply {
     /// The tool calls came back written inside the text (as some models do when the server doesn't parse them) and
     /// the client pulled them out, rather than arriving as structured calls. Worth knowing when measuring a model.
     pub calls_from_text: bool,
+    /// What the server asked to have sent back with this reply (see `Message::Assistant::server_state`).
+    pub server_state: Option<Value>,
 }
 
 /// Why a model call failed.

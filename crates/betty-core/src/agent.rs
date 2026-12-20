@@ -266,6 +266,7 @@ impl Agent {
                 text: reply.text,
                 thinking: reply.thinking,
                 calls: reply.calls,
+                server_state: reply.server_state,
             });
             if calls.is_empty() {
                 let reason = if reply.stop == Stop::Length {

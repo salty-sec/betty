@@ -4,8 +4,8 @@ This page describes the code as it stands, for someone about to change it. `SPEC
 
 ## The packages
 
-Betty is a Cargo workspace. Today it has two packages, and each later milestone adds more beside them (model clients,
-tools, front ends), so that the core never grows a dependency on any of them.
+Betty is a Cargo workspace. Today it has three packages, and each later milestone adds more beside them (tools, front
+ends), so that the core never grows a dependency on any of them.
 
 **`betty-core`** holds the agent loop and everything the loop needs to know about: the conversation, model replies,
 tools, approvals, events, the session log and the prompt. It talks to no network and starts no process. Everything
@@ -13,8 +13,35 @@ that does (the model client, the tools, the person approving changes, whoever is
 from outside through a small trait. That is what lets the same loop run in the tests, in the terminal, and later
 behind Shannon v2, and it is why the whole loop can be tested without a GPU.
 
-**`betty`** is the command. In milestone 1 it can run the loop against a scripted model (`betty script`) and print the
-system prompt (`betty prompt`).
+**`betty-models`** holds the model clients, which implement the core's `Model` trait over HTTP: one module per API
+(`chat` for OpenAI chat completions, `messages` for Anthropic Messages, `responses` for OpenAI Responses), and the
+parts they share. `docs/models.md` describes them from the user's side; the next section describes how they work.
+
+**`betty`** is the command. It talks to a model server through a profile (`betty ask`), runs the conformance checks
+(`betty check`), lists profiles (`betty profiles`), runs the loop against a scripted model (`betty script`) and prints
+the system prompt (`betty prompt`).
+
+## How a model call works
+
+A `Client` is made from a `Profile` (a TOML file: which API, where the server is, the model, its context size and the
+server's quirks). Each call:
+
+1. builds the request body in the profile's API's own form (`chat::body`, `messages::body`, `responses::body`), from
+   the system prompt, the conversation, the tools and the reply limit. Tool calls go back with their raw text where
+   the API carries text (chat completions and Responses), and with the model's key order kept where it carries an
+   object (Messages). The profile's extra `[body]` fields and effort level are merged in last;
+2. sends it, trying again a couple of times if the server can't be reached or says it's busy, but never once any of
+   the reply has arrived;
+3. reads the streamed reply. `sse::SseParser` cuts the bytes into server-sent events, the API's stream reader
+   (`ChatStream`, `MessagesStream`, `ResponsesStream`) reads each event, and hands text, thinking and tool-call pieces
+   to a `Collector`, which passes deltas on to the loop as they arrive and keeps time;
+4. finishes the reply in the `Collector`: thinking written inline between `<think>` tags is separated out, tool calls
+   written into the text are picked out when the server returned none (`text_calls`), a reply exactly as long as the
+   limit counts as cut off, and anything the API wants sent back with the reply (Anthropic's signed thinking, the
+   Responses API's encrypted reasoning) is kept in `server_state`.
+
+A stream that ends before the server says the reply is finished is an error, not a short reply. The conformance
+checks (`conformance`) run fixed requests through the same client against a live server.
 
 ## What a turn does
 
@@ -40,8 +67,9 @@ next request otherwise.
 ## The interfaces
 
 - **`Model`**: `complete(request, on_delta) -> Reply`. The request holds the system prompt, the conversation, the
-  tools, where the current turn began (thinking from earlier turns isn't sent back) and the reply limit. Milestone 2
-  adds clients for OpenAI chat completions, Anthropic Messages and OpenAI Responses.
+  tools, where the current turn began (thinking from earlier turns isn't sent back) and the reply limit. The clients
+  in `betty-models` implement it for OpenAI chat completions, Anthropic Messages and OpenAI Responses, and the
+  scripted model in `betty_core::script` implements it for tests.
 - **`Tool`**: a spec (name, description, argument schema), whether it changes things, and `call(args, ctx)`.
   Milestone 3 brings the real tools.
 - **`Approver`**: says yes or no, with a reason, to a call that changes things. Milestone 3 adds permission modes and
@@ -66,7 +94,7 @@ These come from the lab's measurements with Nyquist and Claude Code (see `SPEC.m
 
 ## What is deliberately not here yet
 
-Model clients, real tools, permission modes, compaction and trimming, resume and rewind commands, the JSON-lines input
-side of the protocol (taking requests and approvals from an app), ACP, the sandbox, memory, subagents and the bench
-all belong to later milestones. The types were shaped with them in mind (for example, a user message is a list of
+Real tools, permission modes, compaction and trimming, resume and rewind commands, pictures, changing effort during a
+session, holding requests while a server restarts, the JSON-lines input side of the protocol (taking requests and
+approvals from an app), ACP, the sandbox, memory, subagents and the bench all belong to later milestones. The types were shaped with them in mind (for example, a user message is a list of
 parts so pictures can join it), but none of them is started.

@@ -1,2 +1,5 @@
 /target
 *.swp
+# Made by scripts/conformance-llama-cpp.sh
+/.llama.cpp
+/.conformance
