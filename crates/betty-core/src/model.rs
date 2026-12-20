@@ -1,0 +1,139 @@
+//! What a model client provides, and what a model's reply looks like.
+//!
+//! Betty's core knows nothing about HTTP or any particular API. A model client (milestone 2 brings one for OpenAI
+//! chat completions, one for Anthropic Messages and one for OpenAI Responses) implements [`Model`]: it takes a
+//! [`Request`], streams pieces of the reply back as [`Delta`]s while they arrive, and returns the whole [`Reply`].
+
+use crate::{
+    BoxFuture,
+    message::{Message, ToolCall},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A tool as the model sees it: a name, a few plain words about what it does, and a JSON schema for its arguments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// Everything one model call needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub system: &'a str,
+    pub messages: &'a [Message],
+    pub tools: &'a [ToolSpec],
+    /// Where the current turn began in `messages`. Thinking from earlier turns is not sent back: it was for the
+    /// model's own use at the time, and sending it again only costs reading time.
+    pub turn_start: usize,
+    /// The longest reply to ask for. The loop sizes it to the room left in the context window, so a long reply
+    /// stops cleanly at a known limit instead of running into the end of the context.
+    pub max_tokens: Option<u32>,
+}
+
+/// A piece of the reply as it streams in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Delta {
+    Text(String),
+    Thinking(String),
+    /// A tool call's arguments are still arriving (a big file being written): how many characters so far, and the
+    /// file's path once it is known. Without this, a long write looks like nothing happening.
+    ToolProgress {
+        name: String,
+        chars: usize,
+        path: Option<String>,
+    },
+}
+
+/// What one model call cost. Every call's usage goes to the sink and the session log, because measuring is part of
+/// what Betty is for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    /// Tokens in the request, as the server counted them.
+    pub prompt_tokens: u64,
+    /// Of those, how many the server already had in its cache and did not read again.
+    pub cached_tokens: u64,
+    /// Tokens the model wrote.
+    pub completion_tokens: u64,
+    /// The server's own reading and writing speeds in tokens a second, when it reports them (llama.cpp's server and
+    /// Strata do).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_tps: Option<f64>,
+    /// Seconds from sending the request to the first token, and to the end of the reply.
+    pub first_token_s: f64,
+    pub total_s: f64,
+}
+
+/// Why the model stopped writing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    /// It finished what it had to say.
+    #[default]
+    End,
+    /// It stopped to have its tool calls run.
+    ToolUse,
+    /// It reached the reply limit.
+    Length,
+    /// Anything else the server reported.
+    Other,
+}
+
+/// A whole reply.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub thinking: String,
+    pub calls: Vec<ToolCall>,
+    pub usage: Usage,
+    pub stop: Stop,
+    /// The tool calls came back written inside the text (as some models do when the server doesn't parse them) and
+    /// the client pulled them out, rather than arriving as structured calls. Worth knowing when measuring a model.
+    pub calls_from_text: bool,
+}
+
+/// Why a model call failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelError {
+    /// The server couldn't be reached, or the connection broke partway.
+    Unreachable(String),
+    /// The server answered with an error. `status` is the HTTP status when there was one.
+    Server { status: Option<u16>, message: String },
+    /// The server answered, but the reply couldn't be understood.
+    BadReply(String),
+}
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModelError::Unreachable(e) => write!(f, "couldn't reach the model server: {e}"),
+            ModelError::Server {
+                status: Some(s),
+                message,
+            } => write!(f, "the model server answered {s}: {message}"),
+            ModelError::Server { status: None, message } => write!(f, "the model server reported: {message}"),
+            ModelError::BadReply(e) => write!(f, "couldn't understand the model server's reply: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+/// A model client.
+pub trait Model: Send + Sync {
+    /// A name for people and logs (for example the model and the server it runs on). It is never put in the prompt:
+    /// a model told a name tends to start claiming it (lab finding, 2026-11-29).
+    fn name(&self) -> &str;
+
+    /// Send the conversation, call `on_delta` as text and thinking arrive, and return the whole reply.
+    fn complete<'a>(
+        &'a self,
+        req: Request<'a>,
+        on_delta: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<Reply, ModelError>>;
+}

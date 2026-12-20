@@ -1,0 +1,35 @@
+# The Betty workspace. Each folder under crates/ is one Rust package; BUILDING.md explains what each one is for.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The oldest Rust that Betty is checked against in CI. Newer is fine.
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/salty-sec/betty"
+publish = false
+
+[workspace.dependencies]
+betty-core = { path = "crates/betty-core" }
+serde = { version = "1", features = ["derive"] }
+# preserve_order keeps a tool call's keys in the order the model wrote them (see docs/decisions/0002).
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", default-features = false }
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+# Release builds: smaller and faster, at the cost of a slower build.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

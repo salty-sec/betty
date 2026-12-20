@@ -10,9 +10,31 @@ desktop app, Shannon v2, lives in its own repository.
 
 ## Where this project stands
 
-Betty is at the very start. This repository holds the agreed design, in `docs/SPEC.md`, and nothing else yet. The
-code arrives milestone by milestone, in the order the spec lists them, and this readme will grow to explain how to
-build and run each part as it lands.
+Betty is being built milestone by milestone, in the order `docs/SPEC.md` lists them.
+
+Milestone 1, the skeleton, is in place: the agent loop at the heart of Betty, with its messages, events, approvals,
+time limits, clean stopping, session log and prompt assembly, all covered by tests that run against a scripted model.
+What Betty can't do yet is talk to a real model; the clients for model servers arrive in milestone 2, and the real
+tools (running commands, editing files and the rest) in milestone 3.
+
+You can already watch the loop work. After building (see below), this runs a whole turn against a scripted model
+that reads a file, fixes a typo and checks its work, asking you before each change:
+
+```sh
+cargo run -- script examples/scripts/read-and-fix.json
+```
+
+## Building it
+
+`BUILDING.md` walks through building Betty from source, step by step, including what to do when a step fails. In
+short, with Rust 1.88 or newer installed:
+
+```sh
+cargo build --release
+cargo test
+```
+
+The program ends up at `target/release/betty`. `docs/architecture.md` explains how the code fits together.
 
 ## Why it exists
 

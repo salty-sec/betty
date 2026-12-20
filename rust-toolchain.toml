@@ -1,0 +1,5 @@
+# Which Rust to use when building Betty. rustup reads this file and fetches the stable toolchain with the two
+# components CI uses: rustfmt (formatting) and clippy (lints).
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

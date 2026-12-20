@@ -1,0 +1,22 @@
+[package]
+name = "betty"
+description = "The betty command: runs Betty's agent loop from the terminal."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "betty"
+path = "src/main.rs"
+
+[dependencies]
+betty-core.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "io-std", "sync"] }
+
+[lints]
+workspace = true
