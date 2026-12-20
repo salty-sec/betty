@@ -1,0 +1,9 @@
+{
+  "prompt": "Say hello.",
+  "replies": [
+    {
+      "text": "Hello! I'm running on a scripted model, so this answer was written in advance.",
+      "usage": { "prompt_tokens": 412, "completion_tokens": 18, "first_token_s": 0.2, "total_s": 0.9 }
+    }
+  ]
+}

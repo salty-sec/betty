@@ -1,0 +1,49 @@
+{
+  "prompt": "The greeting in hello.py is misspelled. Please fix it.",
+  "tools": [
+    {
+      "name": "read_file",
+      "description": "Read a text file.",
+      "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] },
+      "outputs": ["print(\"Helo, world\")\n"]
+    },
+    {
+      "name": "edit_file",
+      "description": "Replace one piece of text in a file with another.",
+      "parameters": {
+        "type": "object",
+        "properties": { "path": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } },
+        "required": ["path", "old", "new"]
+      },
+      "changes_things": true,
+      "outputs": ["hello.py: 1 replacement made"]
+    },
+    {
+      "name": "run",
+      "description": "Run a shell command in the working folder.",
+      "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] },
+      "changes_things": true,
+      "outputs": ["Hello, world\n"]
+    }
+  ],
+  "replies": [
+    {
+      "thinking": "I should look at the file before changing it.",
+      "calls": [{ "name": "read_file", "raw": "{\"path\": \"hello.py\"}" }],
+      "usage": { "prompt_tokens": 1180, "completion_tokens": 22, "first_token_s": 0.4, "total_s": 1.1 }
+    },
+    {
+      "text": "The word \"Hello\" is missing an l. Fixing it now.",
+      "calls": [{ "name": "edit_file", "raw": "{\"path\": \"hello.py\", \"old\": \"Helo\", \"new\": \"Hello\"}" }],
+      "usage": { "prompt_tokens": 1240, "cached_tokens": 1180, "completion_tokens": 41, "first_token_s": 0.1, "total_s": 1.6 }
+    },
+    {
+      "calls": [{ "name": "run", "raw": "{\"command\": \"python3 hello.py\"}" }],
+      "usage": { "prompt_tokens": 1301, "cached_tokens": 1240, "completion_tokens": 19, "first_token_s": 0.1, "total_s": 0.7 }
+    },
+    {
+      "text": "Fixed: hello.py now prints \"Hello, world\", and I ran it to check.",
+      "usage": { "prompt_tokens": 1330, "cached_tokens": 1301, "completion_tokens": 17, "first_token_s": 0.1, "total_s": 0.6 }
+    }
+  ]
+}

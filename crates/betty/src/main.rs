@@ -1,0 +1,209 @@
+//! The `betty` command.
+//!
+//! In milestone 1 Betty has its core loop but no model client yet (those arrive in milestone 2), so the command
+//! offers two things:
+//!
+//! - `betty script FILE` runs the real loop against a scripted model and scripted tools, so you can watch a whole
+//!   turn (streaming text, tool calls, approvals, results, the per-call costs) without a model server.
+//! - `betty prompt` prints the system prompt Betty would send from a folder, with its rough size in tokens.
+
+mod approve;
+mod show;
+
+use betty_core::{
+    Agent, Cancel, EndReason, Limits, SessionLog, ToolCtx,
+    prompt::{PromptSources, assemble, rough_tokens},
+    script::Script,
+    time::utc_now,
+};
+use clap::{Parser, Subcommand};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
+
+#[derive(Parser)]
+#[command(name = "betty", version, about = "Betty, an open agent harness for local models.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run one turn of the agent loop against a scripted model, from a script file (see docs/scripts.md).
+    Script {
+        /// The script file.
+        file: PathBuf,
+        /// What the user asks. Defaults to the script's own `prompt`.
+        prompt: Option<String>,
+        /// Print every event as one JSON object per line (the form an app reads), instead of text for people.
+        #[arg(long)]
+        jsonl: bool,
+        /// Say yes to every tool call that changes things, without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Write a session log into this folder.
+        #[arg(long, value_name = "DIR")]
+        log_dir: Option<PathBuf>,
+        /// The context window to pretend the model has, in tokens, so replies are sized to the room left.
+        #[arg(long, value_name = "TOKENS")]
+        context: Option<u64>,
+        /// The most model calls in the turn.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        max_steps: u32,
+        /// A prompt folder to use instead of the built-in prompt.
+        #[arg(long, value_name = "DIR")]
+        prompt_dir: Option<PathBuf>,
+    },
+    /// Print the system prompt Betty would send, and its rough size, without sending it anywhere.
+    Prompt {
+        /// A prompt folder to use instead of the built-in prompt.
+        #[arg(long, value_name = "DIR")]
+        prompt_dir: Option<PathBuf>,
+        /// The working folder whose AGENTS.md (or CLAUDE.md) is added. Defaults to the current folder.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match Cli::parse().command {
+        Command::Prompt { prompt_dir, cwd } => {
+            let cwd = cwd.unwrap_or_else(current_dir);
+            let prompt = assemble(&PromptSources {
+                folder: prompt_dir,
+                cwd,
+                date: utc_now().0,
+            });
+            println!("{prompt}");
+            eprintln!(
+                "\n[about {} tokens, {} characters]",
+                rough_tokens(&prompt),
+                prompt.chars().count()
+            );
+            ExitCode::SUCCESS
+        }
+        Command::Script {
+            file,
+            prompt,
+            jsonl,
+            yes,
+            log_dir,
+            context,
+            max_steps,
+            prompt_dir,
+        } => {
+            run_script(ScriptArgs {
+                file,
+                prompt,
+                jsonl,
+                yes,
+                log_dir,
+                context,
+                max_steps,
+                prompt_dir,
+            })
+            .await
+        }
+    }
+}
+
+struct ScriptArgs {
+    file: PathBuf,
+    prompt: Option<String>,
+    jsonl: bool,
+    yes: bool,
+    log_dir: Option<PathBuf>,
+    context: Option<u64>,
+    max_steps: u32,
+    prompt_dir: Option<PathBuf>,
+}
+
+async fn run_script(args: ScriptArgs) -> ExitCode {
+    let text = match std::fs::read_to_string(&args.file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("betty: couldn't read {}: {e}", args.file.display());
+            return ExitCode::from(2);
+        }
+    };
+    let script = match Script::from_json(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("betty: {} isn't a valid script: {e}", args.file.display());
+            return ExitCode::from(2);
+        }
+    };
+    let Some(request) = args.prompt.or_else(|| script.prompt.clone()) else {
+        eprintln!("betty: say what the user asks, either after the file name or as the script's \"prompt\"");
+        return ExitCode::from(2);
+    };
+
+    let cwd = current_dir();
+    let (date, stamp) = utc_now();
+    let system = assemble(&PromptSources {
+        folder: args.prompt_dir,
+        cwd: cwd.clone(),
+        date,
+    });
+    let (model, tools) = script.build();
+    let sink: Arc<dyn betty_core::Sink> = if args.jsonl {
+        Arc::new(show::JsonLines)
+    } else {
+        Arc::new(show::Terminal::default())
+    };
+    let approver: Arc<dyn betty_core::Approver> = if args.yes {
+        Arc::new(betty_core::AllowAll)
+    } else {
+        Arc::new(approve::Ask)
+    };
+
+    let mut agent = Agent::new(model, system)
+        .with_tools(tools)
+        .with_ctx(ToolCtx {
+            cwd,
+            ..ToolCtx::default()
+        })
+        .with_approver(approver)
+        .with_sink(sink)
+        .with_limits(Limits {
+            max_steps: args.max_steps,
+            context_tokens: args.context,
+            ..Limits::default()
+        })
+        .with_session_id(stamp.clone());
+    if let Some(dir) = args.log_dir {
+        match SessionLog::create(&dir, &stamp) {
+            Ok(log) => {
+                eprintln!("[session log: {}]", log.path.display());
+                agent = agent.with_log(log);
+            }
+            Err(e) => eprintln!(
+                "betty: couldn't start a session log in {}: {e}; carrying on without one",
+                dir.display()
+            ),
+        }
+    }
+
+    // Ctrl-C stops the turn cleanly; a second Ctrl-C quits at once.
+    let cancel = Cancel::new();
+    let on_ctrl_c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_ctrl_c.cancel();
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    });
+
+    match agent.turn(request, &cancel).await {
+        Ok(EndReason::Done | EndReason::Length) => ExitCode::SUCCESS,
+        Ok(EndReason::MaxSteps) => ExitCode::from(3),
+        Ok(EndReason::Cancelled) => ExitCode::from(130),
+        Ok(EndReason::Error) | Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn current_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}

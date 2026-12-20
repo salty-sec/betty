@@ -1,0 +1,53 @@
+# Checks every push and pull request: formatting, lints, tests, and a run of the example scripts.
+# BUILDING.md explains what each of these commands does, for anyone running them by hand.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fail on any compiler warning, so warnings never pile up.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: Format, lint, test (stable Rust, Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Lints
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --all-targets --locked
+      - name: Documentation builds
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Example scripts run
+        run: |
+          cargo run --locked -- script examples/scripts/hello.json
+          cargo run --locked -- script examples/scripts/read-and-fix.json --yes
+          cargo run --locked -- script examples/scripts/read-and-fix.json --yes --jsonl > /dev/null
+
+  oldest-rust:
+    name: Build and test on the oldest supported Rust (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        # rust-toolchain.toml asks for stable; +1.88 overrides it for this job.
+        run: cargo +1.88 test --all-targets --locked
