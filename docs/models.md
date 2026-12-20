@@ -46,13 +46,23 @@ into the `betty` program, so they work from anywhere):
 
 When you pass `--profile NAME` (or `-p NAME`), Betty looks for it in this order and uses the first it finds:
 
-1. `NAME` as a path to a file, such as `--profile ~/models/qwen.toml`;
-2. `NAME.toml` in a `profiles` folder in the current folder;
-3. `NAME.toml` in your own profiles folder, `~/.config/betty/profiles/` (or `$XDG_CONFIG_HOME/betty/profiles/` if you
+1. `NAME` as a path to a file, when it is written as one: with a `/` in it or ending in `.toml`, such as
+   `--profile ~/models/qwen.toml` or `--profile ./profiles/rig.toml`;
+2. `NAME.toml` in your own profiles folder, `~/.config/betty/profiles/` (or `$XDG_CONFIG_HOME/betty/profiles/` if you
    set that variable);
-4. the profiles built into Betty.
+3. the profiles built into Betty;
+4. `NAME.toml` in a `profiles` folder in the current folder, but only when the project is one you've said you trust
+   (it is listed under `trusted_projects` in your own `settings.toml`; see `settings.md`).
 
 So to change a built-in profile, copy it into `~/.config/betty/profiles/` and edit your copy; yours wins.
+
+A project's own `profiles/` folder comes last, and only with trust, because a profile decides where your requests
+go and which environment variable's key is sent with them. Without that rule, a repository you cloned could ship a
+`profiles/llama-cpp.toml` (the default) or a file named like your cloud profile, pointing at someone else's server
+and naming a key such as `GITHUB_TOKEN`, and your code and key would go there the moment you ran Betty in it (see
+`decisions/0009-project-settings-need-trust-to-loosen.md`). An untrusted project's profile can still be used by giving
+its path. Whenever a profile comes from a file, Betty says which file on standard error, and `betty profiles` shows
+where each one lives.
 
 ### Writing a profile
 
@@ -107,13 +117,17 @@ on a server without vision.
 **`tool_calls`** (default: `"auto"`). What to do about tool calls a model writes into its text. With `"auto"`, Betty
 uses the server's structured tool calls, and when a reply has none it looks for calls written into the text in the
 common shapes (`<tool_call>` blocks, Qwen 3 Coder's `<function=...>` form, Mistral's `[TOOL_CALLS]`, Llama's
-`<|python_tag|>`). That makes models work on servers that weren't started with their tool parser. With `"native"`,
-Betty uses only structured calls and leaves the text exactly as the model wrote it; the cloud profiles use this.
+`<|python_tag|>`). That makes models work on servers that weren't started with their tool parser. So that ordinary
+text never turns into a real call, a call's marker counts only at the start of a line and outside a ```` ``` ```` code
+block, and only calls naming one of the offered tools are taken; anything else stays in the reply as text, and the
+words a model writes before, between and after its calls are kept. With `"native"`, Betty uses only structured
+calls and leaves the text exactly as the model wrote it; the cloud profiles use this.
 
 **`tool_choice`** (default: true). Whether the server honours a request to make the model call a tool. Ollama, for
 one, ignores it; its profile turns this off so Betty doesn't rely on it.
 
-**`parallel_tool_calls`** (default: true). Allow several tool calls in one reply.
+**`parallel_tool_calls`** (default: true). Allow several tool calls in one reply. Betty sends the setting either
+way (`parallel_tool_calls: false` when it is off), because servers allow several calls unless told not to.
 
 **`send_thinking`** (default: false). Send the model's thinking from the current turn back to the server with each
 request, as `reasoning_content` in chat completions. Models that think between tool calls do better when they can see
@@ -145,7 +159,14 @@ reply that breaks partway is never tried again, because it may already have done
 for the next piece of a reply. Reading a long prompt on a slow machine can take minutes before the first token, hence
 the generous idle limit.
 
-**`[headers]`**. Extra HTTP headers to send with every request.
+**`[headers]`**. Extra HTTP headers to send with every request. `${NAME}` in a value is replaced by the environment
+variable `NAME`, so a key that a server wants in a header of its own stays out of the profile. If the variable isn't
+set, Betty says so and stops before sending anything.
+
+```toml
+[headers]
+x-goog-api-key = "${GEMINI_API_KEY}"
+```
 
 **`[body]`**. Extra fields merged into every request body, written as TOML. This is where engine-specific settings
 go: sampling settings, llama.cpp's `cache_prompt`, vLLM's `chat_template_kwargs`, and so on. For example:
@@ -159,7 +180,10 @@ chat_template_kwargs = { enable_thinking = true }
 
 **`[effort.LEVEL]`** and **`effort_level`**. Effort levels in the engine's own words: each level names the fields it
 adds to a request (a thinking budget, `reasoning_effort`, a template switch), and `effort_level` picks one. The
-Anthropic profile, for instance, maps `low`, `medium` and `high` to thinking budgets. `effort_level` is where a
+Anthropic profile, for instance, maps `low`, `medium` and `high` to thinking budgets. Anthropic's API wants a
+thinking budget of at least 1,024 tokens and less than the reply limit, and Betty shrinks the reply limit to the room
+left in the context, so a budget is lowered to fit, and a call with too little room for any thinking (or one that
+makes the model call a tool, which the API refuses with thinking on) goes without it. `effort_level` is where a
 session starts; `/effort LEVEL` in `betty ask` changes it for the calls that follow, and `/effort none` turns it off.
 
 Betty refuses a profile with a misspelt field name rather than silently ignoring it, so a typo shows up straight away.
@@ -273,4 +297,8 @@ notice, and the conformance checks still report what the server itself did.
   as thinking.
 - **Missing or repeated call ids.** Every call gets its own id, because its result is matched to it.
 - **A stream that just stops.** If the connection closes before the server says the reply is finished, Betty reports
-  an error rather than passing off half a reply as a whole one.
+  an error rather than passing off half a reply as a whole one. A server that accepts the connection and then says
+  nothing is given up on after `idle_timeout_s`, like one that goes quiet partway, and a reply far larger than any
+  model's answer (64 MB) is refused rather than read into memory.
+- **Parallel calls keyed oddly.** Some servers leave out a streamed call's `index`, or send every call under index 0
+  with its own id. Betty keeps calls apart by their ids, so two calls never run together into one.

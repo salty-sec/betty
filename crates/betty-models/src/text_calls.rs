@@ -15,6 +15,10 @@
 //!
 //! and thinking written between `<think>` and `</think>` at the start of the reply.
 //!
+//! Ordinary text mustn't turn into a real call, so a marker counts only at the start of a line (after any spaces or
+//! tabs) and outside a ``` code block, and a call counts only when it names one of the tools the request offered. Text
+//! the model wrote around its calls is kept.
+//!
 //! While a reply streams, [`ContentFilter`] sends thinking to the thinking stream and holds back anything from the
 //! start of a tool call on, so the person watching doesn't see raw call markup. After the reply, [`split_think`] and
 //! [`extract_calls`] take the whole text apart.
@@ -46,18 +50,24 @@ pub struct ContentFilter {
     look_for_calls: bool,
     /// Text that followed `</think>` starts with blank lines that aren't worth showing.
     strip_lead: bool,
+    /// The text still to be sorted starts at the start of a line, where a call's marker may come.
+    line_start: bool,
+    /// Inside a ``` code block, where a call's marker is only an example.
+    in_fence: bool,
     held: String,
 }
 
 impl ContentFilter {
     /// `think_open`: the prompt itself opened a `<think>` block, so the reply begins inside it. `look_for_calls`:
-    /// hold back text from the first tool-call marker on.
+    /// hold back text from the first tool-call marker on (at the start of a line, outside a code block).
     pub fn new(think_open: bool, look_for_calls: bool) -> Self {
         ContentFilter {
             state: if think_open { State::Think } else { State::Start },
             pending: String::new(),
             look_for_calls,
             strip_lead: false,
+            line_start: true,
+            in_fence: false,
             held: String::new(),
         }
     }
@@ -105,6 +115,7 @@ impl ContentFilter {
                         self.state = State::Think;
                     } else {
                         self.state = State::Text;
+                        self.line_start = true;
                     }
                 }
                 State::Think => {
@@ -116,6 +127,7 @@ impl ContentFilter {
                         self.pending = self.pending[at + THINK_CLOSE.len()..].to_string();
                         self.state = State::Text;
                         self.strip_lead = true;
+                        self.line_start = true;
                     } else {
                         let keep = partial_suffix(&self.pending, &[THINK_CLOSE]);
                         let send = self.pending.len() - keep;
@@ -136,34 +148,83 @@ impl ContentFilter {
                         self.pending = trimmed.to_string();
                         self.strip_lead = false;
                     }
-                    if self.look_for_calls
-                        && let Some(at) = first_marker(&self.pending)
-                    {
-                        let before = &self.pending[..at];
-                        if !before.is_empty() {
-                            out.push(Delta::Text(before.to_string()));
+                    if !self.look_for_calls {
+                        if !self.pending.is_empty() {
+                            out.push(Delta::Text(std::mem::take(&mut self.pending)));
                         }
-                        self.held = self.pending[at..].to_string();
-                        self.pending.clear();
-                        self.state = State::Held;
                         return;
                     }
-                    let keep = if self.look_for_calls {
-                        partial_suffix(&self.pending, CALL_MARKERS)
-                    } else {
-                        0
-                    };
-                    let send = self.pending.len() - keep;
-                    if send > 0 {
-                        out.push(Delta::Text(self.pending[..send].to_string()));
-                        self.pending.drain(..send);
-                    }
+                    self.sort_lines(out);
                     return;
                 }
                 State::Held => return,
             }
         }
     }
+}
+
+impl ContentFilter {
+    /// Send on the text line by line, holding back from a line that starts a tool call. The start of a line is held
+    /// until it is clear whether it starts a call or a code block; the rest of a line goes straight through.
+    fn sort_lines(&mut self, out: &mut Vec<Delta>) {
+        loop {
+            if self.pending.is_empty() {
+                return;
+            }
+            if !self.line_start {
+                let newline = self.pending.find('\n');
+                let end = newline.map_or(self.pending.len(), |i| i + 1);
+                self.line_start = newline.is_some();
+                out.push(Delta::Text(self.pending.drain(..end).collect()));
+                continue;
+            }
+            let newline = self.pending.find('\n');
+            let end = newline.map_or(self.pending.len(), |i| i + 1);
+            let line = &self.pending[..end];
+            let t = line.trim_start_matches([' ', '\t']);
+            let indent = line.len() - t.len();
+            if t.starts_with(FENCE) {
+                self.in_fence = !self.in_fence;
+            } else if !self.in_fence && CALL_MARKERS.iter().any(|m| t.starts_with(m)) {
+                if indent > 0 {
+                    out.push(Delta::Text(self.pending[..indent].to_string()));
+                }
+                self.held = self.pending[indent..].to_string();
+                self.pending.clear();
+                self.state = State::Held;
+                return;
+            } else if newline.is_none()
+                && (t.is_empty()
+                    || FENCE.starts_with(t)
+                    || (!self.in_fence && CALL_MARKERS.iter().any(|m| m.starts_with(t))))
+            {
+                // Not yet clear what this line is: wait for more of it.
+                return;
+            }
+            self.line_start = newline.is_some();
+            out.push(Delta::Text(self.pending.drain(..end).collect()));
+        }
+    }
+}
+
+/// What opens and closes a code block in Markdown.
+const FENCE: &str = "```";
+
+/// Where the first tool-call marker in `s` starts, counting only a marker at the start of a line (after any spaces or
+/// tabs) and outside a ``` code block. `s` is taken to begin at the start of a line, outside a code block.
+fn find_marker(s: &str) -> Option<usize> {
+    let mut in_fence = false;
+    let mut at = 0;
+    for line in s.split_inclusive('\n') {
+        let t = line.trim_start_matches([' ', '\t']);
+        if t.starts_with(FENCE) {
+            in_fence = !in_fence;
+        } else if !in_fence && CALL_MARKERS.iter().any(|m| t.starts_with(m)) {
+            return Some(at + line.len() - t.len());
+        }
+        at += line.len();
+    }
+    None
 }
 
 /// The length of the longest end of `s` that could be the start of one of `tags`.
@@ -183,10 +244,6 @@ fn partial_suffix(s: &str, tags: &[&str]) -> usize {
     best
 }
 
-fn first_marker(s: &str) -> Option<usize> {
-    CALL_MARKERS.iter().filter_map(|m| s.find(m)).min()
-}
-
 /// Split thinking written inline from the rest of the reply. `think_open`: the prompt opened the `<think>` block, so
 /// everything up to `</think>` is thinking. Returns `None` when the reply holds no inline thinking.
 pub fn split_think(content: &str, think_open: bool) -> Option<(String, String)> {
@@ -204,37 +261,105 @@ pub fn split_think(content: &str, think_open: bool) -> Option<(String, String)> 
     })
 }
 
-/// Find tool calls written into `text`. Returns the text before the first call and the calls, or `None` when the
-/// text holds no recognisable call. Calls come back with empty ids; the loop gives each one its own.
+/// Find tool calls written into `text`, which is taken to begin at the start of a line. Returns the text with the
+/// calls taken out (what the model wrote before, between and after them) and the calls, or `None` when the text holds
+/// no recognisable call to one of `tools`. A marker counts only at the start of a line and outside a ``` code block,
+/// and a group of calls that names none of `tools` stays in the text as it was. Calls come back with empty ids
+/// unless the model gave one; the loop gives each call its own.
 pub fn extract_calls(text: &str, tools: &[ToolSpec]) -> Option<(String, Vec<ToolCall>)> {
-    let Some(at) = first_marker(text) else {
-        return whole_reply_call(text, tools);
-    };
-    let before = text[..at].trim_end().to_string();
-    let rest = &text[at..];
     let mut calls = Vec::new();
-    if rest.starts_with("<tool_call>") || rest.starts_with("<function=") {
-        for block in blocks(rest, "<tool_call>", "</tool_call>") {
-            let body = block.trim();
-            if body.starts_with("<function=") {
-                calls.extend(xml_calls(body, tools));
-            } else if let Some(call) = json_call(body) {
-                calls.push(call);
-            }
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(at) = find_marker(rest) {
+        kept.push_str(&rest[..at]);
+        let group = &rest[at..];
+        let (found, used) = call_group(group, tools);
+        let used = used.max(1).min(group.len());
+        let known: Vec<ToolCall> = found
+            .into_iter()
+            .filter(|c| tools.iter().any(|t| t.name == c.name))
+            .collect();
+        if known.is_empty() {
+            kept.push_str(&group[..used]);
+        } else {
+            calls.extend(known);
         }
-        if calls.is_empty() && rest.starts_with("<function=") {
-            calls.extend(xml_calls(rest, tools));
+        rest = &group[used..];
+    }
+    kept.push_str(rest);
+    if calls.is_empty() {
+        return whole_reply_call(text, tools);
+    }
+    Some((kept.trim().to_string(), calls))
+}
+
+/// The calls in one group starting at a marker, and how much of `s` the group takes up. A group cut off partway
+/// takes the rest of the text.
+fn call_group(s: &str, tools: &[ToolSpec]) -> (Vec<ToolCall>, usize) {
+    const TOOL_CALL_CLOSE: &str = "</tool_call>";
+    const FUNCTION_CLOSE: &str = "</function>";
+    if let Some(body) = s.strip_prefix("<tool_call>") {
+        let (inner, used) = match body.find(TOOL_CALL_CLOSE) {
+            Some(end) => (&body[..end], s.len() - body.len() + end + TOOL_CALL_CLOSE.len()),
+            None => (body, s.len()),
+        };
+        let inner = inner.trim();
+        let calls = if inner.starts_with("<function=") {
+            xml_calls(inner, tools)
+        } else {
+            json_call(inner).into_iter().collect()
+        };
+        return (calls, used);
+    }
+    if s.starts_with("<function=") {
+        let mut used = s.find(FUNCTION_CLOSE).map_or(s.len(), |e| e + FUNCTION_CLOSE.len());
+        // A closing `</tool_call>` whose opening tag the server swallowed goes with the call.
+        let after = s[used..].trim_start();
+        if let Some(r) = after.strip_prefix(TOOL_CALL_CLOSE) {
+            used = s.len() - r.len();
         }
-    } else if let Some(body) = rest.strip_prefix("[TOOL_CALLS]") {
-        calls.extend(mistral_calls(body));
-    } else if let Some(body) = rest.strip_prefix("<|python_tag|>") {
-        for part in body.split(';') {
-            if let Some(call) = json_call(part.trim()) {
-                calls.push(call);
-            }
+        return (xml_calls(&s[..used], tools), used);
+    }
+    if let Some(body) = s.strip_prefix("[TOOL_CALLS]") {
+        let (calls, used) = mistral_calls(body);
+        return (calls, s.len() - body.len() + used);
+    }
+    if let Some(body) = s.strip_prefix("<|python_tag|>") {
+        let (calls, used) = llama_calls(body);
+        return (calls, s.len() - body.len() + used);
+    }
+    (Vec::new(), 0)
+}
+
+/// Llama's `<|python_tag|>` body: one or more call objects, separated by `;` between them (and only there, so a `;`
+/// inside an argument stays where it is). Returns the calls and how much of `body` they take up.
+fn llama_calls(body: &str) -> (Vec<ToolCall>, usize) {
+    let b = body.as_bytes();
+    let mut calls = Vec::new();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && b[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    loop {
+        let mut j = i;
+        skip_ws(&mut j);
+        if j >= b.len() || b[j] != b'{' {
+            break;
+        }
+        let end = value_end(body, j).unwrap_or(body.len());
+        calls.extend(json_call(&body[j..end]));
+        i = end;
+        let mut k = i;
+        skip_ws(&mut k);
+        if k < b.len() && b[k] == b';' {
+            i = k + 1;
+        } else {
+            break;
         }
     }
-    if calls.is_empty() { None } else { Some((before, calls)) }
+    (calls, i)
 }
 
 /// The pieces of `text` between each `open` and its `close` (or the end, for a block cut off partway). Text that
@@ -263,57 +388,101 @@ fn blocks<'a>(text: &'a str, open: &str, close: &str) -> Vec<&'a str> {
     out
 }
 
-/// `{"name": ..., "arguments": {...}}` (or `"parameters"`), keeping the arguments' text exactly as written.
-fn json_call(body: &str) -> Option<ToolCall> {
+/// The parts of a call object, `{"name": ..., "arguments": {...}}` (or `"parameters"`, and an optional `"id"`): the
+/// name, the arguments' text exactly as written (`None` when there are none), and the id.
+fn json_call_parts(body: &str) -> Option<(String, Option<String>, String)> {
     let start = body.find('{')?;
     let body = &body[start..];
     let spans = object_spans(body);
-    let name_span = spans.iter().find(|(k, _)| k == "name")?.1.clone();
-    let name = serde_json::from_str::<String>(&body[name_span]).ok()?;
+    let text_of = |key: &str| {
+        spans
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, r)| serde_json::from_str::<String>(&body[r.clone()]).ok())
+    };
+    let name = text_of("name")?;
+    let id = text_of("id").unwrap_or_default();
     let args = spans
         .iter()
         .find(|(k, _)| k == "arguments" || k == "parameters")
         .map(|(_, r)| &body[r.clone()]);
-    let raw = match args {
-        None => String::new(),
-        // Some models write the arguments as a JSON string holding JSON.
-        Some(a) if a.starts_with('"') => serde_json::from_str::<String>(a).unwrap_or_else(|_| a.to_string()),
-        Some(a) => a.to_string(),
-    };
-    Some(ToolCall::from_raw("", name, raw))
+    let raw = args.map(|a| {
+        if a.starts_with('"') {
+            // Some models write the arguments as a JSON string holding JSON.
+            serde_json::from_str::<String>(a).unwrap_or_else(|_| a.to_string())
+        } else {
+            a.to_string()
+        }
+    });
+    Some((name, raw, id))
 }
 
-/// Mistral's shapes: a JSON array of calls, or `name[ARGS]{...}` repeated.
-fn mistral_calls(body: &str) -> Vec<ToolCall> {
-    let trimmed = body.trim_start();
-    if trimmed.starts_with('[') {
-        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
-            return Vec::new();
-        };
-        return items
-            .iter()
-            .filter_map(|item| {
-                let name = item.get("name")?.as_str()?;
-                let args = item
-                    .get("arguments")
-                    .or_else(|| item.get("parameters"))
-                    .cloned()
-                    .unwrap_or(Value::Object(Map::new()));
-                Some(ToolCall::new(
-                    item.get("id").and_then(Value::as_str).unwrap_or(""),
-                    name,
-                    args,
-                ))
-            })
-            .collect();
+/// A call object, keeping the arguments' text exactly as written. A call written with no arguments gets `{}`, since
+/// servers refuse a call sent back with empty arguments.
+fn json_call(body: &str) -> Option<ToolCall> {
+    let (name, raw, id) = json_call_parts(body)?;
+    let raw = raw.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "{}".into());
+    Some(ToolCall::from_raw(id, name, raw))
+}
+
+/// Mistral's shapes, after `[TOOL_CALLS]`: a JSON array of calls, or `name[ARGS]{...}`. Only the first value is read,
+/// so text after it isn't taken for part of the call, and each call's arguments keep the text the model wrote.
+/// Returns the calls and how much of `body` they take up.
+fn mistral_calls(body: &str) -> (Vec<ToolCall>, usize) {
+    let lead = body.len() - body.trim_start().len();
+    let t = &body[lead..];
+    if t.starts_with('[') {
+        let end = value_end(t, 0).unwrap_or(t.len());
+        let calls = array_items(&t[..end]).into_iter().filter_map(json_call).collect();
+        return (calls, lead + end);
     }
-    body.split("[TOOL_CALLS]")
-        .filter_map(|part| {
-            let (head, args) = part.split_once("[ARGS]")?;
-            let name = head.split("[CALL_ID]").next()?.trim();
-            (!name.is_empty()).then(|| ToolCall::from_raw("", name, args.trim()))
-        })
-        .collect()
+    let Some(args_at) = body.find("[ARGS]") else {
+        return (Vec::new(), 0);
+    };
+    let name = body[..args_at].split("[CALL_ID]").next().unwrap_or("").trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return (Vec::new(), 0);
+    }
+    let args = &body[args_at + "[ARGS]".len()..];
+    let lead = args.len() - args.trim_start().len();
+    let end = if args[lead..].starts_with('{') {
+        value_end(args, lead).unwrap_or(args.len())
+    } else {
+        args.find('\n').unwrap_or(args.len())
+    };
+    let raw = args[lead..end].trim_end();
+    let raw = if raw.is_empty() { "{}" } else { raw };
+    (vec![ToolCall::from_raw("", name, raw)], body.len() - args.len() + end)
+}
+
+/// The items of the JSON array at the start of `s`, each as the text it was written as. An array cut off partway
+/// gives the items so far, the last running to the end.
+fn array_items(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 1;
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b']' {
+            return out;
+        }
+        let Some(end) = value_end(s, i) else {
+            out.push(&s[i..]);
+            return out;
+        };
+        out.push(&s[i..end]);
+        i = end;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+        } else {
+            return out;
+        }
+    }
 }
 
 /// `<function=name><parameter=key>value</parameter>...</function>`, possibly several.
@@ -379,8 +548,13 @@ fn whole_reply_call(text: &str, tools: &[ToolSpec]) -> Option<(String, Vec<ToolC
     if !(t.starts_with('{') && t.ends_with('}')) || tools.is_empty() {
         return None;
     }
+    // Without arguments it is more likely a piece of data than a call.
+    let (_, raw, _) = json_call_parts(t)?;
+    if raw.is_none_or(|r| r.trim().is_empty()) {
+        return None;
+    }
     let call = json_call(t)?;
-    if !tools.iter().any(|s| s.name == call.name) || call.args_broken() || call.raw.as_deref() == Some("") {
+    if !tools.iter().any(|s| s.name == call.name) || call.args_broken() {
         return None;
     }
     Some((String::new(), vec![call]))
@@ -473,14 +647,29 @@ mod tests {
     use serde_json::json;
 
     fn tools() -> Vec<ToolSpec> {
-        vec![ToolSpec {
-            name: "write".into(),
+        let tool = |name: &str, parameters| ToolSpec {
+            name: name.into(),
             description: String::new(),
-            parameters: json!({"type": "object", "properties": {
-                "path": {"type": "string"}, "content": {"type": "string"},
-                "line": {"type": "integer"}, "force": {"type": "boolean"}, "tags": {"type": "array"}
-            }}),
-        }]
+            parameters,
+        };
+        vec![
+            tool(
+                "write",
+                json!({"type": "object", "properties": {
+                    "path": {"type": "string"}, "content": {"type": "string"},
+                    "line": {"type": "integer"}, "force": {"type": "boolean"}, "tags": {"type": "array"}
+                }}),
+            ),
+            tool(
+                "read",
+                json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ),
+            tool(
+                "bash",
+                json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+            ),
+            tool("list", json!({"type": "object", "properties": {}})),
+        ]
     }
 
     fn stream(filter: &mut ContentFilter, pieces: &[&str]) -> (String, String) {
@@ -560,6 +749,101 @@ mod tests {
         assert!(extract_calls("{\"name\": \"write\", \"arguments\": {\"path\": \"a\"}}", &tools()).is_some());
         assert!(extract_calls("{\"name\": \"Ada\", \"arguments\": {\"x\": 1}}", &tools()).is_none());
         assert!(extract_calls("Plain words, no calls.", &tools()).is_none());
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_llama_argument_stays_where_it_is() {
+        let text = "<|python_tag|>{\"name\": \"bash\", \"parameters\": {\"command\": \"cd a; ls\"}}; \
+                    {\"name\": \"read\", \"parameters\": {\"path\": \"b;c\"}}";
+        let (rest, calls) = extract_calls(text, &tools()).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].args, json!({"command": "cd a; ls"}));
+        assert_eq!(calls[0].raw.as_deref(), Some("{\"command\": \"cd a; ls\"}"));
+        assert_eq!(calls[1].args, json!({"path": "b;c"}));
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn markers_in_ordinary_text_and_code_blocks_are_not_calls() {
+        // Mid-line, the marker is the model talking about the format.
+        let text =
+            "Models write <tool_call>{\"name\": \"write\", \"arguments\": {\"path\": \"x\"}}</tool_call> like this.";
+        assert!(extract_calls(text, &tools()).is_none());
+        // In a code block, it is an example.
+        let text = "Here is the format:\n```\n<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"x\"}}\n</tool_call>\n```\nThat's all.";
+        assert!(extract_calls(text, &tools()).is_none());
+        // Naming a tool that wasn't offered, it stays text.
+        let text = "<tool_call>{\"name\": \"launch\", \"arguments\": {}}</tool_call>";
+        assert!(extract_calls(text, &tools()).is_none());
+        // After a code block closes, a marker at the start of a line counts again.
+        let text = "```\n<tool_call>{}</tool_call>\n```\n<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"y\"}}</tool_call>";
+        let (rest, calls) = extract_calls(text, &tools()).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert!(rest.starts_with("```"), "{rest:?}");
+    }
+
+    #[test]
+    fn text_around_calls_is_kept() {
+        let text = "Reading both.\n<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"a\"}}</tool_call>\n\
+                    Then the second.\n<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"b\"}}</tool_call>\n\
+                    I'll wait for both.";
+        let (rest, calls) = extract_calls(text, &tools()).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(rest, "Reading both.\n\nThen the second.\n\nI'll wait for both.");
+        // Mistral's array form, with words after it: only the array is the call.
+        let (rest, calls) = extract_calls(
+            "[TOOL_CALLS][{\"name\": \"read\", \"arguments\": {\"path\":  \"x\"}, \"id\": \"abc123def\"}] Done.",
+            &tools(),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].raw.as_deref(),
+            Some("{\"path\":  \"x\"}"),
+            "the arguments go back byte for byte"
+        );
+        assert_eq!(calls[0].id, "abc123def");
+        assert_eq!(rest, "Done.");
+    }
+
+    #[test]
+    fn a_call_with_no_arguments_gets_an_empty_object() {
+        for text in [
+            "<tool_call>{\"name\": \"list\"}</tool_call>",
+            "<|python_tag|>{\"name\": \"list\"}",
+            "[TOOL_CALLS]list[ARGS]",
+            "[TOOL_CALLS][{\"name\": \"list\"}]",
+        ] {
+            let (_, calls) = extract_calls(text, &tools()).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(calls[0].raw.as_deref(), Some("{}"), "{text}");
+            assert_eq!(calls[0].args_to_send(), "{}", "{text}");
+        }
+        // A whole reply that is only a name, with no arguments, is more likely data than a call.
+        assert!(extract_calls("{\"name\": \"list\"}", &tools()).is_none());
+    }
+
+    #[test]
+    fn the_filter_shows_markers_mid_line_and_in_code_blocks() {
+        let mut f = ContentFilter::new(false, true);
+        let (text, _) = stream(
+            &mut f,
+            &[
+                "Use <tool",
+                "_call> tags.\n``",
+                "`\n<tool_call>{}</tool_call>\n``",
+                "`\nDone.",
+            ],
+        );
+        assert_eq!(
+            text,
+            "Use <tool_call> tags.\n```\n<tool_call>{}</tool_call>\n```\nDone."
+        );
+        assert!(f.held().is_empty());
+        let mut f = ContentFilter::new(false, true);
+        let (text, _) = stream(&mut f, &["Now:\n  <tool_ca", "ll>{\"name\""]);
+        assert_eq!(text, "Now:\n  ");
+        assert!(f.held().starts_with("<tool_call>"));
     }
 
     #[test]

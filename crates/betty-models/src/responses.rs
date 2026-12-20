@@ -14,7 +14,7 @@
 //! `server_state` and sent back untouched during the same turn.
 
 use crate::{
-    chat::{check_error, clip, error_text},
+    chat::{self, check_error, clip, error_text},
     client::{CallOptions, ToolChoice},
     collect::Collector,
     pictures,
@@ -59,9 +59,8 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
             }
             _ => {}
         }
-        if profile.parallel_tool_calls {
-            body.insert("parallel_tool_calls".into(), json!(true));
-        }
+        // Sent either way: servers allow several calls in one reply unless told not to.
+        body.insert("parallel_tool_calls".into(), json!(profile.parallel_tool_calls));
     }
     body.insert("store".into(), json!(profile.store));
     if profile.encrypted_reasoning {
@@ -81,40 +80,15 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
 pub fn input(req: &Request<'_>, vision: bool) -> Vec<Value> {
     let mut out = Vec::new();
     let mut tool_run: Vec<&Message> = Vec::new();
-    let flush = |run: &mut Vec<&Message>, out: &mut Vec<Value>| {
-        if vision
-            && let Some(m) = pictures::after_tool_results(
-                run,
-                |t| json!({"type": "input_text", "text": t}),
-                |i| json!({"type": "input_image", "image_url": pictures::data_url(i)}),
-            )
-        {
-            out.push(m);
-        }
-        run.clear();
-    };
+    let text_part = |t: &str| json!({"type": "input_text", "text": t});
+    let image_part = |i: &betty_core::Image| json!({"type": "input_image", "image_url": pictures::data_url(i)});
     for (i, m) in req.messages.iter().enumerate() {
         if !matches!(m, Message::Tool { .. }) {
-            flush(&mut tool_run, &mut out);
+            pictures::flush_tool_run(vision, &mut tool_run, &mut out, text_part, image_part);
         }
         match m {
             Message::User { .. } => {
-                let images = m.images();
-                let content = if images.is_empty() {
-                    json!(m.user_text())
-                } else if vision {
-                    let mut parts = Vec::new();
-                    let text = m.user_text();
-                    if !text.is_empty() {
-                        parts.push(json!({"type": "input_text", "text": text}));
-                    }
-                    for image in images {
-                        parts.push(json!({"type": "input_image", "image_url": pictures::data_url(image)}));
-                    }
-                    Value::Array(parts)
-                } else {
-                    json!(pictures::text_with_notes(m))
-                };
+                let content = pictures::user_content(m, vision, text_part, image_part);
                 out.push(json!({"role": "user", "content": content}));
             }
             Message::Assistant {
@@ -136,7 +110,7 @@ pub fn input(req: &Request<'_>, vision: bool) -> Vec<Value> {
                 }
                 for c in calls {
                     out.push(
-                        json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": c.args_to_send()}),
+                        json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": chat::args_to_send(c)}),
                     );
                 }
             }
@@ -146,17 +120,13 @@ pub fn input(req: &Request<'_>, vision: bool) -> Vec<Value> {
                 images,
                 ..
             } => {
-                let output = if vision || images.is_empty() {
-                    output.clone()
-                } else {
-                    pictures::output_with_notes(output, images)
-                };
+                let output = pictures::tool_output(output, images, vision);
                 out.push(json!({"type": "function_call_output", "call_id": call_id, "output": output}));
                 tool_run.push(m);
             }
         }
     }
-    flush(&mut tool_run, &mut out);
+    pictures::flush_tool_run(vision, &mut tool_run, &mut out, text_part, image_part);
     out
 }
 

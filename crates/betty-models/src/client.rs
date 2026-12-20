@@ -45,21 +45,54 @@ pub struct CallOptions {
     pub trust_server_stop: bool,
 }
 
+/// The most a reply that isn't streamed (or an error's body) may hold before it is refused, so a server that never
+/// stops sending can't fill the memory.
+const MAX_WHOLE_REPLY: usize = 64 * 1024 * 1024;
+
 /// A model client for one profile.
-#[derive(Debug)]
 pub struct Client {
     profile: Profile,
     http: reqwest::Client,
     key: Option<String>,
+    /// The profile's extra headers, with `${NAME}` replaced by the environment variable.
+    headers: Vec<(String, String)>,
     name: String,
     /// The effort level in use, which starts as the profile's `effort_level` and can be changed during a session.
     effort: std::sync::RwLock<String>,
 }
 
+/// Written by hand so that the API key and the headers' values (which may hold a key too) never show up in a debug
+/// print or a log.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names: Vec<&str> = self.headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("Client")
+            .field("name", &self.name)
+            .field("api", &self.profile.api)
+            .field("base_url", &self.profile.base_url)
+            .field("model", &self.profile.model)
+            .field("key", &self.key.as_ref().map(|_| "(hidden)"))
+            .field("headers", &header_names)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Client {
-    /// A client for `profile`. Fails when the profile needs an API key that isn't set.
+    /// A client for `profile`. Fails when the profile needs an API key that isn't set, or a header names an
+    /// environment variable that isn't set.
     pub fn new(profile: Profile) -> Result<Client, ProfileError> {
         let key = profile.api_key()?;
+        let headers = profile
+            .headers
+            .iter()
+            .map(|(k, v)| expand_env(v).map(|v| (k.clone(), v)))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|var| {
+                ProfileError::Invalid(format!(
+                    "the profile {:?} has a header that uses the environment variable {var}, and it isn't set",
+                    profile.name
+                ))
+            })?;
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(profile.connect_timeout_s))
             .user_agent(concat!("betty/", env!("CARGO_PKG_VERSION")));
@@ -81,6 +114,7 @@ impl Client {
             profile,
             http,
             key,
+            headers,
             name,
             effort,
         })
@@ -108,21 +142,38 @@ impl Client {
                 }
             }
         }
-        for (k, v) in &self.profile.headers {
+        for (k, v) in &self.headers {
             rb = rb.header(k, v);
         }
         rb
     }
 
+    fn idle(&self) -> Duration {
+        Duration::from_secs(self.profile.idle_timeout_s)
+    }
+
+    /// Send a request, giving up when the server doesn't answer within the idle limit. A server can accept the
+    /// connection and then say nothing at all, and without a limit here the call would wait forever.
+    async fn send_once(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        let idle = self.idle();
+        match tokio::time::timeout(idle, rb.send()).await {
+            Err(_) => Err(format!(
+                "the server accepted the connection but didn't answer within {} seconds",
+                idle.as_secs()
+            )),
+            Ok(Err(e)) => Err(describe(&e)),
+            Ok(Ok(resp)) => Ok(resp),
+        }
+    }
+
     /// The models the server says it has (`GET {base_url}/models`).
     pub async fn models(&self) -> Result<Vec<String>, ModelError> {
-        let resp = self
-            .with_auth(self.http.get(self.url("models")))
-            .send()
+        let mut resp = self
+            .send_once(self.with_auth(self.http.get(self.url("models"))))
             .await
-            .map_err(|e| ModelError::Unreachable(describe(&e)))?;
+            .map_err(ModelError::Unreachable)?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ModelError::Unreachable(describe(&e)))?;
+        let text = self.read_all(&mut resp).await?;
         if !status.is_success() {
             return Err(server_error(status.as_u16(), &text));
         }
@@ -211,7 +262,7 @@ impl Client {
             Api::Responses => Stream::Responses(ResponsesStream::new(&self.profile)),
         };
         let mut parser = SseParser::new();
-        let idle = Duration::from_secs(self.profile.idle_timeout_s);
+        let idle = self.idle();
         loop {
             let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
                 Err(_) => {
@@ -229,7 +280,7 @@ impl Client {
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(bytes))) => bytes,
             };
-            for ev in parser.push(&chunk) {
+            for ev in parser.try_push(&chunk).map_err(ModelError::BadReply)? {
                 stream.event(&ev, &mut col)?;
             }
         }
@@ -254,10 +305,11 @@ impl Client {
                 .with_auth(self.http.post(&url))
                 .header(reqwest::header::ACCEPT, "text/event-stream, application/json")
                 .json(body);
-            let wait = match rb.send().await {
+            // Nothing of the reply has arrived before the headers, so trying again can't repeat anything seen.
+            let wait = match self.send_once(rb).await {
                 Err(e) => {
                     if attempt >= self.profile.retries {
-                        return Err(ModelError::Unreachable(format!("{url}: {}", describe(&e))));
+                        return Err(ModelError::Unreachable(format!("{url}: {e}")));
                     }
                     backoff(attempt)
                 }
@@ -282,15 +334,25 @@ impl Client {
         }
     }
 
+    /// Read a whole reply that isn't streamed, up to [`MAX_WHOLE_REPLY`].
     async fn read_all(&self, resp: &mut reqwest::Response) -> Result<String, ModelError> {
-        let idle = Duration::from_secs(self.profile.idle_timeout_s);
+        let idle = self.idle();
         let mut bytes = Vec::new();
         loop {
             match tokio::time::timeout(idle, resp.chunk()).await {
                 Err(_) => return Err(ModelError::Unreachable("the server stopped sending its reply".into())),
                 Ok(Err(e)) => return Err(ModelError::Unreachable(describe(&e))),
                 Ok(Ok(None)) => break,
-                Ok(Ok(Some(b))) => bytes.extend_from_slice(&b),
+                Ok(Ok(Some(b))) => {
+                    if bytes.len() + b.len() > MAX_WHOLE_REPLY {
+                        return Err(ModelError::BadReply(format!(
+                            "the reply was larger than {} MB, which is far more than any model's answer, so it was \
+                             refused",
+                            MAX_WHOLE_REPLY / (1024 * 1024)
+                        )));
+                    }
+                    bytes.extend_from_slice(&b);
+                }
             }
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -402,6 +464,30 @@ fn cut_off_call(e: &ModelError, max_tokens: Option<u32>, started: Instant) -> Op
         },
         ..Reply::default()
     })
+}
+
+/// A header's value with each `${NAME}` replaced by the environment variable `NAME`. Fails with the variable's name
+/// when it isn't set, so a request never goes out with a key missing from its header. Anything else, including a `$`
+/// not followed by `{`, is kept as written.
+pub(crate) fn expand_env(value: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return Ok(out);
+        };
+        let name = &after[..end];
+        match std::env::var(name) {
+            Ok(v) if !name.is_empty() => out.push_str(&v),
+            _ => return Err(name.to_string()),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// 1, 2, 4 ... seconds, at most 8.

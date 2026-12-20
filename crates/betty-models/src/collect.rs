@@ -9,7 +9,7 @@ use crate::{
 };
 use betty_core::{Delta, Reply, Request, Stop, ToolCall, ToolSpec, Usage};
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::HashMap, time::Instant};
 
 #[derive(Debug, Default)]
 struct PartialCall {
@@ -26,7 +26,10 @@ pub(crate) struct Collector<'a> {
     think_open: bool,
     content: String,
     thinking: String,
-    calls: BTreeMap<u64, PartialCall>,
+    /// The calls in the order they began.
+    calls: Vec<PartialCall>,
+    /// Which call each key (an API's own index or id for a call) points at now.
+    keys: HashMap<u64, usize>,
     started: Instant,
     first: Option<f64>,
     pub usage: Usage,
@@ -54,7 +57,8 @@ impl<'a> Collector<'a> {
             think_open: profile.think_open_in_prompt,
             content: String::new(),
             thinking: String::new(),
-            calls: BTreeMap::new(),
+            calls: Vec::new(),
+            keys: HashMap::new(),
             started,
             first: None,
             usage: Usage::default(),
@@ -91,11 +95,32 @@ impl<'a> Collector<'a> {
         (self.on_delta)(Delta::Thinking(piece.to_string()));
     }
 
+    /// The call a key points at, made when the key is new.
+    fn call_at(&mut self, key: u64) -> &mut PartialCall {
+        let at = match self.keys.get(&key) {
+            Some(&at) => at,
+            None => self.new_call(key),
+        };
+        &mut self.calls[at]
+    }
+
+    fn new_call(&mut self, key: u64) -> usize {
+        self.calls.push(PartialCall::default());
+        let at = self.calls.len() - 1;
+        self.keys.insert(key, at);
+        at
+    }
+
     /// A tool call began (or more of its identity arrived). Some servers send the name in pieces, some repeat it
-    /// whole in every chunk; both end up as the one name.
+    /// whole in every chunk; both end up as the one name. A different id under a key already in use is a new call
+    /// (a server that reuses one index for several calls), so two calls never run together into one.
     pub(crate) fn call_start(&mut self, key: u64, id: &str, name: &str) {
         self.mark_first();
-        let call = self.calls.entry(key).or_default();
+        let at = match self.keys.get(&key) {
+            Some(&at) if id.is_empty() || self.calls[at].id.is_empty() || self.calls[at].id == id => at,
+            _ => self.new_call(key),
+        };
+        let call = &mut self.calls[at];
         if !id.is_empty() && call.id.is_empty() {
             call.id = id.to_string();
         }
@@ -106,7 +131,7 @@ impl<'a> Collector<'a> {
 
     pub(crate) fn call_args(&mut self, key: u64, piece: &str) {
         self.mark_first();
-        let call = self.calls.entry(key).or_default();
+        let call = self.call_at(key);
         call.args.push_str(piece);
         if let Some(d) = call.progress.update(&call.name, &call.args) {
             (self.on_delta)(d);
@@ -116,7 +141,7 @@ impl<'a> Collector<'a> {
     /// The server sent a call's whole arguments at the end. They count only when the pieces didn't arrive, so the
     /// text the model streamed stays exactly as it was.
     pub(crate) fn call_args_done(&mut self, key: u64, whole: &str) {
-        let call = self.calls.entry(key).or_default();
+        let call = self.call_at(key);
         if call.args.is_empty() {
             call.args = whole.to_string();
         }
@@ -142,19 +167,44 @@ impl<'a> Collector<'a> {
             text = rest;
         }
         let mut calls: Vec<ToolCall> = std::mem::take(&mut self.calls)
-            .into_values()
+            .into_iter()
             .filter(|c| !c.name.is_empty())
             .map(|c| ToolCall::from_raw(c.id, c.name, c.args))
             .collect();
         let mut calls_from_text = false;
         if calls.is_empty() && self.look_for_calls {
-            if let Some((before, found)) = extract_calls(&text, tools) {
-                text = before;
-                calls = found;
-                calls_from_text = true;
-            } else if !self.filter.held().is_empty() {
-                // It looked like the start of a call but wasn't one: show what was held back.
-                (self.on_delta)(Delta::Text(self.filter.held().to_string()));
+            let held = self.filter.held().to_string();
+            if held.is_empty() {
+                // A reply that is nothing but a call object has no marker for the filter to hold back at.
+                if let Some((rest, found)) = extract_calls(&text, tools) {
+                    text = rest;
+                    calls = found;
+                    calls_from_text = true;
+                }
+            } else if let Some(shown) = text.strip_suffix(held.as_str()) {
+                // The filter held back everything from the first marker on; the text before it was shown already.
+                let shown = shown.trim_end().to_string();
+                match extract_calls(&held, tools) {
+                    Some((rest, found)) => {
+                        // What the model wrote around its calls was held back too: show it now.
+                        if !rest.is_empty() {
+                            (self.on_delta)(Delta::Text(rest.clone()));
+                        }
+                        text = match (shown.is_empty(), rest.is_empty()) {
+                            (_, true) => shown,
+                            (true, false) => rest,
+                            (false, false) => format!("{shown}\n{rest}"),
+                        };
+                        calls = found;
+                        calls_from_text = true;
+                    }
+                    // It looked like the start of a call but wasn't one: show what was held back.
+                    None => (self.on_delta)(Delta::Text(held)),
+                }
+            } else {
+                // The held text should always end the reply's text; if it somehow doesn't, show it rather than
+                // lose it.
+                (self.on_delta)(Delta::Text(held));
             }
         }
         let mut usage = self.usage;

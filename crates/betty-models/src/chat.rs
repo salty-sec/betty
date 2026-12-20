@@ -52,9 +52,8 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
                 body.insert("tool_choice".into(), json!("none"));
             }
         }
-        if profile.parallel_tool_calls {
-            body.insert("parallel_tool_calls".into(), json!(true));
-        }
+        // Sent either way: servers allow several calls in one reply unless told not to.
+        body.insert("parallel_tool_calls".into(), json!(profile.parallel_tool_calls));
     }
     body.insert("stream".into(), json!(stream));
     if stream {
@@ -76,40 +75,15 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
     }
     // Pictures from a run of tool results wait here until the run ends: a user message can't go between them.
     let mut tool_run: Vec<&Message> = Vec::new();
-    let flush = |run: &mut Vec<&Message>, out: &mut Vec<Value>| {
-        if profile.vision
-            && let Some(m) = pictures::after_tool_results(
-                run,
-                |t| json!({"type": "text", "text": t}),
-                |i| json!({"type": "image_url", "image_url": {"url": pictures::data_url(i)}}),
-            )
-        {
-            out.push(m);
-        }
-        run.clear();
-    };
+    let text_part = |t: &str| json!({"type": "text", "text": t});
+    let image_part = |i: &betty_core::Image| json!({"type": "image_url", "image_url": {"url": pictures::data_url(i)}});
     for (i, m) in req.messages.iter().enumerate() {
         if !matches!(m, Message::Tool { .. }) {
-            flush(&mut tool_run, &mut out);
+            pictures::flush_tool_run(profile.vision, &mut tool_run, &mut out, text_part, image_part);
         }
         match m {
             Message::User { .. } => {
-                let images = m.images();
-                let content = if images.is_empty() {
-                    json!(m.user_text())
-                } else if profile.vision {
-                    let mut parts = Vec::new();
-                    let text = m.user_text();
-                    if !text.is_empty() {
-                        parts.push(json!({"type": "text", "text": text}));
-                    }
-                    for image in images {
-                        parts.push(json!({"type": "image_url", "image_url": {"url": pictures::data_url(image)}}));
-                    }
-                    Value::Array(parts)
-                } else {
-                    json!(pictures::text_with_notes(m))
-                };
+                let content = pictures::user_content(m, profile.vision, text_part, image_part);
                 out.push(json!({"role": "user", "content": content}));
             }
             Message::Assistant {
@@ -133,7 +107,7 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
                             json!({
                                 "id": c.id,
                                 "type": "function",
-                                "function": {"name": c.name, "arguments": c.args_to_send()}
+                                "function": {"name": c.name, "arguments": args_to_send(c)}
                             })
                         })
                         .collect();
@@ -147,18 +121,22 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
                 images,
                 ..
             } => {
-                let content = if profile.vision || images.is_empty() {
-                    output.clone()
-                } else {
-                    pictures::output_with_notes(output, images)
-                };
+                let content = pictures::tool_output(output, images, profile.vision);
                 out.push(json!({"role": "tool", "tool_call_id": call_id, "content": content}));
                 tool_run.push(m);
             }
         }
     }
-    flush(&mut tool_run, &mut out);
+    pictures::flush_tool_run(profile.vision, &mut tool_run, &mut out, text_part, image_part);
     out
+}
+
+/// A call's arguments as they go back to a server, never empty: a call with no arguments goes back as `{}`. Servers
+/// that render the conversation with a chat template parse every call's arguments, and llama.cpp's server refuses
+/// the whole request (HTTP 500) over an empty string.
+pub(crate) fn args_to_send(call: &betty_core::ToolCall) -> String {
+    let args = call.args_to_send();
+    if args.trim().is_empty() { "{}".to_string() } else { args }
 }
 
 /// Reads the streamed reply.
@@ -166,7 +144,13 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
 pub(crate) struct ChatStream {
     finished: bool,
     done: bool,
+    /// For servers that leave out a call's `index`: the key given to each call id, and the call last named.
+    id_keys: std::collections::HashMap<String, u64>,
+    last_key: Option<u64>,
 }
+
+/// Keys given to calls by their id start here, well clear of any `index` a server sends.
+const ID_KEYS: u64 = 1 << 32;
 
 impl ChatStream {
     pub(crate) fn event(&mut self, ev: &SseEvent, col: &mut Collector<'_>) -> Result<(), ModelError> {
@@ -191,9 +175,9 @@ impl ChatStream {
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for (pos, call) in calls.iter().enumerate() {
-                        let key = call.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
                         let f = call.get("function");
                         let id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                        let key = self.key(call.get("index").and_then(Value::as_u64), id, pos);
                         let name = f.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
                         col.call_start(key, id, name);
                         match f.and_then(|f| f.get("arguments")) {
@@ -212,6 +196,23 @@ impl ChatStream {
         }
         usage(&v, col);
         Ok(())
+    }
+
+    /// The key a streamed call's pieces are gathered under: its `index` when the server sends one (a new id under an
+    /// index already in use starts a new call; see [`Collector::call_start`]). Without an index, the call's id, so
+    /// that calls sent one per chunk stay apart; and a piece with neither belongs to the call last named, or failing
+    /// that to its place in the chunk.
+    fn key(&mut self, index: Option<u64>, id: &str, pos: usize) -> u64 {
+        let key = match index {
+            Some(i) => i,
+            None if !id.is_empty() => {
+                let next = ID_KEYS + self.id_keys.len() as u64;
+                *self.id_keys.entry(id.to_string()).or_insert(next)
+            }
+            None => self.last_key.unwrap_or(pos as u64),
+        };
+        self.last_key = Some(key);
+        key
     }
 
     /// The reply arrived whole, rather than being cut off by a broken connection.
@@ -260,11 +261,13 @@ fn thinking_of(v: &Value) -> Option<&str> {
         .or_else(|| v.get("reasoning").and_then(Value::as_str))
 }
 
+/// Why a reply stopped, from the reason a server gives. Chat completions and Anthropic Messages word it differently,
+/// and some servers mix the two, so one list serves both.
 pub(crate) fn stop_of(reason: &str) -> Stop {
     match reason {
-        "stop" | "eos" | "end_turn" => Stop::End,
+        "stop" | "eos" | "end_turn" | "stop_sequence" => Stop::End,
         "tool_calls" | "function_call" | "tool_use" => Stop::ToolUse,
-        "length" | "max_tokens" => Stop::Length,
+        "length" | "max_tokens" | "model_context_window_exceeded" => Stop::Length,
         _ => Stop::Other,
     }
 }
@@ -406,6 +409,16 @@ mod tests {
         // The serialised request holds the raw text exactly, escaped as a JSON string.
         let text = serde_json::to_string(&body).unwrap();
         assert!(text.contains(&serde_json::to_string(raw).unwrap()));
+    }
+
+    #[test]
+    fn a_call_with_empty_arguments_goes_back_as_an_empty_object() {
+        assert_eq!(args_to_send(&ToolCall::from_raw("c", "list", "")), "{}");
+        assert_eq!(args_to_send(&ToolCall::from_raw("c", "list", "  ")), "{}");
+        assert_eq!(
+            args_to_send(&ToolCall::from_raw("c", "read", "{\"a\": 1}")),
+            "{\"a\": 1}"
+        );
     }
 
     #[test]
