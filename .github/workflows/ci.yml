@@ -1,4 +1,5 @@
-# Checks every push and pull request: formatting, lints, tests, and a run of the example scripts.
+# Checks every push and pull request: formatting, lints, tests, a run of the example scripts, and the conformance
+# checks against a real model server (llama.cpp's, with a tiny test model).
 # BUILDING.md explains what each of these commands does, for anyone running them by hand.
 name: CI
 
@@ -35,11 +36,12 @@ jobs:
         run: cargo doc --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - name: Example scripts run
+      - name: Example scripts and profiles
         run: |
           cargo run --locked -- script examples/scripts/hello.json
           cargo run --locked -- script examples/scripts/read-and-fix.json --yes
           cargo run --locked -- script examples/scripts/read-and-fix.json --yes --jsonl > /dev/null
+          cargo run --locked -- profiles
 
   oldest-rust:
     name: Build and test on the oldest supported Rust (1.88)
@@ -51,3 +53,20 @@ jobs:
       - name: Tests
         # rust-toolchain.toml asks for stable; +1.88 overrides it for this job.
         run: cargo +1.88 test --all-targets --locked
+
+  conformance:
+    name: Conformance checks against llama.cpp's server (tiny test model)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Building llama.cpp's server takes a few minutes, so the build is kept between runs. The key names the commit
+      # the script pins; changing that commit in the script builds afresh.
+      - name: Keep the llama.cpp build between runs
+        uses: actions/cache@v4
+        with:
+          path: .llama.cpp
+          key: llama-cpp-${{ hashFiles('scripts/conformance-llama-cpp.sh') }}
+      - name: Run the checks over all three APIs
+        run: scripts/conformance-llama-cpp.sh

@@ -1,0 +1,26 @@
+# OpenAI's cloud API, through the Responses API (optional: nothing in Betty needs the internet).
+#
+# Put your key in the OPENAI_API_KEY environment variable; keys are never written in profiles.
+# docs/models.md explains every field.
+
+name = "OpenAI"
+api = "responses"
+base_url = "https://api.openai.com/v1"
+# Any current model name from OpenAI's model list.
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+context = 400000
+max_reply = 32000
+vision = true
+tool_calls = "native"
+# Betty keeps the conversation itself, and asks for the model's reasoning in encrypted form so it can go back
+# between tool calls without OpenAI storing anything.
+store = false
+encrypted_reasoning = true
+
+[effort.low]
+reasoning = { effort = "low" }
+[effort.medium]
+reasoning = { effort = "medium" }
+[effort.high]
+reasoning = { effort = "high" }

@@ -10,14 +10,18 @@ Windows is not a target.
 ## What you need
 
 Betty is written in Rust, so the one thing you need is a Rust toolchain: the compiler (`rustc`) and Rust's build
-tool and package manager (`cargo`). You also need `git` to fetch the code, and a C linker, which almost every Linux
-system already has (on Debian and Ubuntu it comes with the `build-essential` package).
+tool and package manager (`cargo`). You also need `git` to fetch the code, and a C compiler and linker, which most
+Linux systems already have (on Debian and Ubuntu they come with the `build-essential` package). The C compiler is
+needed because one of Betty's dependencies, the cryptography library behind HTTPS (`ring`), has parts written in C
+and assembly. Betty does not need OpenSSL or its development headers; `docs/decisions/0006-rustls-for-https.md`
+explains why.
 
 Betty needs Rust 1.88 or newer. CI checks that version and the newest stable release, so anything in between should
 work too.
 
 You do not need a GPU, a model, or a model server to build Betty or run its tests. The tests use a scripted model
-that plays back replies written in advance.
+that plays back replies written in advance, and a stand-in server on your own machine that answers in each API's
+format with recorded replies.
 
 ## Step 1: install Rust
 
@@ -80,9 +84,11 @@ cargo test
 
 This runs every test in the workspace. Most of them drive the agent loop against the scripted model and check what
 it did: that tool results go back to the model, that changes wait for approval, that stopping a turn leaves the
-conversation in a valid state, that tool calls are sent back exactly as the model wrote them, and so on. The rest run
-the `betty` program itself with the example scripts. All of them should pass on a fresh checkout. They need no
-network and finish in a second or two.
+conversation in a valid state, that tool calls are sent back exactly as the model wrote them, and so on. The model
+clients' tests start a small stand-in server on your own machine (on a free local port) that answers in the wire
+format of each API, and check both what Betty sends and how it reads the replies. The rest run the `betty` program
+itself with the example scripts. All of them should pass on a fresh checkout. They need no network beyond your own
+machine and finish in a few seconds.
 
 CI also checks formatting and lints. To run the same checks yourself before sending a change:
 
@@ -94,11 +100,40 @@ cargo clippy --all-targets -- -D warnings
 The first reports any file that isn't formatted the standard way (run `cargo fmt` to fix them). The second runs
 Rust's linter and treats every warning as an error, as CI does.
 
-## Step 5: try it
+## Step 5: try it with a model server
 
-Betty can't talk to a real model yet; the model clients arrive in milestone 2. What it can do already is run its
-whole agent loop against a scripted model, so you can watch a turn happen. Try the example that reads a file, fixes a
-typo and runs the result:
+If you have a model server running, Betty can talk to it. Betty finds out where the server is and what it speaks from
+a model profile; it comes with profiles for llama.cpp's server, Strata, Basalt, vLLM, Ollama, and (if you choose)
+Anthropic's and OpenAI's cloud APIs. For example, with llama.cpp's server started on its usual port:
+
+```sh
+# Start the server first, in another terminal (any GGUF model with a chat template will do):
+#   llama-server -m your-model.gguf --jinja --ctx-size 32768 --port 8080
+
+cargo run --release -- ask -p llama-cpp "What is the capital of Norway?"
+```
+
+The answer goes to standard output and each model call's costs (tokens read, read from cache, written, and the
+server's speeds) go to standard error. Leave out the question to hold a conversation, one message per line.
+
+To see how well the server keeps to its API, run the conformance checks:
+
+```sh
+cargo run --release -- check -p llama-cpp
+```
+
+`docs/models.md` explains profiles, every field in them, and what each check does.
+
+To run the same checks CI runs, against llama.cpp's server with a tiny test model that needs no download and no GPU,
+run `scripts/conformance-llama-cpp.sh` from the top of the repository. It builds llama.cpp's server first, which
+needs `cmake` and a C++ compiler (`sudo apt install cmake build-essential` on Debian and Ubuntu) and takes a few
+minutes the first time, and it makes the test model with Python 3 (it needs the `python3-venv` package on Debian and
+Ubuntu).
+
+## Step 6: try it without a model server
+
+Betty can also run its whole agent loop against a scripted model, so you can watch a turn happen with no server at
+all. Try the example that reads a file, fixes a typo and runs the result:
 
 ```sh
 cargo run -- script examples/scripts/read-and-fix.json
@@ -134,20 +169,34 @@ The repository is a Cargo workspace: one repository holding several Rust package
 - `crates/betty-core` is the heart of Betty: the agent loop and the types around it (messages, events, tools,
   approvals, the session log, the prompt). It deliberately contains no networking and starts no processes, so the
   whole loop can be tested against a scripted model.
-- `crates/betty` is the `betty` command, which wires the core to your terminal.
+- `crates/betty-models` holds the model clients, one for each of the three APIs, together with model profiles and
+  the conformance checks.
+- `crates/betty` is the `betty` command, which wires the core and the clients to your terminal.
+- `profiles/` holds the model profiles that come with Betty (they are also built into the program).
 - `prompts/` holds the system prompt Betty ships with, as plain text.
 - `examples/scripts/` holds example scripts for the scripted model.
+- `scripts/` holds the conformance run against llama.cpp's server and the tool that makes its test model.
 - `docs/` holds the design: `SPEC.md` (the agreed plan), `architecture.md` (how the code fits together),
-  `protocol.md` (the events an app reads), `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were
-  made).
+  `models.md` (profiles and the checks), `compatibility.md` (engines tried), `protocol.md` (the events an app reads),
+  `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were made).
 
 ## When something goes wrong
 
 **`cargo: command not found`.** The shell can't see Rust yet. Open a new terminal after installing, or run
 `source "$HOME/.cargo/env"`.
 
-**`error: linker 'cc' not found`.** Rust needs a C linker to produce the final program. On Debian or Ubuntu, install
-it with `sudo apt install build-essential`; on Fedora, `sudo dnf install gcc`.
+**`error: linker 'cc' not found`, or `ring` fails to build.** Rust needs a C linker to produce the final program, and
+the `ring` library needs a C compiler. On Debian or Ubuntu, install both with `sudo apt install build-essential`; on
+Fedora, `sudo dnf install gcc`.
+
+**`betty ask` or `betty check` says it couldn't reach the model server.** Check that the server is running and that
+the profile's `base_url` has the right port (`curl http://127.0.0.1:8080/v1/models` should answer). Requests to your
+own machine never go through a proxy, but a server on another machine is reached through `HTTPS_PROXY` or
+`HTTP_PROXY` if one is set; set `NO_PROXY` to that machine's address if it shouldn't be.
+
+**The profile "needs an API key in the environment variable ...".** Cloud profiles read their key from an
+environment variable, never from the file. Set it (for example `export ANTHROPIC_API_KEY=...`) in the terminal you run
+Betty from.
 
 **An error saying a package requires a newer `rustc`.** Your Rust is older than 1.88. With `rustup`, run
 `rustup update`; with a system package, install a newer one or switch to `rustup`.

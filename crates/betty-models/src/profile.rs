@@ -1,0 +1,440 @@
+//! Model profiles: everything Betty needs to know about one model on one server, kept in a TOML file.
+//!
+//! A profile says which API to speak, where the server is, which model to ask for, how big the model's context is,
+//! and how the server's quirks are handled. Keeping this in a file rather than in code means a new model or engine
+//! needs a profile, not a new build of Betty. `docs/models.md` explains every field with examples, and the
+//! `profiles/` folder at the top of the repository holds ready-made profiles for the common engines.
+//!
+//! [`Profile::find`] looks a profile up by name: first as a path, then in `./profiles/`, then in the user's own
+//! profiles folder (`$XDG_CONFIG_HOME/betty/profiles/`, usually `~/.config/betty/profiles/`), and last among the
+//! profiles built into Betty.
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+/// Which API a server speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Api {
+    /// OpenAI chat completions: `POST {base_url}/chat/completions`.
+    Chat,
+    /// Anthropic Messages: `POST {base_url}/messages`.
+    Messages,
+    /// OpenAI Responses: `POST {base_url}/responses`.
+    Responses,
+}
+
+impl Api {
+    pub fn label(self) -> &'static str {
+        match self {
+            Api::Chat => "OpenAI chat completions",
+            Api::Messages => "Anthropic Messages",
+            Api::Responses => "OpenAI Responses",
+        }
+    }
+}
+
+/// What to do about tool calls a model writes into its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallMode {
+    /// Use the server's structured tool calls, and when a reply has none, look for calls written into the text
+    /// (`<tool_call>` blocks and the other common shapes). This suits nearly every engine.
+    #[default]
+    Auto,
+    /// Only the server's structured tool calls. Text is left exactly as the model wrote it.
+    Native,
+}
+
+/// One model on one server.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// A name for people and logs, such as "Qwen 4 on Strata". It is never put in the prompt.
+    #[serde(default)]
+    pub name: String,
+    /// Which API the server speaks.
+    pub api: Api,
+    /// The server's address up to and including the API's version, such as `http://127.0.0.1:8080/v1`.
+    pub base_url: String,
+    /// The model to ask for. Servers that run one model (llama.cpp's server, Strata) ignore it; servers that run
+    /// several (Ollama, vLLM, cloud APIs) need it.
+    #[serde(default)]
+    pub model: String,
+    /// The name of an environment variable holding the API key, for servers that want one. Keys are never written in
+    /// profiles, so a profile can be shared without leaking one.
+    #[serde(default)]
+    pub api_key_env: String,
+    /// The context window in tokens. With it, every reply limit is sized to the room left. 0 means unknown.
+    #[serde(default)]
+    pub context: u64,
+    /// The longest reply to ask for, in tokens.
+    #[serde(default = "default_max_reply")]
+    pub max_reply: u32,
+    /// The model can read pictures. Pictures arrive with milestone 3; until then this is recorded only.
+    #[serde(default)]
+    pub vision: bool,
+    /// Stream replies as they are written (the usual way). Turn off only for a server that streams badly.
+    #[serde(default = "yes")]
+    pub stream: bool,
+    /// What to do about tool calls written into the text.
+    #[serde(default)]
+    pub tool_calls: ToolCallMode,
+    /// The server honours a request to make the model call a tool (`tool_choice`). Ollama, for one, ignores it.
+    #[serde(default = "yes")]
+    pub tool_choice: bool,
+    /// Send `parallel_tool_calls: true`, allowing several tool calls in one reply.
+    #[serde(default = "yes")]
+    pub parallel_tool_calls: bool,
+    /// Send the model's thinking from the current turn back to the server (as `reasoning_content` in chat
+    /// completions). Models that think between tool calls do better with it, and local servers' chat templates use
+    /// it; some cloud APIs reject the field, so it is off unless a profile turns it on.
+    #[serde(default)]
+    pub send_thinking: bool,
+    /// The model's chat template opens a `<think>` block at the end of the prompt itself, so the reply starts inside
+    /// it and only the closing `</think>` appears in the text.
+    #[serde(default)]
+    pub think_open_in_prompt: bool,
+    /// The request field that carries the reply limit in chat completions. Most servers read `max_tokens`; OpenAI's
+    /// own API wants `max_completion_tokens` for its newer models.
+    #[serde(default = "default_max_tokens_field")]
+    pub max_tokens_field: String,
+    /// Mark the system prompt, the tools and the newest message for the server's prompt cache (Anthropic's
+    /// `cache_control`). Anthropic's cloud API needs this to cache at all; local servers cache by themselves.
+    #[serde(default)]
+    pub cache_marks: bool,
+    /// Responses API only: ask the server to keep its own copy of the conversation. Betty keeps the conversation
+    /// itself, so this is off.
+    #[serde(default)]
+    pub store: bool,
+    /// Responses API only: ask for the model's reasoning in encrypted form so it can be sent back between tool
+    /// calls without the server storing anything (`include: ["reasoning.encrypted_content"]`). For OpenAI's cloud.
+    #[serde(default)]
+    pub encrypted_reasoning: bool,
+    /// How many times to try again when the server can't be reached or says it is busy (HTTP 429, 502, 503, 504)
+    /// before any of the reply has arrived. A reply that breaks partway is never retried, because it may have
+    /// already done something visible.
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// Seconds to wait for a connection.
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_s: u64,
+    /// Seconds to wait for the next piece of a reply before giving up. Reading a long prompt on a slow machine can
+    /// take minutes before the first token, so this is generous.
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_s: u64,
+    /// Extra HTTP headers sent with every request.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Extra fields merged into every request body, written as TOML. For engine-specific settings such as
+    /// llama.cpp's `cache_prompt`, sampling settings, or `chat_template_kwargs`.
+    #[serde(default)]
+    pub body: Map<String, Value>,
+    /// Effort levels: each level's name, and the fields merged into the request for it, in the engine's own words
+    /// (a thinking budget, `reasoning_effort`, a template switch). Changing effort during a session arrives with
+    /// milestone 3; for now `effort_level` picks one for the whole session.
+    #[serde(default)]
+    pub effort: BTreeMap<String, Map<String, Value>>,
+    /// The effort level to use, from `effort`. Empty means none.
+    #[serde(default)]
+    pub effort_level: String,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_max_reply() -> u32 {
+    32_768
+}
+fn default_max_tokens_field() -> String {
+    "max_tokens".into()
+}
+fn default_retries() -> u32 {
+    2
+}
+fn default_connect_timeout() -> u64 {
+    10
+}
+fn default_idle_timeout() -> u64 {
+    600
+}
+
+/// Why a profile couldn't be used.
+#[derive(Debug)]
+pub enum ProfileError {
+    NotFound { name: String, looked_in: Vec<PathBuf> },
+    Read { path: PathBuf, error: std::io::Error },
+    Parse { source: String, error: String },
+    Invalid(String),
+}
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProfileError::NotFound { name, looked_in } => {
+                write!(f, "there is no profile called {name:?}. Looked for it as a file, in ")?;
+                for p in looked_in {
+                    write!(f, "{}, ", p.display())?;
+                }
+                write!(f, "and among the built-in profiles ({})", builtin_names().join(", "))
+            }
+            ProfileError::Read { path, error } => write!(f, "couldn't read {}: {error}", path.display()),
+            ProfileError::Parse { source, error } => write!(f, "{source} isn't a valid profile: {error}"),
+            ProfileError::Invalid(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+/// The profiles that come with Betty, the same files as in the repository's `profiles/` folder.
+const BUILTIN: &[(&str, &str)] = &[
+    ("llama-cpp", include_str!("../../../profiles/llama-cpp.toml")),
+    (
+        "llama-cpp-messages",
+        include_str!("../../../profiles/llama-cpp-messages.toml"),
+    ),
+    ("strata", include_str!("../../../profiles/strata.toml")),
+    ("basalt", include_str!("../../../profiles/basalt.toml")),
+    ("vllm", include_str!("../../../profiles/vllm.toml")),
+    ("ollama", include_str!("../../../profiles/ollama.toml")),
+    ("anthropic", include_str!("../../../profiles/anthropic.toml")),
+    ("openai", include_str!("../../../profiles/openai.toml")),
+];
+
+/// The names of the built-in profiles.
+pub fn builtin_names() -> Vec<&'static str> {
+    BUILTIN.iter().map(|(n, _)| *n).collect()
+}
+
+impl Profile {
+    /// Read a profile from TOML text. `source` names where it came from, for error messages.
+    pub fn from_toml(text: &str, source: &str) -> Result<Profile, ProfileError> {
+        let profile: Profile = toml::from_str(text).map_err(|e| ProfileError::Parse {
+            source: source.to_string(),
+            error: e.to_string(),
+        })?;
+        profile.check()?;
+        Ok(profile)
+    }
+
+    /// Read a profile from a file.
+    pub fn from_file(path: &Path) -> Result<Profile, ProfileError> {
+        let text = std::fs::read_to_string(path).map_err(|error| ProfileError::Read {
+            path: path.to_path_buf(),
+            error,
+        })?;
+        let mut profile = Profile::from_toml(&text, &path.display().to_string())?;
+        if profile.name.is_empty() {
+            profile.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        }
+        Ok(profile)
+    }
+
+    /// A built-in profile by name.
+    pub fn builtin(name: &str) -> Option<Profile> {
+        let (_, text) = BUILTIN.iter().find(|(n, _)| *n == name)?;
+        // The built-in profiles are checked by a test, so this only fails if that test is failing too.
+        Profile::from_toml(text, &format!("the built-in profile {name}")).ok()
+    }
+
+    /// Find a profile by name or path, as described at the top of this module.
+    pub fn find(name: &str) -> Result<Profile, ProfileError> {
+        let as_path = Path::new(name);
+        if as_path.is_file() {
+            return Profile::from_file(as_path);
+        }
+        let file = if name.ends_with(".toml") {
+            name.to_string()
+        } else {
+            format!("{name}.toml")
+        };
+        let folders = profile_folders();
+        for folder in &folders {
+            let path = folder.join(&file);
+            if path.is_file() {
+                return Profile::from_file(&path);
+            }
+        }
+        if let Some(p) = Profile::builtin(name.trim_end_matches(".toml")) {
+            return Ok(p);
+        }
+        Err(ProfileError::NotFound {
+            name: name.to_string(),
+            looked_in: folders,
+        })
+    }
+
+    /// A minimal profile for a server at `base_url`, for quick use from the command line.
+    pub fn for_url(api: Api, base_url: &str, model: &str) -> Profile {
+        let mut p = Profile::builtin("llama-cpp").expect("the built-in llama-cpp profile parses");
+        p.name = format!("{} at {base_url}", api.label());
+        p.api = api;
+        p.base_url = base_url.to_string();
+        p.model = model.to_string();
+        // Unknown until told (`--context`): a guess would size replies wrongly.
+        p.context = 0;
+        p.body.clear();
+        p
+    }
+
+    /// The API key, read from the environment variable the profile names. `Ok(None)` when the profile needs none.
+    pub fn api_key(&self) -> Result<Option<String>, ProfileError> {
+        if self.api_key_env.is_empty() {
+            return Ok(None);
+        }
+        match std::env::var(&self.api_key_env) {
+            Ok(key) if !key.trim().is_empty() => Ok(Some(key.trim().to_string())),
+            _ => Err(ProfileError::Invalid(format!(
+                "the profile {:?} needs an API key in the environment variable {}, and it isn't set",
+                self.name, self.api_key_env
+            ))),
+        }
+    }
+
+    /// The fields the chosen effort level adds to a request, if any.
+    pub fn effort_fields(&self) -> Option<&Map<String, Value>> {
+        if self.effort_level.is_empty() {
+            None
+        } else {
+            self.effort.get(&self.effort_level)
+        }
+    }
+
+    /// The server is on this machine. Requests to it never go through an HTTP proxy, even when one is set in the
+    /// environment, because a proxy can't reach this machine's own servers.
+    pub fn is_local(&self) -> bool {
+        let rest = self
+            .base_url
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(&self.base_url);
+        let host = rest.split(['/', '?']).next().unwrap_or("");
+        let host = if let Some(h) = host.strip_prefix('[') {
+            h.split(']').next().unwrap_or("")
+        } else {
+            host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+        };
+        host == "localhost" || host == "::1" || host.starts_with("127.") || host == "0.0.0.0"
+    }
+
+    fn check(&self) -> Result<(), ProfileError> {
+        let url = self.base_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(ProfileError::Invalid(format!(
+                "base_url must start with http:// or https://, and {url:?} doesn't"
+            )));
+        }
+        if self.max_reply == 0 {
+            return Err(ProfileError::Invalid("max_reply must be more than 0".into()));
+        }
+        if !self.effort_level.is_empty() && !self.effort.contains_key(&self.effort_level) {
+            return Err(ProfileError::Invalid(format!(
+                "effort_level is {:?}, but the profile's [effort] table has no such level",
+                self.effort_level
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The folders searched for profiles, in order.
+pub fn profile_folders() -> Vec<PathBuf> {
+    let mut folders = vec![PathBuf::from("profiles")];
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    if let Some(config) = config {
+        folders.push(config.join("betty").join("profiles"));
+    }
+    folders
+}
+
+/// Merge `extra` into `body`: objects are merged key by key, anything else replaces what was there.
+pub(crate) fn merge(body: &mut Map<String, Value>, extra: &Map<String, Value>) {
+    for (k, v) in extra {
+        match (body.get_mut(k), v) {
+            (Some(Value::Object(have)), Value::Object(add)) => merge(have, add),
+            _ => {
+                body.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_builtin_profile_parses() {
+        for (name, text) in BUILTIN {
+            Profile::from_toml(text, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn local_addresses_are_recognised() {
+        let mut p = Profile::builtin("llama-cpp").unwrap();
+        for (url, local) in [
+            ("http://127.0.0.1:8080/v1", true),
+            ("http://localhost:11434/v1", true),
+            ("http://[::1]:8000/v1", true),
+            ("http://192.168.1.20:8080/v1", false),
+            ("https://api.anthropic.com/v1", false),
+        ] {
+            p.base_url = url.into();
+            assert_eq!(p.is_local(), local, "{url}");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_and_bad_urls_are_refused() {
+        assert!(Profile::from_toml("api = \"chat\"\nbase_url = \"http://x/v1\"\ncontex = 5", "t").is_err());
+        assert!(Profile::from_toml("api = \"chat\"\nbase_url = \"localhost:8080\"", "t").is_err());
+        assert!(
+            Profile::from_toml(
+                "api = \"chat\"\nbase_url = \"http://x/v1\"\neffort_level = \"high\"",
+                "t"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn body_fields_merge_deeply() {
+        let mut body = json!({"a": 1, "o": {"x": 1, "y": 2}}).as_object().unwrap().clone();
+        let extra = json!({"o": {"y": 3, "z": 4}, "b": true}).as_object().unwrap().clone();
+        merge(&mut body, &extra);
+        assert_eq!(
+            Value::Object(body),
+            json!({"a": 1, "o": {"x": 1, "y": 3, "z": 4}, "b": true})
+        );
+    }
+
+    #[test]
+    fn toml_body_and_effort_become_json() {
+        let p = Profile::from_toml(
+            r#"
+api = "messages"
+base_url = "https://example.invalid/v1"
+effort_level = "high"
+[body]
+temperature = 0.6
+chat_template_kwargs = { enable_thinking = true }
+[effort.high]
+thinking = { type = "enabled", budget_tokens = 16000 }
+"#,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(p.body["chat_template_kwargs"], json!({"enable_thinking": true}));
+        assert_eq!(p.effort_fields().unwrap()["thinking"]["budget_tokens"], json!(16000));
+    }
+}

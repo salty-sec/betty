@@ -1,0 +1,26 @@
+# Anthropic's cloud API (optional: nothing in Betty needs the internet).
+#
+# Put your key in the ANTHROPIC_API_KEY environment variable; keys are never written in profiles.
+# docs/models.md explains every field.
+
+name = "Anthropic"
+api = "messages"
+base_url = "https://api.anthropic.com/v1"
+# Any current model name from Anthropic's model list.
+model = "claude-sonnet-4-5"
+api_key_env = "ANTHROPIC_API_KEY"
+context = 200000
+max_reply = 32000
+vision = true
+# Anthropic's API caches only what a request marks for caching.
+cache_marks = true
+# Native tool calls only: this API always returns them structured.
+tool_calls = "native"
+
+# Effort levels, as Anthropic's API words them (a thinking budget). Pick one with effort_level.
+[effort.low]
+thinking = { type = "disabled" }
+[effort.medium]
+thinking = { type = "enabled", budget_tokens = 4000 }
+[effort.high]
+thinking = { type = "enabled", budget_tokens = 16000 }

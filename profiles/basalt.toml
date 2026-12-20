@@ -1,0 +1,11 @@
+# Basalt (a Strata fork), speaking OpenAI chat completions. docs/models.md explains every field.
+
+name = "Basalt"
+api = "chat"
+# Change the port to the one your Basalt server listens on.
+base_url = "http://127.0.0.1:8080/v1"
+model = ""
+# Set this to the context size Basalt was started with.
+context = 32768
+max_reply = 32768
+send_thinking = true

@@ -1,13 +1,16 @@
 //! The `betty` command.
 //!
-//! In milestone 1 Betty has its core loop but no model client yet (those arrive in milestone 2), so the command
-//! offers two things:
-//!
-//! - `betty script FILE` runs the real loop against a scripted model and scripted tools, so you can watch a whole
-//!   turn (streaming text, tool calls, approvals, results, the per-call costs) without a model server.
+//! - `betty ask` talks to a real model server through a model profile: one question, or a conversation when no
+//!   question is given. Betty has no tools of its own yet (they arrive in milestone 3), so this is a conversation
+//!   with the model through Betty's loop, with every call's costs shown.
+//! - `betty check` runs the conformance checks against a server and says which pass (see docs/models.md).
+//! - `betty profiles` lists the model profiles Betty can find.
+//! - `betty script FILE` runs the loop against a scripted model and scripted tools, so you can watch a whole turn
+//!   (streaming text, tool calls, approvals, results, the per-call costs) without a model server.
 //! - `betty prompt` prints the system prompt Betty would send from a folder, with its rough size in tokens.
 
 mod approve;
+mod models;
 mod show;
 
 use betty_core::{
@@ -28,6 +31,38 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Ask a model a question through a model profile, or talk with it when no question is given.
+    Ask {
+        #[command(flatten)]
+        model: models::ModelArgs,
+        /// What to ask. Without it, Betty reads one message per line from standard input until it ends.
+        question: Option<String>,
+        /// Print every event as one JSON object per line (the form an app reads), instead of text for people.
+        #[arg(long)]
+        jsonl: bool,
+        /// Write a session log into this folder.
+        #[arg(long, value_name = "DIR")]
+        log_dir: Option<PathBuf>,
+        /// A prompt folder to use instead of the built-in prompt.
+        #[arg(long, value_name = "DIR")]
+        prompt_dir: Option<PathBuf>,
+    },
+    /// Run the conformance checks against a model server and say which pass.
+    Check {
+        #[command(flatten)]
+        model: models::ModelArgs,
+        /// Run only these checks (comma-separated ids, such as tool_call,cache_reuse).
+        #[arg(long, value_delimiter = ',', value_name = "IDS")]
+        only: Vec<String>,
+        /// The long-prompt check's size in tokens (by default half the profile's context, at most 8,000).
+        #[arg(long, value_name = "TOKENS", default_value_t = 0)]
+        long_tokens: u64,
+        /// Print the results as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the model profiles Betty can find, and where it looks for them.
+    Profiles,
     /// Run one turn of the agent loop against a scripted model, from a script file (see docs/scripts.md).
     Script {
         /// The script file.
@@ -67,6 +102,29 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::Ask {
+            model,
+            question,
+            jsonl,
+            log_dir,
+            prompt_dir,
+        } => {
+            models::ask(models::AskArgs {
+                model,
+                question,
+                jsonl,
+                log_dir,
+                prompt_dir,
+            })
+            .await
+        }
+        Command::Check {
+            model,
+            only,
+            long_tokens,
+            json,
+        } => models::check(model, only, long_tokens, json).await,
+        Command::Profiles => models::profiles(),
         Command::Prompt { prompt_dir, cwd } => {
             let cwd = cwd.unwrap_or_else(current_dir);
             let prompt = assemble(&PromptSources {
@@ -204,6 +262,6 @@ async fn run_script(args: ScriptArgs) -> ExitCode {
     }
 }
 
-fn current_dir() -> PathBuf {
+pub(crate) fn current_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }

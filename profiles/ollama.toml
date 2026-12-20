@@ -1,0 +1,16 @@
+# Ollama, through its OpenAI-compatible chat completions at /v1.
+#
+# Ollama's context is set per model (num_ctx in a Modelfile, or OLLAMA_CONTEXT_LENGTH for the server). It defaults to
+# a few thousand tokens, which is small for agent work, so raise it and set `context` below to match.
+# docs/models.md explains every field.
+
+name = "Ollama"
+api = "chat"
+base_url = "http://127.0.0.1:11434/v1"
+# Any model you have pulled, as `ollama list` shows it.
+model = "qwen3:8b"
+context = 32768
+max_reply = 16384
+# Ollama ignores tool_choice, so the model alone decides whether to call a tool.
+tool_choice = false
+send_thinking = true
