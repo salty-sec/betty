@@ -1,0 +1,30 @@
+[package]
+name = "betty-vm"
+description = "Throwaway Ubuntu virtual machines run with QEMU: the vm, vm_run and vm_internet tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+betty-core.workspace = true
+betty-tools = { path = "../betty-tools" }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["process", "fs", "io-util", "time", "sync", "rt", "macros", "net"] }
+# Checking the downloaded Ubuntu image against the SHA256SUMS file published beside it.
+sha2 = "0.10"
+
+# Stopping a QEMU left running by an earlier session, found from its pid file, when its control socket doesn't answer.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal", "process"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true
