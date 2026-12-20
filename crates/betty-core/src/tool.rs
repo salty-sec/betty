@@ -1,9 +1,15 @@
-//! Tools, and the approver that says yes or no to the ones that change things.
+//! Tools, the approver that says yes or no to the ones that change things, and the questioner that puts a question
+//! to the person.
 //!
-//! Milestone 1 defines the interfaces only. The real tools (running commands, reading and editing files, searching,
-//! and the rest of the feature list) arrive in milestones 3 and 4.
+//! The interfaces live here; the real tools (running commands, reading and editing files, searching, and the rest)
+//! live in the `betty-tools` crate, because they touch files and start processes, and the core does neither.
 
-use crate::{BoxFuture, message::ToolCall, model::ToolSpec};
+use crate::{
+    BoxFuture,
+    message::{Image, ToolCall},
+    model::ToolSpec,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
 
@@ -17,6 +23,11 @@ pub struct ToolCtx {
     pub max_output: usize,
     /// How long one tool call may run before the loop stops waiting for it.
     pub timeout: Duration,
+    /// Which turn of the session this call belongs to (the first turn is 1). Tools that change files note it, so a
+    /// rewind to an earlier request can put the files back as they were. The loop fills it in for every call.
+    pub turn: u32,
+    /// The call's id, filled in by the loop for every call.
+    pub call_id: String,
 }
 
 impl Default for ToolCtx {
@@ -25,15 +36,18 @@ impl Default for ToolCtx {
             cwd: PathBuf::from("."),
             max_output: 30_000,
             timeout: Duration::from_secs(600),
+            turn: 0,
+            call_id: String::new(),
         }
     }
 }
 
-/// What a tool hands back: text for the model, and whether it went wrong.
+/// What a tool hands back: text for the model, whether it went wrong, and any pictures.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
+    pub images: Vec<Image>,
 }
 
 impl ToolOutput {
@@ -41,14 +55,41 @@ impl ToolOutput {
         ToolOutput {
             text: text.into(),
             is_error: false,
+            images: Vec::new(),
         }
     }
     pub fn err(text: impl Into<String>) -> Self {
         ToolOutput {
             text: text.into(),
             is_error: true,
+            images: Vec::new(),
         }
     }
+    /// The same output with a picture added.
+    pub fn with_image(mut self, image: Image) -> Self {
+        self.images.push(image);
+        self
+    }
+}
+
+/// What kind of thing a tool does. Permission modes and rules decide by kind: plan mode lets `Read` through and
+/// stops the rest, the accept-edits mode lets `Edit` through inside the project, and commands are judged by whether
+/// they run in the sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    /// Only looks: reads files, searches, lists.
+    Read,
+    /// Changes files.
+    Edit,
+    /// Runs commands.
+    Execute,
+    /// Reaches out to the network.
+    Network,
+    /// Talks to the person or changes how Betty works (a question, leaving plan mode). Never blocked by a mode.
+    Talk,
+    /// Anything else that changes something (a tool from an MCP server, say).
+    Other,
 }
 
 /// A tool the model can call.
@@ -58,8 +99,52 @@ pub trait Tool: Send + Sync {
     /// The tool changes something (a file, the system, the outside world), so it waits for the approver's yes.
     /// Tools that only look don't.
     fn changes_things(&self) -> bool;
+    /// What kind of thing the tool does. By default, `Read` for a tool that doesn't change things and `Other` for
+    /// one that does.
+    fn kind(&self) -> ToolKind {
+        if self.changes_things() {
+            ToolKind::Other
+        } else {
+            ToolKind::Read
+        }
+    }
+    /// What a permission rule matches this call against: the command for a tool that runs commands, the path for a
+    /// tool that changes a file. None when the tool has nothing to match (rules then match the tool's name alone).
+    fn subject(&self, _args: &Value) -> Option<String> {
+        None
+    }
     /// Run the call. `args` is always a JSON object here: calls whose arguments didn't parse never reach a tool.
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput>;
+}
+
+/// A question for the person, with the answers on offer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// The question's id, the same as the tool call's, so an app can match its answer to it.
+    pub id: String,
+    pub question: String,
+    /// The answers on offer. Empty means the person answers in their own words. The person can always write their
+    /// own answer instead of picking one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// More than one option may be picked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiple: bool,
+}
+
+/// Who answers the model's questions: a person at a terminal, an app's question card. None means no one answered
+/// (nobody is there, or the person dismissed it), and the model is told so.
+pub trait Questioner: Send + Sync {
+    fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Option<String>>;
+}
+
+/// Nobody to ask: every question goes unanswered.
+pub struct NoOneToAsk;
+
+impl Questioner for NoOneToAsk {
+    fn ask<'a>(&'a self, _question: &'a Question) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
 }
 
 /// The approver's answer.
@@ -71,7 +156,8 @@ pub enum Decision {
 }
 
 /// Who says yes or no to a tool call that changes things: a person at a terminal, an app's approval card, or a rule.
-/// Milestone 3 adds permission modes and saved rules on top of this.
+/// The permission modes and saved rules (in `betty-tools`) are an approver too, which passes the calls its rules
+/// don't settle on to the person.
 pub trait Approver: Send + Sync {
     fn decide<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, Decision>;
 }

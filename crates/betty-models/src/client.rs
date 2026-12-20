@@ -52,6 +52,8 @@ pub struct Client {
     http: reqwest::Client,
     key: Option<String>,
     name: String,
+    /// The effort level in use, which starts as the profile's `effort_level` and can be changed during a session.
+    effort: std::sync::RwLock<String>,
 }
 
 impl Client {
@@ -74,11 +76,13 @@ impl Client {
         } else {
             profile.base_url.clone()
         };
+        let effort = std::sync::RwLock::new(profile.effort_level.clone());
         Ok(Client {
             profile,
             http,
             key,
             name,
+            effort,
         })
     }
 
@@ -145,10 +149,22 @@ impl Client {
     /// The request body a call would send. Useful for seeing exactly what goes to a server.
     pub fn request_body(&self, req: &Request<'_>, opts: &CallOptions) -> Value {
         let stream = opts.stream.unwrap_or(self.profile.stream);
-        match self.profile.api {
-            Api::Chat => chat::body(&self.profile, req, opts, stream),
-            Api::Messages => messages::body(&self.profile, req, opts, stream),
-            Api::Responses => responses::body(&self.profile, req, opts, stream),
+        // The effort level can change during a session; the body builders read it from the profile.
+        let level = self.effort.read().map(|e| e.clone()).unwrap_or_default();
+        let changed;
+        let profile = if level == self.profile.effort_level {
+            &self.profile
+        } else {
+            changed = Profile {
+                effort_level: level,
+                ..self.profile.clone()
+            };
+            &changed
+        };
+        match profile.api {
+            Api::Chat => chat::body(profile, req, opts, stream),
+            Api::Messages => messages::body(profile, req, opts, stream),
+            Api::Responses => responses::body(profile, req, opts, stream),
         }
     }
 
@@ -292,6 +308,32 @@ impl Model for Client {
         on_delta: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move { self.call(req, &CallOptions::default(), on_delta).await })
+    }
+
+    fn efforts(&self) -> Vec<String> {
+        self.profile.effort_names()
+    }
+
+    fn effort(&self) -> Option<String> {
+        self.effort.read().ok().map(|e| e.clone()).filter(|e| !e.is_empty())
+    }
+
+    fn set_effort(&self, level: &str) -> Result<(), String> {
+        if !level.is_empty() && !self.profile.effort.contains_key(level) {
+            let names = self.profile.effort_names();
+            return Err(if names.is_empty() {
+                "this model's profile has no effort levels (add an [effort] table to it; see docs/models.md)".into()
+            } else {
+                format!(
+                    "there is no effort level {level:?}; this model's are {}",
+                    names.join(", ")
+                )
+            });
+        }
+        if let Ok(mut e) = self.effort.write() {
+            *e = level.to_string();
+        }
+        Ok(())
     }
 }
 

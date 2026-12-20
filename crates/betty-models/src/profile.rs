@@ -75,7 +75,7 @@ pub struct Profile {
     /// The longest reply to ask for, in tokens.
     #[serde(default = "default_max_reply")]
     pub max_reply: u32,
-    /// The model can read pictures. Pictures arrive with milestone 3; until then this is recorded only.
+    /// The model can read pictures. Without it, pictures are never sent: each is replaced by a short note.
     #[serde(default)]
     pub vision: bool,
     /// Stream replies as they are written (the usual way). Turn off only for a server that streams badly.
@@ -135,11 +135,11 @@ pub struct Profile {
     #[serde(default)]
     pub body: Map<String, Value>,
     /// Effort levels: each level's name, and the fields merged into the request for it, in the engine's own words
-    /// (a thinking budget, `reasoning_effort`, a template switch). Changing effort during a session arrives with
-    /// milestone 3; for now `effort_level` picks one for the whole session.
+    /// (a thinking budget, `reasoning_effort`, a template switch). The level can be changed during a session
+    /// (`/effort` in `betty ask`).
     #[serde(default)]
     pub effort: BTreeMap<String, Map<String, Value>>,
-    /// The effort level to use, from `effort`. Empty means none.
+    /// The effort level to start with, from `effort`. Empty means none.
     #[serde(default)]
     pub effort_level: String,
 }
@@ -297,6 +297,21 @@ impl Profile {
     }
 
     /// The fields the chosen effort level adds to a request, if any.
+    /// The effort levels in the profile, in the usual order (low, medium, high, then any others by name).
+    pub fn effort_names(&self) -> Vec<String> {
+        let rank = |n: &str| match n {
+            "minimal" | "none" => 0,
+            "low" => 1,
+            "medium" => 2,
+            "high" => 3,
+            "max" | "xhigh" => 4,
+            _ => 5,
+        };
+        let mut names: Vec<String> = self.effort.keys().cloned().collect();
+        names.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+        names
+    }
+
     pub fn effort_fields(&self) -> Option<&Map<String, Value>> {
         if self.effort_level.is_empty() {
             None

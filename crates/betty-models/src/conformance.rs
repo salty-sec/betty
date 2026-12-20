@@ -121,7 +121,7 @@ async fn one(client: &Client, id: &str, opts: &Options) -> (Outcome, String) {
         "long_prompt" => long_prompt(client, opts).await,
         "cache_reuse" => cache_reuse(client).await,
         "stop_midway" => stop_midway(client).await,
-        "image" => (Outcome::Skipped, "pictures in requests arrive with milestone 3".into()),
+        "image" => image(client).await,
         _ => (Outcome::Skipped, "unknown check".into()),
     }
 }
@@ -417,13 +417,47 @@ fn after_a_failed_call() -> Vec<Message> {
             )],
             server_state: None,
         },
-        Message::Tool {
-            call_id: "call_lima_1".into(),
-            name: "get_weather".into(),
-            output: "The weather service didn't answer. Try again later.".into(),
-            is_error: true,
-        },
+        Message::tool(
+            "call_lima_1",
+            "get_weather",
+            "The weather service didn't answer. Try again later.",
+            true,
+        ),
     ]
+}
+
+/// A 16 by 16 picture, all red, as a PNG in base64.
+pub const RED_SQUARE_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mO4q6REEmIY1TCqYfhqAABgBSEQyOpzHwAAAABJRU5ErkJggg==";
+
+async fn image(client: &Client) -> (Outcome, String) {
+    if !client.profile().vision {
+        return (
+            Outcome::Skipped,
+            "the profile says this model can't read pictures (vision = false), so Betty never sends it one".into(),
+        );
+    }
+    let msgs = vec![Message::user_parts(vec![
+        betty_core::Part::text("What colour is this picture? Answer with one word."),
+        betty_core::Part::Image(betty_core::Image {
+            media_type: "image/png".into(),
+            data: RED_SQUARE_PNG.into(),
+        }),
+    ])];
+    let (r, _) = call(client, SYSTEM, &msgs, &[], 64, CallOptions::default()).await;
+    match r {
+        Ok(r) if r.text.to_lowercase().contains("red") => {
+            (Outcome::Pass, format!("it read the picture: {:?}", clip(&r.text)))
+        }
+        Ok(r) => (
+            Outcome::Unproven,
+            format!(
+                "the server took the picture, but the answer doesn't say red: {:?}",
+                clip(&r.text)
+            ),
+        ),
+        Err(e) => failed(&e),
+    }
 }
 
 async fn tool_result(client: &Client) -> (Outcome, String) {
@@ -557,12 +591,12 @@ async fn cache_reuse(client: &Client) -> (Outcome, String) {
     });
     if made_call {
         for c in &calls {
-            msgs.push(Message::Tool {
-                call_id: c.id.clone(),
-                name: c.name.clone(),
-                output: "Oslo: 4 degrees, light rain.".into(),
-                is_error: false,
-            });
+            msgs.push(Message::tool(
+                c.id.clone(),
+                c.name.clone(),
+                "Oslo: 4 degrees, light rain.",
+                false,
+            ));
         }
     } else {
         msgs.push(Message::user("Thanks. And in Paris?"));

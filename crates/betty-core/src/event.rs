@@ -72,6 +72,9 @@ pub enum Event {
         ok: bool,
         output: String,
         ms: u64,
+        /// How many pictures came back with the output.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        images: usize,
     },
     /// One model call finished: what it cost, how it ended, and the reply limit that was asked for.
     Step {
@@ -85,6 +88,39 @@ pub enum Event {
     TurnEnd { turn: u32, steps: u32, reason: EndReason },
     /// Something went wrong that the person should hear about.
     Error { message: String },
+    /// Something the person should know that isn't an error: a hook's message, the sandbox's state, a setting that
+    /// couldn't be read.
+    Notice { message: String },
+    /// Old tool output was shortened in one sweep to make room. Done all at once, so the server's cached prefix
+    /// breaks once rather than on every call.
+    Trimmed { results: usize, chars_saved: usize },
+    /// The conversation was replaced by a summary of it. `before_tokens` is the prompt's size before (the server's
+    /// count from the last call, or an estimate), `after_tokens` an estimate of the size now.
+    Compacted {
+        before_tokens: u64,
+        after_tokens: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        summary: String,
+    },
+    /// The conversation was cut back to just before one of the person's requests. `request` counts from 1.
+    Rewound { request: usize, messages_removed: usize },
+    /// The effort level changed (empty means none).
+    EffortChanged { level: String },
+    /// The permission mode changed: `default`, `accept_edits`, `plan` or `full_access`.
+    ModeChanged { mode: String },
+    /// The model asked the person a question (sent by the front end that asks it, so an app can show a card).
+    Question {
+        id: String,
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        multiple: bool,
+    },
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Who hears the events. Called from the loop's task, so it must be quick; anything slow belongs on a channel.
