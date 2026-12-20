@@ -22,6 +22,7 @@
 //! - [`chat`], [`messages`], [`responses`]: one module per API, each turning Betty's conversation into that API's
 //!   request and its streamed reply back into a [`betty_core::Reply`].
 //! - [`sse`]: reading server-sent events, the streaming format all three APIs use.
+//! - [`pictures`]: how pictures go to each API, and the notes that replace them for a model without vision.
 //! - [`text_calls`]: tool calls that a model wrote into its text because the server didn't pick them out, and
 //!   thinking written inline between `<think>` tags.
 //! - [`conformance`]: the checks.
@@ -30,6 +31,7 @@ pub mod chat;
 pub mod client;
 pub mod conformance;
 pub mod messages;
+pub mod pictures;
 pub mod profile;
 pub mod responses;
 pub mod sse;

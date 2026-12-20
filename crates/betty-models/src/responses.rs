@@ -17,6 +17,7 @@ use crate::{
     chat::{check_error, clip, error_text},
     client::{CallOptions, ToolChoice},
     collect::Collector,
+    pictures,
     profile::{Profile, merge},
     sse::SseEvent,
 };
@@ -35,7 +36,7 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
     if !req.system.is_empty() {
         body.insert("instructions".into(), json!(req.system));
     }
-    body.insert("input".into(), Value::Array(input(req)));
+    body.insert("input".into(), Value::Array(input(req, profile.vision)));
     if let Some(max) = req.max_tokens {
         body.insert("max_output_tokens".into(), json!(max));
     }
@@ -75,12 +76,47 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
     Value::Object(body)
 }
 
-/// The conversation as Responses input items.
-pub fn input(req: &Request<'_>) -> Vec<Value> {
+/// The conversation as Responses input items. Pictures go as `input_image` parts when `vision` is on, and as notes in
+/// their place when it isn't.
+pub fn input(req: &Request<'_>, vision: bool) -> Vec<Value> {
     let mut out = Vec::new();
+    let mut tool_run: Vec<&Message> = Vec::new();
+    let flush = |run: &mut Vec<&Message>, out: &mut Vec<Value>| {
+        if vision
+            && let Some(m) = pictures::after_tool_results(
+                run,
+                |t| json!({"type": "input_text", "text": t}),
+                |i| json!({"type": "input_image", "image_url": pictures::data_url(i)}),
+            )
+        {
+            out.push(m);
+        }
+        run.clear();
+    };
     for (i, m) in req.messages.iter().enumerate() {
+        if !matches!(m, Message::Tool { .. }) {
+            flush(&mut tool_run, &mut out);
+        }
         match m {
-            Message::User { .. } => out.push(json!({"role": "user", "content": m.user_text()})),
+            Message::User { .. } => {
+                let images = m.images();
+                let content = if images.is_empty() {
+                    json!(m.user_text())
+                } else if vision {
+                    let mut parts = Vec::new();
+                    let text = m.user_text();
+                    if !text.is_empty() {
+                        parts.push(json!({"type": "input_text", "text": text}));
+                    }
+                    for image in images {
+                        parts.push(json!({"type": "input_image", "image_url": pictures::data_url(image)}));
+                    }
+                    Value::Array(parts)
+                } else {
+                    json!(pictures::text_with_notes(m))
+                };
+                out.push(json!({"role": "user", "content": content}));
+            }
             Message::Assistant {
                 text,
                 calls,
@@ -100,15 +136,27 @@ pub fn input(req: &Request<'_>) -> Vec<Value> {
                 }
                 for c in calls {
                     out.push(
-                        json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": c.args_text()}),
+                        json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": c.args_to_send()}),
                     );
                 }
             }
-            Message::Tool { call_id, output, .. } => {
+            Message::Tool {
+                call_id,
+                output,
+                images,
+                ..
+            } => {
+                let output = if vision || images.is_empty() {
+                    output.clone()
+                } else {
+                    pictures::output_with_notes(output, images)
+                };
                 out.push(json!({"type": "function_call_output", "call_id": call_id, "output": output}));
+                tool_run.push(m);
             }
         }
     }
+    flush(&mut tool_run, &mut out);
     out
 }
 
@@ -327,6 +375,7 @@ mod tests {
                 name: "search".into(),
                 output: "found".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ];
         let tools = [ToolSpec {

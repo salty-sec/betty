@@ -139,4 +139,25 @@ pub trait Model: Send + Sync {
         req: Request<'a>,
         on_delta: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<Reply, ModelError>>;
+
+    /// The effort levels this model offers (such as low, medium and high), in the order to show them. Empty when it
+    /// offers none.
+    fn efforts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The effort level in use, if any.
+    fn effort(&self) -> Option<String> {
+        None
+    }
+
+    /// Change the effort level for the calls that follow. An empty level means none. The error says why the level
+    /// can't be used, in words for the person.
+    fn set_effort(&self, level: &str) -> Result<(), String> {
+        if level.is_empty() {
+            Ok(())
+        } else {
+            Err("this model has no effort levels".into())
+        }
+    }
 }

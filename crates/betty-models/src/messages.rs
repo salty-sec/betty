@@ -22,6 +22,7 @@ use crate::{
     chat::{check_error, clip, error_text},
     client::{CallOptions, ToolChoice},
     collect::Collector,
+    pictures,
     profile::{Profile, merge},
     sse::SseEvent,
 };
@@ -47,7 +48,7 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
             body.insert("system".into(), json!(req.system));
         }
     }
-    let mut msgs = messages(req);
+    let mut msgs = messages(req, profile.vision);
     if profile.cache_marks
         && let Some(block) = msgs
             .last_mut()
@@ -100,9 +101,15 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
     Value::Object(body)
 }
 
+/// An Anthropic picture block.
+fn image_block(image: &betty_core::Image) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}})
+}
+
 /// The conversation as Anthropic messages. Tool results, and anything the user says straight after them, share one
-/// user message, because the API wants user and assistant messages to take turns.
-pub fn messages(req: &Request<'_>) -> Vec<Value> {
+/// user message, because the API wants user and assistant messages to take turns. Pictures go in their own blocks
+/// when `vision` is on, and as notes in their place when it isn't.
+pub fn messages(req: &Request<'_>, vision: bool) -> Vec<Value> {
     let mut out: Vec<(String, Vec<Value>)> = Vec::new();
     let mut push = |role: &str, blocks: Vec<Value>| match out.last_mut() {
         Some((r, have)) if r == role && role == "user" => have.extend(blocks),
@@ -110,7 +117,25 @@ pub fn messages(req: &Request<'_>) -> Vec<Value> {
     };
     for (i, m) in req.messages.iter().enumerate() {
         match m {
-            Message::User { .. } => push("user", vec![json!({"type": "text", "text": m.user_text()})]),
+            Message::User { .. } => {
+                let images = m.images();
+                if images.is_empty() {
+                    push("user", vec![json!({"type": "text", "text": m.user_text()})]);
+                } else if vision {
+                    let mut blocks = Vec::new();
+                    let text = m.user_text();
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    blocks.extend(images.into_iter().map(image_block));
+                    push("user", blocks);
+                } else {
+                    push(
+                        "user",
+                        vec![json!({"type": "text", "text": pictures::text_with_notes(m)})],
+                    );
+                }
+            }
             Message::Assistant {
                 text,
                 calls,
@@ -143,9 +168,19 @@ pub fn messages(req: &Request<'_>) -> Vec<Value> {
                 call_id,
                 output,
                 is_error,
+                images,
                 ..
             } => {
-                let mut block = json!({"type": "tool_result", "tool_use_id": call_id, "content": output});
+                let content = if images.is_empty() {
+                    json!(output)
+                } else if vision {
+                    let mut blocks = vec![json!({"type": "text", "text": output})];
+                    blocks.extend(images.iter().map(image_block));
+                    Value::Array(blocks)
+                } else {
+                    json!(pictures::output_with_notes(output, images))
+                };
+                let mut block = json!({"type": "tool_result", "tool_use_id": call_id, "content": content});
                 if *is_error {
                     block["is_error"] = json!(true);
                 }
@@ -385,12 +420,14 @@ mod tests {
                 name: "read".into(),
                 output: "one".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             Message::Tool {
                 call_id: "b".into(),
                 name: "read".into(),
                 output: "no such file".into(),
                 is_error: true,
+                images: Vec::new(),
             },
         ];
         let tools = [ToolSpec {

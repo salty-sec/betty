@@ -1,23 +1,14 @@
-//! The commands that talk to real model servers: `betty ask`, `betty check` and `betty profiles`.
+//! Choosing a model, and the commands that only talk to model servers: `betty check` and `betty profiles`.
+//! `betty ask` is in `session.rs`.
 
-use crate::{current_dir, show};
-use betty_core::{
-    Agent, Cancel, EndReason, Limits, SessionLog, ToolCtx,
-    prompt::{PromptSources, assemble},
-    time::utc_now,
-};
+use betty_core::time::utc_now;
 use betty_models::{
     Api, Client, Profile,
     conformance::{self, Outcome},
     profile::{builtin_names, profile_folders},
 };
 use clap::{Args, ValueEnum};
-use std::{
-    path::PathBuf,
-    process::ExitCode,
-    sync::{Arc, Mutex},
-};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::{path::PathBuf, process::ExitCode};
 
 /// How to choose the model: a profile, or a server address given directly.
 #[derive(Args, Debug)]
@@ -72,116 +63,8 @@ impl ModelArgs {
         Ok(profile)
     }
 
-    fn client(&self) -> Result<Client, String> {
+    pub fn client(&self) -> Result<Client, String> {
         Client::new(self.profile()?).map_err(|e| e.to_string())
-    }
-}
-
-pub struct AskArgs {
-    pub model: ModelArgs,
-    pub question: Option<String>,
-    pub jsonl: bool,
-    pub log_dir: Option<PathBuf>,
-    pub prompt_dir: Option<PathBuf>,
-}
-
-pub async fn ask(args: AskArgs) -> ExitCode {
-    let client = match args.model.client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("betty: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    let context = client.profile().context;
-    let max_reply = client.profile().max_reply;
-    let cwd = current_dir();
-    let (date, stamp) = utc_now();
-    let system = assemble(&PromptSources {
-        folder: args.prompt_dir,
-        cwd: cwd.clone(),
-        date,
-    });
-    let sink: Arc<dyn betty_core::Sink> = if args.jsonl {
-        Arc::new(show::JsonLines)
-    } else {
-        Arc::new(show::Terminal::default())
-    };
-    let mut agent = Agent::new(Arc::new(client), system)
-        .with_ctx(ToolCtx {
-            cwd,
-            ..ToolCtx::default()
-        })
-        .with_sink(sink)
-        .with_limits(Limits {
-            context_tokens: (context > 0).then_some(context),
-            max_reply,
-            ..Limits::default()
-        })
-        .with_session_id(stamp.clone());
-    if let Some(dir) = args.log_dir {
-        match SessionLog::create(&dir, &stamp) {
-            Ok(log) => {
-                eprintln!("[session log: {}]", log.path.display());
-                agent = agent.with_log(log);
-            }
-            Err(e) => eprintln!(
-                "betty: couldn't start a session log in {}: {e}; carrying on without one",
-                dir.display()
-            ),
-        }
-    }
-
-    // Ctrl-C stops the turn that is running; a second Ctrl-C quits.
-    let current = Arc::new(Mutex::new(Cancel::new()));
-    let watched = current.clone();
-    tokio::spawn(async move {
-        while tokio::signal::ctrl_c().await.is_ok() {
-            let cancel = watched.lock().unwrap().clone();
-            if cancel.is_cancelled() {
-                std::process::exit(130);
-            }
-            cancel.cancel();
-        }
-    });
-
-    if let Some(question) = args.question {
-        let cancel = current.lock().unwrap().clone();
-        return exit_code(agent.turn(question, &cancel).await);
-    }
-
-    agent.announce();
-    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut last = ExitCode::SUCCESS;
-    loop {
-        if interactive && !args.jsonl {
-            eprint!("> ");
-        }
-        let line = match lines.next_line().await {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err(e) => {
-                eprintln!("betty: couldn't read standard input: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let cancel = Cancel::new();
-        *current.lock().unwrap() = cancel.clone();
-        last = exit_code(agent.turn(line, &cancel).await);
-    }
-    last
-}
-
-fn exit_code(r: Result<EndReason, betty_core::ModelError>) -> ExitCode {
-    match r {
-        Ok(EndReason::Done | EndReason::Length) => ExitCode::SUCCESS,
-        Ok(EndReason::MaxSteps) => ExitCode::from(3),
-        Ok(EndReason::Cancelled) => ExitCode::from(130),
-        Ok(EndReason::Error) | Err(_) => ExitCode::FAILURE,
     }
 }
 

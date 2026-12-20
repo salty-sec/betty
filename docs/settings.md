@@ -1,0 +1,83 @@
+# Settings
+
+Betty reads two settings files, both written in TOML:
+
+- **Your own**, at `~/.config/betty/settings.toml` (or `$XDG_CONFIG_HOME/betty/settings.toml`), for every project.
+- **The project's**, at `.betty/settings.toml` in the folder `betty ask` is started in.
+
+Neither has to exist. When both do, they are joined: lists (rules, hooks, writable folders, MCP servers) add
+together, and a project's single values win over yours, with one exception, described next.
+
+A file that can't be read is reported when the session starts, and none of it is used; a rule that can't be read is
+reported and left out. Betty carries on either way.
+
+## Projects you trust
+
+A project's settings come with the project, and the project may be someone else's code. So the parts that would
+loosen what Betty may do are only taken from a project you have said you trust:
+
+- allow rules, and `sandboxed_commands = "allow"`;
+- hooks and MCP servers, because both run programs;
+- switching the sandbox off, turning its network on, or adding writable folders;
+- starting in the accept-edits mode or full access.
+
+The parts that make Betty stricter (ask and deny rules, plan mode, `sandboxed_commands = "ask"`) are always taken.
+Whatever is left out is named when the session starts, with how to trust the project: list its folder in your own
+settings.
+
+```toml
+# ~/.config/betty/settings.toml
+trusted_projects = ["~/code/betty", "~/code/work/*"]
+```
+
+`*` matches any run of characters, so the second entry trusts every project under `~/code/work`.
+
+## Everything a settings file can hold
+
+```toml
+# The permission mode to start in: default, accept_edits, plan or full_access.
+mode = "default"
+
+# Projects whose own settings may loosen what Betty may do (your own settings only).
+trusted_projects = ["~/code/betty"]
+
+[permissions]
+# Rules: see permissions-and-sandbox.md for how they are written and matched.
+allow = ["bash(cargo test*)", "bash(cargo clippy*)", "edit(src/**)"]
+ask = ["bash(git push*)"]
+deny = ["bash(rm -rf *)"]
+# "allow" (the default): commands that run inside the sandbox don't ask. "ask": every command asks.
+sandboxed_commands = "allow"
+
+[sandbox]
+# Run commands in the sandbox (on unless set to false).
+enabled = true
+# Let sandboxed commands use the network.
+network = false
+# More folders sandboxed commands may write in, besides the project and the temporary folder.
+writable = ["~/.cargo/registry", "~/.cache/pip"]
+
+[context]
+# Shorten old tool output, all at once, when the prompt fills this share of the model's context (0 turns it off).
+trim_at = 0.65
+# Replace the conversation with a summary when the prompt fills this share of the context (0 turns it off).
+compact_at = 0.8
+
+# Hooks: see skills-and-hooks.md.
+[[hooks]]
+event = "after_tool"
+tools = "edit|write"
+command = "cargo fmt --quiet"
+
+# MCP servers: see mcp.md.
+[mcp.servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"]
+
+[mcp.servers.tracker]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
+```
+
+Trimming and compaction need to know the model's context size, which comes from its profile (`context = ...`, see
+`models.md`). Without it, neither happens by itself; `/compact` still works.

@@ -1,12 +1,15 @@
 # Betty's events
 
-Betty reports everything that happens in a turn as an event. With `--jsonl`, each event is written to standard output
-as one JSON object on its own line, which is how an app such as Shannon v2 follows a session. Every object has a
-`type` field naming the event; the other fields depend on the type.
+Betty reports everything that happens in a session as an event. With `betty ask --jsonl`, each event is written to
+standard output as one JSON object on its own line, which is how an app such as Shannon v2 follows a session. Every
+object has a `type` field naming the event; the other fields depend on the type.
 
-This is version 1 of the event shapes (the `protocol` field of the `ready` event). Milestone 1 covers the output side
-only: Betty reporting what it does. The input side (an app sending requests, approvals and answers to Betty over
-standard input) and ACP for editors come in later milestones and will be described here.
+The app talks back the same way: one JSON object per line on Betty's standard input, for requests, approvals,
+answers to questions, plan go-aheads and stops. That half is described after the events, under "What an app sends".
+
+This is version 1 of the event shapes (the `protocol` field of the `ready` event). Milestone 3 added events and the
+input side without removing or changing anything, so the version stays 1. ACP, for editors, comes in a later
+milestone.
 
 ## The events
 
@@ -31,12 +34,51 @@ far and, once known, `path`.
 **`tool_call`**: the model called a tool, with `id`, `name` and `args` (the parsed arguments, or a string holding the
 raw text when they didn't parse).
 
-**`approval_needed`**: a tool that changes things is waiting for a yes or no (`id`, `name`, `args`).
+**`approval_needed`**: a tool that changes things is going to the permission policy (`id`, `name`, `args`). This comes
+for every such call, including the ones the rules then allow by themselves. When a person really has to be asked,
+an `approval_request` follows.
+
+**`approval_request`**: a person is being asked to approve a call, because the permission mode and rules didn't settle
+it. The app shows a card and answers with an `approval` message (below).
+
+```json
+{"type":"approval_request","id":"call_2_0","name":"edit","summary":"edit src/main.rs",
+ "detail":"- let x = 1;\n+ let x = 2;","why":"it changes a file",
+ "session":"allow changes to files in the project for the rest of this session (the accept-edits mode)"}
+```
+
+`summary` says what will happen, in a line. `detail`, when there is one, is something to look at first: the lines an
+edit removes (`-`) and adds (`+`), or the start of a file being written. `why` says why Betty is asking rather than
+going ahead. `session` says what answering "allow for the session" would allow.
 
 **`approval_given`**: the answer: `id`, `allowed`, and `reason` when one was given.
 
-**`tool_result`**: a call finished: `id`, `name`, `ok`, the `output` the model is shown, and `ms` it took. A call that
-was refused or couldn't run also ends with a `tool_result`, with `ok` false and the explanation in `output`.
+**`tool_result`**: a call finished: `id`, `name`, `ok`, the `output` the model is shown, the `ms` it took, and
+`images` (how many pictures came back with it, when there were any). A call that was refused or couldn't run also ends
+with a `tool_result`, with `ok` false and the explanation in `output`.
+
+**`question`**: the model asked the person a question (the `ask_user` tool): `id`, `question`, and the `options` on
+offer, with `multiple` true when more than one may be picked. The app answers with an `answer` message.
+
+**`plan_ready`**: in plan mode, the model has finished its plan (the `exit_plan_mode` tool) and it waits for a
+go-ahead: `id` and `plan` (Markdown). The app answers with a `plan` message.
+
+**`mode_changed`**: the permission mode changed, to `mode`: `default`, `accept_edits`, `plan` or `full_access`.
+
+**`effort_changed`**: the effort level changed, to `level` (empty for none).
+
+**`trimmed`**: old tool output was shortened in one sweep to make room: how many `results`, and roughly how many
+`chars_saved`.
+
+**`compacted`**: the conversation was replaced by a summary of it: `before_tokens`, an estimate of `after_tokens`,
+and the `summary` itself.
+
+**`rewound`**: the conversation was cut back to just before one of the person's requests: `request` (counting from 1)
+and `messages_removed`.
+
+**`notice`**: something the person should know that isn't an error, in `message`: the sandbox's state when the
+session starts, an MCP server that couldn't be reached, a hook that failed, parts of a project's settings that were
+left out, or the answer to a command such as `/sandbox`.
 
 **`step`**: one model call finished.
 
@@ -54,6 +96,50 @@ last reply hit the limit), `max_steps`, `cancelled` or `error`.
 
 **`error`**: something the person should hear about, in `message`. A failed model call sends an `error` and then a
 `turn_end` with reason `error`.
+
+## What an app sends
+
+With `--jsonl`, Betty reads standard input one line at a time for the whole session. Each line is one JSON object
+with a `type`. A line that isn't a JSON object is taken as a request in plain words. When standard input ends, Betty
+finishes the turn that is running and ends the session.
+
+**`request`**: something for the model to do.
+
+```json
+{"type":"request","text":"Why does the build fail?","files":["screenshot.png"]}
+```
+
+`text` is the request. Pictures can come with it as `files` (paths, relative to the working folder) or as `images`, a
+list of `{"media_type": "image/png", "data": "<base64>"}` objects. Requests sent while a turn is running wait their
+turn.
+
+**`command`**: one of the commands a person types between requests, such as
+`{"type":"command","text":"/compact keep the port numbers"}` or `{"type":"command","text":"/mode plan"}`. The slash
+may be left off. `README.md` lists the commands. What a command says back arrives as a `notice`.
+
+**`approval`**: the answer to an `approval_request`.
+
+```json
+{"type":"approval","id":"call_2_0","answer":"once"}
+{"type":"approval","id":"call_3_0","answer":"no","reason":"use the test database instead"}
+```
+
+`answer` is `once` (allow this call), `session` (allow it and calls like it for the rest of the session) or `no`. A
+`reason` given with a no is passed on to the model, so it can change course.
+
+**`answer`**: the answer to a `question`: `{"type":"answer","id":"call_4_0","text":"Postgres"}`. `text` can be the
+person's own words, or a list of the options they picked. Leaving `text` out means the person didn't answer, and the
+model is told so.
+
+**`plan`**: the answer to a `plan_ready`: `{"type":"plan","id":"plan_1","answer":"accept_edits"}`. `answer` is `go`
+(leave plan mode and ask before changes, as in the default mode), `accept_edits` (leave plan mode and let changes to
+files in the project go ahead), or `keep_planning`, with `feedback` saying what to change.
+
+**`cancel`**: stop the turn that is running, at once: `{"type":"cancel"}`. Every tool call the model made still gets
+a result, so the conversation stays valid and the next request works.
+
+Answers are matched to what they answer by `id`. An answer for something that isn't being asked about is reported
+with an `error` event and dropped.
 
 ## Stability
 

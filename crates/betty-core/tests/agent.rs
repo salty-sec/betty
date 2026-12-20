@@ -62,6 +62,15 @@ fn kinds(events: &[Event]) -> Vec<&'static str> {
             Event::Step { .. } => "step",
             Event::TurnEnd { .. } => "turn_end",
             Event::Error { .. } => "error",
+            Event::Notice { .. } => "notice",
+            Event::Trimmed { .. } => "trimmed",
+            Event::Compacted { .. } => "compacted",
+            Event::Rewound { .. } => "rewound",
+            Event::EffortChanged { .. } => "effort_changed",
+            Event::ModeChanged { .. } => "mode_changed",
+            Event::Question { .. } => "question",
+            Event::ApprovalRequest { .. } => "approval_request",
+            Event::PlanReady { .. } => "plan_ready",
         })
         .collect()
 }
@@ -549,6 +558,7 @@ fn events_have_stable_json_shapes() {
         ok: true,
         output: "hi".into(),
         ms: 3,
+        images: 0,
     };
     assert_eq!(
         serde_json::to_value(&event).unwrap(),
@@ -574,15 +584,28 @@ fn messages_have_stable_json_shapes() {
         serde_json::to_value(&user).unwrap(),
         json!({"role": "user", "content": [{"type": "text", "text": "hello"}]})
     );
-    let tool: Value = serde_json::to_value(Message::Tool {
-        call_id: "c1".into(),
-        name: "read".into(),
-        output: "x".into(),
-        is_error: false,
-    })
-    .unwrap();
+    let tool: Value = serde_json::to_value(Message::tool("c1", "read", "x", false)).unwrap();
     assert_eq!(
         tool,
         json!({"role": "tool", "call_id": "c1", "name": "read", "output": "x"})
+    );
+    let picture = Message::user_parts(vec![
+        Part::text("what is this?"),
+        Part::Image(Image {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        }),
+    ]);
+    assert_eq!(
+        serde_json::to_value(&picture).unwrap(),
+        json!({"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image", "media_type": "image/png", "data": "AAAA"}
+        ]})
+    );
+    let hook = Message::from_betty(Origin::Hook, "run the tests");
+    assert_eq!(
+        serde_json::to_value(&hook).unwrap(),
+        json!({"role": "user", "content": [{"type": "text", "text": "run the tests"}], "origin": "hook"})
     );
 }

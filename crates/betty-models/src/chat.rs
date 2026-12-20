@@ -13,6 +13,7 @@
 use crate::{
     client::{CallOptions, ToolChoice},
     collect::Collector,
+    pictures,
     profile::{Profile, merge},
     sse::SseEvent,
 };
@@ -73,9 +74,44 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
     if !req.system.is_empty() {
         out.push(json!({"role": "system", "content": req.system}));
     }
+    // Pictures from a run of tool results wait here until the run ends: a user message can't go between them.
+    let mut tool_run: Vec<&Message> = Vec::new();
+    let flush = |run: &mut Vec<&Message>, out: &mut Vec<Value>| {
+        if profile.vision
+            && let Some(m) = pictures::after_tool_results(
+                run,
+                |t| json!({"type": "text", "text": t}),
+                |i| json!({"type": "image_url", "image_url": {"url": pictures::data_url(i)}}),
+            )
+        {
+            out.push(m);
+        }
+        run.clear();
+    };
     for (i, m) in req.messages.iter().enumerate() {
+        if !matches!(m, Message::Tool { .. }) {
+            flush(&mut tool_run, &mut out);
+        }
         match m {
-            Message::User { .. } => out.push(json!({"role": "user", "content": m.user_text()})),
+            Message::User { .. } => {
+                let images = m.images();
+                let content = if images.is_empty() {
+                    json!(m.user_text())
+                } else if profile.vision {
+                    let mut parts = Vec::new();
+                    let text = m.user_text();
+                    if !text.is_empty() {
+                        parts.push(json!({"type": "text", "text": text}));
+                    }
+                    for image in images {
+                        parts.push(json!({"type": "image_url", "image_url": {"url": pictures::data_url(image)}}));
+                    }
+                    Value::Array(parts)
+                } else {
+                    json!(pictures::text_with_notes(m))
+                };
+                out.push(json!({"role": "user", "content": content}));
+            }
             Message::Assistant {
                 text, thinking, calls, ..
             } => {
@@ -97,7 +133,7 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
                             json!({
                                 "id": c.id,
                                 "type": "function",
-                                "function": {"name": c.name, "arguments": c.args_text()}
+                                "function": {"name": c.name, "arguments": c.args_to_send()}
                             })
                         })
                         .collect();
@@ -105,11 +141,23 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
                 }
                 out.push(Value::Object(msg));
             }
-            Message::Tool { call_id, output, .. } => {
-                out.push(json!({"role": "tool", "tool_call_id": call_id, "content": output}));
+            Message::Tool {
+                call_id,
+                output,
+                images,
+                ..
+            } => {
+                let content = if profile.vision || images.is_empty() {
+                    output.clone()
+                } else {
+                    pictures::output_with_notes(output, images)
+                };
+                out.push(json!({"role": "tool", "tool_call_id": call_id, "content": content}));
+                tool_run.push(m);
             }
         }
     }
+    flush(&mut tool_run, &mut out);
     out
 }
 
@@ -321,6 +369,7 @@ mod tests {
                 name: "write".into(),
                 output: "done".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ];
         let tools = [ToolSpec {

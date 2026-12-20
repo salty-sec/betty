@@ -315,7 +315,11 @@ impl Tool for ScriptedTool {
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
-                    ToolOutput { text, is_error: error }
+                    ToolOutput {
+                        text,
+                        is_error: error,
+                        images: Vec::new(),
+                    }
                 }
             }
         })

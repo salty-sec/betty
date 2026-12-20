@@ -96,7 +96,9 @@ impl Sink for Terminal {
                     eprintln!("  refused{why}");
                 }
             }
-            Event::ToolResult { ok, output, ms, .. } => {
+            Event::ToolResult {
+                ok, output, ms, images, ..
+            } => {
                 let first = output.lines().next().unwrap_or("");
                 let more = output.lines().count().saturating_sub(1);
                 let more = if more > 0 {
@@ -104,8 +106,13 @@ impl Sink for Terminal {
                 } else {
                     String::new()
                 };
+                let pictures = match images {
+                    0 => String::new(),
+                    1 => " (+1 picture)".into(),
+                    n => format!(" (+{n} pictures)"),
+                };
                 eprintln!(
-                    "  {} {}{more} [{ms} ms]",
+                    "  {} {}{more}{pictures} [{ms} ms]",
                     if ok { "ok" } else { "failed" },
                     clip_middle(first, 160)
                 );
@@ -132,6 +139,38 @@ impl Sink for Terminal {
                 self.end_text();
                 eprintln!("error: {message}");
             }
+            Event::Notice { message } => {
+                self.end_text();
+                eprintln!("[{message}]");
+            }
+            Event::Trimmed { results, chars_saved } => {
+                self.end_text();
+                eprintln!("[trimmed {results} old tool result(s) to make room, about {chars_saved} characters]");
+            }
+            Event::Compacted {
+                before_tokens,
+                after_tokens,
+                ..
+            } => {
+                self.end_text();
+                eprintln!("[compacted the conversation: about {before_tokens} tokens down to about {after_tokens}]");
+            }
+            Event::Rewound {
+                request,
+                messages_removed,
+            } => {
+                eprintln!("[went back to before request {request}; {messages_removed} message(s) removed]");
+            }
+            Event::EffortChanged { level } => {
+                if level.is_empty() {
+                    eprintln!("[effort: none]");
+                } else {
+                    eprintln!("[effort: {level}]");
+                }
+            }
+            Event::ModeChanged { mode } => eprintln!("[mode: {}]", mode.replace('_', " ")),
+            // The terminal's prompts print questions, approval requests and plans themselves.
+            Event::Question { .. } | Event::ApprovalRequest { .. } | Event::PlanReady { .. } => {}
         }
     }
 }

@@ -11,7 +11,8 @@
 //! A tour, in the order a turn uses them:
 //! - [`message`]: the conversation as Betty keeps it.
 //! - [`model`]: what a model client must provide, and what a reply looks like.
-//! - [`tool`]: what a tool must provide, and the approver.
+//! - [`tool`]: what a tool must provide, the approver, and the questioner.
+//! - [`hooks`]: the points in a turn where the person's own programs can step in.
 //! - [`agent`]: the loop itself.
 //! - [`event`]: what the loop tells whoever is watching.
 //! - [`cancel`]: how a running turn is stopped cleanly.
@@ -22,6 +23,7 @@
 pub mod agent;
 pub mod cancel;
 pub mod event;
+pub mod hooks;
 pub mod message;
 pub mod model;
 pub mod prompt;
@@ -30,13 +32,16 @@ pub mod session;
 pub mod time;
 pub mod tool;
 
-pub use agent::{Agent, Limits, NOT_RUN_CANCELLED};
+pub use agent::{Agent, Limits, NOT_RUN_CANCELLED, Rewound};
 pub use cancel::Cancel;
 pub use event::{EndReason, Event, PROTOCOL_VERSION, Sink};
-pub use message::{Message, Part, ToolCall};
+pub use hooks::{HookVerdict, Hooks, NoHooks};
+pub use message::{Image, Message, Origin, Part, ToolCall};
 pub use model::{Delta, Model, ModelError, Reply, Request, Stop, ToolSpec, Usage};
 pub use session::SessionLog;
-pub use tool::{AllowAll, Approver, Decision, DenyAll, Tool, ToolCtx, ToolOutput};
+pub use tool::{
+    AllowAll, Approver, Decision, DenyAll, NoOneToAsk, Question, Questioner, Tool, ToolCtx, ToolKind, ToolOutput,
+};
 
 use std::{future::Future, pin::Pin};
 

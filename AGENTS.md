@@ -25,12 +25,26 @@ from here.
   (`docs/decisions/0004`). CI runs the checks against llama.cpp's server with a tiny test model
   (`scripts/conformance-llama-cpp.sh`). Tested by hand against llama.cpp's server and Ollama (`docs/compatibility.md`);
   not yet against Strata, Basalt, vLLM, a real model, or the cloud APIs.
-- **Milestone 3 (Claude Code's features): next.** Tools, approvals and modes, plan mode, questions, skills, hooks,
-  compaction, resume and rewind, pictures, effort, MCP, the sandbox.
+- **Milestone 3 (Claude Code's features): built.** `betty-tools` has the tools (`bash` with background jobs, `read`,
+  `write`, `edit`, `glob`, `grep`, `todo`, `ask_user`, `exit_plan_mode`, `skill`), the permission modes and rules
+  (`permissions::Policy`, an approver), the sandbox (Betty's own helper, `betty sandbox-exec`: Landlock, seccomp, an
+  empty network namespace; bubblewrap as the fallback; `docs/decisions/0008`), hooks as commands, skills and the
+  settings files (a project's settings only loosen anything when trusted, `docs/decisions/0009`). `betty-mcp` has the
+  MCP client (stdio and streamable HTTP) and server (`betty mcp`). The core gained pictures, tool kinds, questions,
+  hooks, trimming and compaction, rewind (log format 2) and effort during a session. `betty ask` puts it all
+  together, with slash commands, saved sessions and `--resume` (`docs/decisions/0010`), and JSON lines both ways.
+  Tested with scripted models, a stand-in server playing back tool calls (`crates/betty/tests/session.rs`), and
+  llama.cpp's server with the tiny test model over all three APIs; not yet with a real model.
+- **Milestone 4 (Shannon's tools and ours): next.** Checks for eight languages, goals, notebook, memory, page tools,
+  web, VMs, Python, serial, server care.
 
 ## Working rules
 
 - Keep `betty-core` free of networking and processes (`docs/decisions/0001`). New abilities go in new crates.
+- Keep the tool list's order fixed for a session, and tool descriptions short: every word of them is read before the
+  model can answer.
+- Text a tool returns to the model never names Betty, a model or a vendor, the same as the prompt.
+- Nothing a project ships may loosen what Betty does without the person trusting the project (`docs/decisions/0009`).
 - Never put a model's, vendor's or the harness's name in the prompt.
 - Every change keeps `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` passing,
   on stable and on Rust 1.88 (the version in `Cargo.toml`). CI checks all of these.

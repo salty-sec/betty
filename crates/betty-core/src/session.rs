@@ -12,6 +12,13 @@
 //! `t` is seconds since the log was opened. The `session` record comes first, and again each time the log is opened
 //! to carry a session on. Messages are the conversation, in order. Events are each model call's costs and each
 //! turn's end; the streaming events (text as it arrives) are not logged, because the messages already hold the text.
+//!
+//! Two more records change the conversation rather than add to it (format 2):
+//!
+//! ```text
+//! {"t": 9.1, "rewind": {"keep": 4}}                       the conversation was cut back to its first 4 messages
+//! {"t": 9.9, "reset":  {"why": "compacted", "messages": [...]}}   the conversation is now exactly these messages
+//! ```
 
 use crate::{event::Event, message::Message, time::utc_now};
 use serde_json::{Value, json};
@@ -23,7 +30,7 @@ use std::{
 };
 
 /// The version of the log's format. It goes up when old logs would be read wrongly.
-pub const LOG_FORMAT: u32 = 1;
+pub const LOG_FORMAT: u32 = 2;
 
 pub struct SessionLog {
     file: File,
@@ -70,6 +77,16 @@ impl SessionLog {
 
     pub fn event(&mut self, event: &Event) {
         self.line(json!({ "t": self.secs(), "event": event }));
+    }
+
+    /// The conversation was cut back to its first `keep` messages.
+    pub fn rewind(&mut self, keep: usize) {
+        self.line(json!({ "t": self.secs(), "rewind": { "keep": keep } }));
+    }
+
+    /// The conversation was replaced by `messages` (after compaction).
+    pub fn reset(&mut self, why: &str, messages: &[Message]) {
+        self.line(json!({ "t": self.secs(), "reset": { "why": why, "messages": messages } }));
     }
 
     fn secs(&self) -> f64 {
@@ -126,6 +143,16 @@ pub fn load(path: &Path) -> std::io::Result<Saved> {
             match serde_json::from_value::<Message>(m.clone()) {
                 Ok(m) => saved.messages.push(m),
                 Err(_) => saved.skipped += 1,
+            }
+        } else if let Some(r) = record.get("rewind") {
+            match r.get("keep").and_then(Value::as_u64) {
+                Some(keep) => saved.messages.truncate(keep as usize),
+                None => saved.skipped += 1,
+            }
+        } else if let Some(r) = record.get("reset") {
+            match r.get("messages").cloned().map(serde_json::from_value::<Vec<Message>>) {
+                Some(Ok(messages)) => saved.messages = messages,
+                _ => saved.skipped += 1,
             }
         } else if let Some(e) = record.get("event") {
             match serde_json::from_value::<Event>(e.clone()) {

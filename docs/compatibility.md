@@ -21,8 +21,23 @@ with at least one real model that isn't Qwen 4. That needs runs on real hardware
 | Strata server | commit 3c18849, scripted engine | (scripted replies) | Anthropic Messages | 2026-12-20 | 9 | 0 | 1 | 1 |
 | Strata server | commit 3c18849, scripted engine | (scripted replies) | Responses | 2026-12-20 | 9 | 0 | 1 | 1 |
 
-The skipped check in every row is `image`, which waits for pictures in milestone 3. All of these ran on a 4-core
-Linux machine with no GPU. CI repeats the three llama.cpp rows on every pull request.
+The skipped check in every row is `image`: these runs were made before pictures arrived in milestone 3, and the tiny
+test model can't read pictures anyway (its profile has no `vision`, so the check is skipped now too). All of these
+ran on a 4-core Linux machine with no GPU. CI repeats the three llama.cpp rows on every pull request.
+
+## Betty's tools against llama.cpp's server (milestone 3)
+
+On 2026-12-20, `betty ask` ran with all twelve of its tools against llama.cpp's server (commit 18e1bd7) and the tiny
+test model, over each of the three APIs, for about 50 model calls each, with a 4,096-token context and a 160-token
+reply limit so that nearly every call was cut off. The server accepted the tools' definitions on all three APIs, and
+the loop held together through cut-off calls, broken arguments, refused and unanswered questions, and a compaction
+the model couldn't do (it writes nonsense, so it wrote no summary). One problem was found and fixed: after a cut-off
+call, llama.cpp refused every later request, because it parses every earlier call's arguments for its chat template
+(see `decisions/0011-cut-off-tool-calls-go-back-as-empty-objects.md`).
+
+These runs show that the engine takes Betty's requests and that the loop survives a model that writes nonsense. They
+say nothing about how well a real model uses the tools: that needs a real model, which this machine couldn't
+download.
 
 ## Not tried yet
 

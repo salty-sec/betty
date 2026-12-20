@@ -4,13 +4,41 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// One piece of what the user sent. Only text exists today; pictures arrive with milestone 3, which is why this is an
-/// enum and why the session log stores a list of parts rather than a bare string.
+/// A picture: its media type (such as `image/png`) and its bytes in base64, as every API wants them.
+///
+/// Pictures are kept whole in the conversation and the session log. A model client decides how to send them: in the
+/// API's own picture blocks for a model that can read pictures, or as a short note in their place for one that
+/// can't, because one picture sent to a server without vision fails every request after it (lab finding).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    pub media_type: String,
+    pub data: String,
+}
+
+impl Image {
+    /// Roughly how many bytes the picture holds (base64 carries three bytes in every four characters).
+    pub fn bytes(&self) -> usize {
+        self.data.len() / 4 * 3
+    }
+
+    /// The note sent in a picture's place to a model that can't read pictures.
+    pub fn note(&self) -> String {
+        format!(
+            "[a picture ({}, about {} KB) was here; this model can't read pictures, so it was left out]",
+            self.media_type,
+            self.bytes().div_ceil(1024)
+        )
+    }
+}
+
+/// One piece of what the user sent: text or a picture. This is why the session log stores a list of parts rather
+/// than a bare string.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Part {
     Text { text: String },
+    Image(Image),
 }
 
 impl Part {
@@ -18,6 +46,10 @@ impl Part {
         Part::Text { text: text.into() }
     }
 }
+
+/// Roughly how many characters a picture counts for when the prompt's size is guessed between calls. Servers count
+/// pictures as a fixed-ish number of tokens (often 1,000 to 1,600), not by their size in base64.
+pub const IMAGE_CHARS: usize = 6_000;
 
 /// A tool call the model made.
 ///
@@ -80,14 +112,42 @@ impl ToolCall {
     pub fn args_broken(&self) -> bool {
         self.args.is_string()
     }
+
+    /// The arguments as they go back to a server: the model's own text, except when it isn't valid JSON (a call cut
+    /// off by the reply limit), when it is `{}`. Servers that turn the conversation into a prompt with a chat
+    /// template parse every call's arguments, and llama.cpp's server refuses the whole request (HTTP 500) when one
+    /// doesn't parse. The tool's result already tells the model what happened to the call.
+    pub fn args_to_send(&self) -> String {
+        if self.args_broken() {
+            "{}".to_string()
+        } else {
+            self.args_text()
+        }
+    }
+}
+
+/// Where a user message came from when the person didn't write it. Servers see these as ordinary user messages; Betty
+/// keeps the difference so that a rewind goes back to the person's own requests, not to a note Betty added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// A hook asked the model to carry on, with this message.
+    Hook,
+    /// The summary that replaced the conversation when it was compacted.
+    Summary,
 }
 
 /// One entry in the conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
-    /// What the user asked.
-    User { content: Vec<Part> },
+    /// What the user asked, or something Betty put in the user's place (see [`Origin`]).
+    User {
+        content: Vec<Part>,
+        /// Where the message came from when it isn't the person's own request. None means it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
+    },
     /// What the model said: its visible text, its thinking (when the server shows it), and the tool calls it made.
     Assistant {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -109,6 +169,9 @@ pub enum Message {
         output: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+        /// Pictures the tool handed back (a picture file it read, a screenshot).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
 }
 
@@ -117,16 +180,52 @@ impl Message {
     pub fn user(text: impl Into<String>) -> Self {
         Message::User {
             content: vec![Part::text(text)],
+            origin: None,
         }
     }
 
-    /// The text of a user message, its parts joined; empty for other messages.
+    /// A user message from its parts (text and pictures).
+    pub fn user_parts(content: Vec<Part>) -> Self {
+        Message::User { content, origin: None }
+    }
+
+    /// A user message Betty added in the person's place.
+    pub fn from_betty(origin: Origin, text: impl Into<String>) -> Self {
+        Message::User {
+            content: vec![Part::text(text)],
+            origin: Some(origin),
+        }
+    }
+
+    /// The person's own request (a user message Betty didn't add).
+    pub fn is_request(&self) -> bool {
+        matches!(self, Message::User { origin: None, .. })
+    }
+
+    /// A tool result with no pictures.
+    pub fn tool(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        output: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Message::Tool {
+            call_id: call_id.into(),
+            name: name.into(),
+            output: output.into(),
+            is_error,
+            images: Vec::new(),
+        }
+    }
+
+    /// The text of a user message, its text parts joined; empty for other messages.
     pub fn user_text(&self) -> String {
         match self {
-            Message::User { content } => content
+            Message::User { content, .. } => content
                 .iter()
-                .map(|p| match p {
-                    Part::Text { text } => text.as_str(),
+                .filter_map(|p| match p {
+                    Part::Text { text } => Some(text.as_str()),
+                    Part::Image(_) => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -134,14 +233,36 @@ impl Message {
         }
     }
 
+    /// The pictures in a user message or a tool result.
+    pub fn images(&self) -> Vec<&Image> {
+        match self {
+            Message::User { content, .. } => content
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Image(i) => Some(i),
+                    Part::Text { .. } => None,
+                })
+                .collect(),
+            Message::Tool { images, .. } => images.iter().collect(),
+            Message::Assistant { .. } => Vec::new(),
+        }
+    }
+
     /// Roughly how many characters this message adds to a request. Used to guess the prompt's size between calls.
     pub fn approx_chars(&self) -> usize {
         match self {
-            Message::User { .. } => self.user_text().len(),
+            Message::User { .. } => self.user_text().len() + self.images().len() * IMAGE_CHARS,
             Message::Assistant {
                 text, thinking, calls, ..
-            } => text.len() + thinking.len() + calls.iter().map(|c| c.name.len() + c.args_text().len()).sum::<usize>(),
-            Message::Tool { output, .. } => output.len(),
+            } => {
+                text.len()
+                    + thinking.len()
+                    + calls
+                        .iter()
+                        .map(|c| c.name.len() + c.args_to_send().len())
+                        .sum::<usize>()
+            }
+            Message::Tool { output, images, .. } => output.len() + images.len() * IMAGE_CHARS,
         }
     }
 }
@@ -163,6 +284,14 @@ mod tests {
     fn broken_arguments_are_kept_as_a_string() {
         let call = ToolCall::from_raw("1", "write", r#"{"path": "b.txt", "content": "unfinish"#);
         assert!(call.args_broken());
+    }
+
+    #[test]
+    fn broken_arguments_go_back_as_an_empty_object() {
+        let broken = ToolCall::from_raw("1", "write", r#"{"path": "b.txt", "content": "unfin"#);
+        assert_eq!(broken.args_to_send(), "{}");
+        let fine = ToolCall::from_raw("2", "write", r#"{"path":  "b.txt"}"#);
+        assert_eq!(fine.args_to_send(), r#"{"path":  "b.txt"}"#);
     }
 
     #[test]
