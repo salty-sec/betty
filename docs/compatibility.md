@@ -17,17 +17,22 @@ with at least one real model that isn't Qwen 4. That needs runs on real hardware
 | Ollama | 0.40.25 | tiny test model | chat completions | 2026-12-20 | 8 | 0 | 2 | 1 |
 | Ollama | 0.40.25 | tiny test model | Anthropic Messages | 2026-12-20 | 8 | 0 | 2 | 1 |
 | Ollama | 0.40.25 | tiny test model | Responses | 2026-12-20 | 7 | 1 | 2 | 1 |
+| Strata server | commit 3c18849, scripted engine | (scripted replies) | chat completions | 2026-12-20 | 9 | 0 | 1 | 1 |
+| Strata server | commit 3c18849, scripted engine | (scripted replies) | Anthropic Messages | 2026-12-20 | 9 | 0 | 1 | 1 |
+| Strata server | commit 3c18849, scripted engine | (scripted replies) | Responses | 2026-12-20 | 9 | 0 | 1 | 1 |
 
 The skipped check in every row is `image`, which waits for pictures in milestone 3. All of these ran on a 4-core
 Linux machine with no GPU. CI repeats the three llama.cpp rows on every pull request.
 
 ## Not tried yet
 
-- **Strata and Basalt.** Both run on the lab's own machines, which these runs couldn't reach. Their profiles
-  (`profiles/strata.toml`, `profiles/basalt.toml`) need the right port before the first run.
+- **Strata's engine, and Basalt.** Strata's own server code was run here with its scripted engine (see below), but
+  not its real engine: that needs a graphics card, or a CPU-only build with a model pack of 11.5 GB or more, and the
+  packs come from Hugging Face. Basalt runs on the lab's own machines.
 - **vLLM.** Not tried: it needs a GPU (or a long CPU build) and a model download.
-- **Any real model.** The machine these runs used could not download models, so every run so far used the tiny test
-  model. The first real-model runs should be Qwen 4 on Strata (the daily setup) and one other family, such as Gemma or
+- **Any real model.** The machine these runs used could not download models: its network settings refuse
+  `huggingface.co` (and `ollama.com`), where the models are. Every run so far used the tiny test model or scripted
+  replies. The first real-model runs should be Qwen 4 on Strata (the daily setup) and one other family, such as Gemma or
   Mistral, on llama.cpp's server.
 - **Anthropic's and OpenAI's cloud APIs.** Not tried: they need keys. The clients are tested against recorded replies
   in each API's format (`crates/betty-models/tests/clients.rs`).
@@ -63,3 +68,22 @@ serves all three APIs under `/v1`. Two quirks, both handled by Betty (see `decis
   Betty counts a reply exactly as long as the limit as cut off whatever the server says, so the loop still knows.
 
 Ollama ignores `tool_choice`, so its profile doesn't rely on it.
+
+### Strata
+
+Commit 3c18849 of salty-sec/Strata (the same as upstream's main on 2026-12-08), running Strata's real server
+(`python -m serve.server --engine mock`) with its scripted engine instead of a model. The server is the part Betty
+talks to: its three APIs, its chat template (Qwen 3.8 Flash Next's), its tool-call parser and its reasoning fields
+are all Strata's own code; only the tokens come from a script, set to think, say a sentence and make two tool calls in
+the model's `<tool_call><function=...>` form. That run tests how Strata speaks each API, not the engine's speed or a
+model's quality.
+
+Every check passes on all three APIs except `cache_reuse`, which is unproven because the scripted engine keeps no
+cache and reports none; the real engine does both. Two things seen along the way:
+
+- **`tool_choice: "required"` makes Strata start the reply with `<tool_call>` itself,** so a real model has to write a
+  call. With a scripted reply that starts with thinking instead, that gives a broken call, which is why these runs used
+  a profile with `tool_choice = false`. With a real model this is the behaviour Betty wants.
+- **Strata counts tokens with the model's own tokenizer,** so the long-prompt check's prompt of about 8,000 tokens (by
+  the usual estimate of four characters a token) counted as 32,392 with the scripted engine's tokenizer. The check
+  passed; it only fails when the server counts far fewer tokens than were sent.

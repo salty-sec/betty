@@ -3,10 +3,10 @@
 
 name = "Strata"
 api = "chat"
-# Change the port to the one your Strata server listens on.
+# A new Strata install listens on 8080 (setup.py); `strata serve` on its own uses 8095. Change the port to match.
 base_url = "http://127.0.0.1:8080/v1"
 model = ""
-# Set this to the context size Strata was started with.
+# Set this to the context size Strata was started with (a new install offers 128K).
 context = 32768
 max_reply = 32768
 send_thinking = true
