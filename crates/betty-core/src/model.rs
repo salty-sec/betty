@@ -130,7 +130,7 @@ impl std::error::Error for ModelError {}
 /// A model client.
 pub trait Model: Send + Sync {
     /// A name for people and logs (for example the model and the server it runs on). It is never put in the prompt:
-    /// a model told a name tends to start claiming it (lab finding, 2026-11-29).
+    /// a model told a name tends to start claiming it (found in testing).
     fn name(&self) -> &str;
 
     /// Send the conversation, call `on_delta` as text and thinking arrive, and return the whole reply.

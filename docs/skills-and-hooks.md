@@ -40,7 +40,7 @@ able to replace a skill you rely on with its own under the same name. When a pro
 Betty tells you which one and why.
 
 Only each skill's name and description go into the opening prompt, inside the description of the `skill` tool. The
-model loads a skill's instructions by calling that tool. The lab found that skills only work this way: instructions
+model loads a skill's instructions by calling that tool. Testing found that skills only work this way: instructions
 that wait in the prompt to be remembered get forgotten, while a tool in the list gets used (2026-11-06). It also
 keeps the opening prompt short. With no skills, the `skill` tool isn't offered at all. `/skills` lists the skills
 found.

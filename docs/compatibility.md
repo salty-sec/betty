@@ -43,7 +43,7 @@ download.
 
 - **Strata's engine, and Basalt.** Strata's own server code was run here with its scripted engine (see below), but
   not its real engine: that needs a graphics card, or a CPU-only build with a model pack of 11.5 GB or more, and the
-  packs come from Hugging Face. Basalt runs on the lab's own machines.
+  packs come from Hugging Face. Basalt needs an NVIDIA Blackwell graphics card.
 - **vLLM.** Not tried: it needs a GPU (or a long CPU build) and a model download.
 - **Any real model.** The machine these runs used could not download models: its network settings refuse
   `huggingface.co` (and `ollama.com`), where the models are. Every run so far used the tiny test model or scripted

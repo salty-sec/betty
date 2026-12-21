@@ -10,7 +10,7 @@
 //! 3. A few facts about where the work happens: the working folder, the system, the date.
 //!
 //! What the prompt never holds is the name of the model, its maker or the harness. A model told a name tends to
-//! start claiming to be it (lab finding, 2026-11-29), and a model's name is no help to its work.
+//! start claiming to be it (found in testing), and a model's name is no help to its work.
 
 use std::path::{Path, PathBuf};
 

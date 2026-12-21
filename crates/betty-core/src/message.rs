@@ -8,7 +8,7 @@ use serde_json::Value;
 ///
 /// Pictures are kept whole in the conversation and the session log. A model client decides how to send them: in the
 /// API's own picture blocks for a model that can read pictures, or as a short note in their place for one that
-/// can't, because one picture sent to a server without vision fails every request after it (lab finding).
+/// can't, because one picture sent to a server without vision fails every request after it (found in testing).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
     pub media_type: String,
@@ -59,8 +59,8 @@ pub const IMAGE_CHARS: usize = 6_000;
 /// `raw` holds the arguments exactly as the model wrote them, and the model clients send that text back byte for
 /// byte. Local servers keep a cache of the conversation they have already read (the "prefix cache"), and it only
 /// helps while what is sent next starts with exactly what was sent before. If a tool call came back re-serialised,
-/// with its keys sorted or its spacing changed, the server would read everything from that point on again. On the
-/// lab's hardware that cost 21,000 tokens and about 35 seconds on one large file write (Nyquist run 1, Qwen 4).
+/// with its keys sorted or its spacing changed, the server would read everything from that point on again. In one
+/// measured case (Qwen 4 on a local server) that cost 21,000 tokens and about 35 seconds on one large file write.
 /// `args` keeps the model's key order too, for the same reason, when there is no `raw`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {

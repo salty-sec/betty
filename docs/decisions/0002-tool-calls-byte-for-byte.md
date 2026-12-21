@@ -1,6 +1,6 @@
 # 0002: Tool calls go back to the server exactly as the model wrote them
 
-Decided 2026-12-20, milestone 1. Carries over a measured lesson from Nyquist.
+Decided 2026-12-20, milestone 1. Carries over a measured lesson from an earlier prototype.
 
 ## What
 
@@ -12,7 +12,7 @@ the raw text back unchanged on every later request. The parsed arguments keep th
 
 Local model servers keep a cache of the conversation they have already read, and it only helps while each new request
 starts with exactly the same tokens as the last. A tool call that comes back with its keys sorted or its spacing
-changed no longer matches, so the server reads everything from that point again. In Nyquist's first run on Qwen 4 this
+changed no longer matches, so the server reads everything from that point again. In that prototype's first run on Qwen 4 this
 cost 21,000 tokens and about 35 seconds after one large file write. Shannon's proxy made the same fix for Claude Code.
 
 ## Cost

@@ -1,6 +1,6 @@
 # 0005: A reply that reached the limit counts as cut off, whatever the server says
 
-Decided 2026-12-20, milestone 2. Builds on the lesson from Nyquist run 1 that a cut-off reply must be named as one.
+Decided 2026-12-20, milestone 2. Builds on the lesson from an earlier prototype's first run that a cut-off reply must be named as one.
 
 ## What
 
@@ -16,7 +16,7 @@ still report what the server itself did.
 ## Why
 
 The loop answers a tool call cut off by the reply limit with "you ran out of room; make the call again with less in
-it", which a model can act on. In Nyquist's first run, a cut-off call that looked like broken JSON sent the model in
+it", which a model can act on. In that prototype's first run, a cut-off call that looked like broken JSON sent the model in
 circles. That only works when the loop knows the reply was cut off. Testing against Ollama 0.40.25 found two ways that
 knowledge gets lost: its Responses API reports a cut-off reply as completed, and its chat, Messages and Responses APIs
 all turn a tool call cut off partway into an HTTP 500 error, which would end the turn with a server error instead.

@@ -1,16 +1,15 @@
 # Notes for anyone picking this work up
 
-Read `docs/SPEC.md` first. It holds every decision Dillon made in the design interview on 2026-12-20, the done bar
-for version one, and the milestones in order. Decisions there are his; change them only on his word.
+Read `docs/SPEC.md` first. It holds the design decisions, the done bar for version one, and the milestones in order.
+The decisions belong to the maintainers: propose a change in an issue or a pull request rather than making it quietly.
 
 Then read `docs/architecture.md`, which describes the code as it stands, and `BUILDING.md`.
 
 Write documentation for people to read: full sentences that explain what each step does and why. Avoid terse,
 agent-style instruction lists.
 
-The old repositories (Nyquist, the first Shannon, llmnet, the lab wiki) hold the measured lessons this project is
-built on. Read them for facts; don't copy their design wholesale. The old Shannon is its own project: don't change it
-from here.
+Betty grew out of earlier experiments with coding agents on local hardware. The lessons that carried over, and the
+evidence for each, are listed in `docs/SPEC.md` under "Lessons kept".
 
 ## Where the work stands
 
@@ -59,4 +58,4 @@ from here.
   on stable and on Rust 1.88 (the version in `Cargo.toml`). CI checks all of these.
 - New event fields are fine; removing or renaming one raises `PROTOCOL_VERSION` (`docs/protocol.md`).
 - Record significant building choices in `docs/decisions/`.
-- Work on a branch and open a pull request to `main`; Dillon merges.
+- Work on a branch and open a pull request to `main`; a maintainer reviews and merges it.

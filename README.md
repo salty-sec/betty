@@ -124,7 +124,7 @@ The program ends up at `target/release/betty`. `docs/architecture.md` explains h
 
 ## Why it exists
 
-The lab that builds Betty has spent months running coding agents on local models, mostly through Claude Code. Claude
+Betty's authors spent months running coding agents on local models, mostly through Claude Code. Claude
 Code works well, but it is proprietary, so it can't be shipped with an open app or changed to fit small models. Its
 opening prompt is also written for a large cloud model: about 17,000 tokens that a local model has to read before it
 can say a word. Betty is our own harness, built from what those months of experiments taught us, with the same
