@@ -100,7 +100,11 @@ enum Command {
         json: bool,
     },
     /// List the model profiles Betty can find, and where it looks for them.
-    Profiles,
+    Profiles {
+        /// Print them as JSON (one object per profile, for apps such as Shannon v2) instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Look after a profile's model server (its `[server]` table): start it and leave it running, stop it, or say
     /// how it is.
     Server {
@@ -212,7 +216,7 @@ async fn run(cli: Cli) -> ExitCode {
             long_tokens,
             json,
         } => models::check(model, only, long_tokens, json).await,
-        Command::Profiles => models::profiles(),
+        Command::Profiles { json } => models::profiles(json),
         Command::Server { action, model } => models::server(&action, model).await,
         Command::Prompt { prompt_dir, cwd } => {
             let cwd = cwd.unwrap_or_else(current_dir);

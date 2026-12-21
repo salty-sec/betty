@@ -152,25 +152,47 @@ pub async fn check(model: ModelArgs, only: Vec<String>, long_tokens: u64, json: 
     }
 }
 
-pub fn profiles() -> ExitCode {
+/// One profile as `betty profiles --json` lists it.
+fn profile_json(name: &str, p: &Profile, source: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "display": if p.name.is_empty() { name } else { p.name.as_str() },
+        "api": match p.api { Api::Chat => "chat", Api::Messages => "messages", Api::Responses => "responses" },
+        "base_url": p.base_url,
+        "model": p.model,
+        "context": p.context,
+        "max_reply": p.max_reply,
+        "vision": p.vision,
+        "efforts": p.effort_names(),
+        "effort": p.effort_level,
+        "source": source,
+    })
+}
+
+pub fn profiles(json: bool) -> ExitCode {
     let trusted = project_trusted();
     let user = user_profile_folder();
-    println!("Profiles are looked for, in order, in:");
-    if let Some(f) = &user {
-        println!("  {}", f.display());
+    if !json {
+        println!("Profiles are looked for, in order, in:");
+        if let Some(f) = &user {
+            println!("  {}", f.display());
+        }
+        println!("  the ones built into Betty");
+        if trusted {
+            println!("  {PROJECT_FOLDER}/ (this project, which you trust)");
+        } else if std::path::Path::new(PROJECT_FOLDER).is_dir() {
+            println!(
+                "This project's {PROJECT_FOLDER}/ folder isn't read, because the project isn't one you've said you trust. \
+                 Give a profile's path to use it, or add the project to trusted_projects in your own settings."
+            );
+        }
+        println!();
     }
-    println!("  the ones built into Betty");
-    if trusted {
-        println!("  {PROJECT_FOLDER}/ (this project, which you trust)");
-    } else if std::path::Path::new(PROJECT_FOLDER).is_dir() {
-        println!(
-            "This project's {PROJECT_FOLDER}/ folder isn't read, because the project isn't one you've said you trust. \
-             Give a profile's path to use it, or add the project to trusted_projects in your own settings."
-        );
-    }
-    println!();
     let mut seen = std::collections::BTreeSet::new();
-    let list_folder = |folder: &std::path::Path, seen: &mut std::collections::BTreeSet<String>| {
+    let mut listed: Vec<serde_json::Value> = Vec::new();
+    let list_folder = |folder: &std::path::Path,
+                       seen: &mut std::collections::BTreeSet<String>,
+                       listed: &mut Vec<serde_json::Value>| {
         let Ok(entries) = std::fs::read_dir(folder) else {
             return;
         };
@@ -185,24 +207,35 @@ pub fn profiles() -> ExitCode {
                 continue;
             }
             match Profile::from_file(&path) {
+                Ok(p) if json => listed.push(profile_json(&name, &p, &path.display().to_string())),
                 Ok(p) => println!("{name:<20} {:<26} {}  ({})", p.api.label(), p.base_url, path.display()),
+                Err(e) if json => listed.push(
+                    serde_json::json!({"name": name, "error": e.to_string(), "source": path.display().to_string()}),
+                ),
                 Err(e) => println!("{name:<20} (can't be used: {e})"),
             }
         }
     };
     if let Some(f) = &user {
-        list_folder(f, &mut seen);
+        list_folder(f, &mut seen, &mut listed);
     }
     for name in builtin_names() {
         if !seen.insert(name.to_string()) {
             continue;
         }
         if let Some(p) = Profile::builtin(name) {
-            println!("{name:<20} {:<26} {}  (built in)", p.api.label(), p.base_url);
+            if json {
+                listed.push(profile_json(name, &p, "built in"));
+            } else {
+                println!("{name:<20} {:<26} {}  (built in)", p.api.label(), p.base_url);
+            }
         }
     }
     if trusted {
-        list_folder(std::path::Path::new(PROJECT_FOLDER), &mut seen);
+        list_folder(std::path::Path::new(PROJECT_FOLDER), &mut seen, &mut listed);
+    }
+    if json {
+        println!("{}", serde_json::Value::Array(listed));
     }
     ExitCode::SUCCESS
 }

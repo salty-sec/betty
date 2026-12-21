@@ -465,6 +465,9 @@ impl Agent {
             cwd: self.ctx.cwd.display().to_string(),
             tools: self.tool_names(),
             opening_tokens: self.opening_tokens(),
+            context: self.limits.context_tokens.filter(|c| *c > 0),
+            efforts: self.model.efforts(),
+            effort: self.model.effort().filter(|e| !e.is_empty()),
         });
         if !self.duplicate_tools.is_empty() {
             self.sink.emit(Event::Notice {

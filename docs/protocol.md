@@ -22,6 +22,8 @@ milestone.
 
 `model` is a name for people; it is never shown to the model. `opening_tokens` is a rough count (about four
 characters a token) of what the model reads before anything is said: the system prompt and the tool descriptions.
+When the profile gives them, `context` is the server's context window in tokens (so an app can show how full it is),
+`efforts` lists the model's effort levels in the order to show them, and `effort` is the one in use.
 
 **`turn_start`**: a turn began. `turn` counts from 1; `text` is what the user asked.
 
