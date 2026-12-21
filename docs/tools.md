@@ -108,9 +108,28 @@ send the model back to keep planning, with what to change. Outside plan mode it 
 **`skill`** loads a skill's instructions. It is only offered when skills are found, and its description lists each
 skill's name and what it is for. See `skills-and-hooks.md`.
 
-## Coming in milestone 4
+## Milestone 4's tools
 
-Shannon's tools and the rest of the feature list arrive next: the checks after each edit (syntax and page errors for
-Python, JavaScript, TypeScript, C, Rust, Java, shell and JSON), goals, the notebook, lasting memory, the page tools,
-web search and page reading, throwaway VMs, a Python session that keeps its state, serial ports, and taking care of
-the model server.
+These come after the tools above, in this order, each only where it can work on this machine (`[tools] disabled` in
+the settings leaves any of them out, for a shorter opening):
+
+| Tool | What it does | Asks first? | Page |
+| --- | --- | --- | --- |
+| `notebook` | The model's working notes for this session, kept through compaction | No | `memory.md` |
+| `memory` | Lasting notes for the user and the project, read at the start of each session | No | `memory.md` |
+| `python` | One Python interpreter per session that keeps its state, in the sandbox (offered when Python is installed) | Like `bash` | `python-and-serial.md` |
+| `web_search` | Search through your SearXNG (offered when one is set) | Yes | `web.md` |
+| `web_get` | Read a web page as text | Yes | `web.md` |
+| `look_at_page`, `read_page` | A picture of a project page or local server's page, or its text with numbered elements (offered when a browser is found) | No | `pages.md` |
+| `click`, `type` | Act on that page | Yes | `pages.md` |
+| `vm`, `vm_run` | Throwaway Ubuntu VMs, and commands in them (offered when QEMU is installed) | No: nothing of yours changes | `vms.md` |
+| `vm_get` | Copy a file out of a VM into the project | Like `write` | `vms.md` |
+| `vm_internet` | Switch a VM's internet on or off | Yes | `vms.md` |
+| `serial` | Serial ports, every byte logged (offered when a port is found, or `[serial] always = true`) | Yes | `python-and-serial.md` |
+
+The checks after each edit add no tool: they add a note to the result of `write` and `edit` when the file has a
+syntax error, and send the model back to work when it tries to finish without running the project's check. See
+`checks.md`.
+
+The loop also notices a model repeating itself: the same call, with the same arguments, made a third time in one
+request runs with a note asking for another approach, and a fifth time doesn't run.

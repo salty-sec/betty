@@ -19,9 +19,17 @@ loosen what Betty may do are only taken from a project you have said you trust:
 - allow rules, and `sandboxed_commands = "allow"`;
 - hooks and MCP servers, because both run programs;
 - switching the sandbox off, turning its network on, or adding writable folders;
-- starting in the accept-edits mode or full access.
+- a mode looser than your own, in the order plan, default, accept_edits, full_access (or a mode Betty doesn't
+  recognise);
+- the programs, images and addresses milestone 4's tools use: a check command, the SearXNG address, the browser and
+  its sandbox, letting pages load from other computers, the VM image and folder, keeping VMs running, the Python
+  program and the serial settings;
+- its `profiles/` folder of model profiles (a profile names the server Betty talks to, the key it sends, and maybe a
+  command that starts the server; see `models.md`).
 
-The parts that make Betty stricter (ask and deny rules, plan mode, `sandboxed_commands = "ask"`) are always taken.
+The parts that make Betty stricter (ask and deny rules, a mode no looser than your own, `sandboxed_commands = "ask"`,
+leaving tools out, switching checks off) are always taken, and so are sizes (VM memory, processors and disk, the page
+window), within bounds when the project isn't trusted.
 Whatever is left out is named when the session starts, with how to trust the project: list its folder in your own
 settings.
 
@@ -46,7 +54,8 @@ trusted_projects = ["~/code/betty"]
 allow = ["bash(cargo test*)", "bash(cargo clippy*)", "edit(src/**)"]
 ask = ["bash(git push*)"]
 deny = ["bash(rm -rf *)"]
-# "allow" (the default): commands that run inside the sandbox don't ask. "ask": every command asks.
+# "allow" (the default): commands that run inside the sandbox don't ask. "ask": every command asks, even one that
+# only looks.
 sandboxed_commands = "allow"
 
 [sandbox]
@@ -56,6 +65,50 @@ enabled = true
 network = false
 # More folders sandboxed commands may write in, besides the project and the temporary folder.
 writable = ["~/.cargo/registry", "~/.cache/pip"]
+
+[tools]
+# Tools to leave out of the list the model sees (a shorter opening prompt). Milestone 4's tools are also left out by
+# themselves where they can't work: no browser, no QEMU, no Python, no serial port.
+disabled = ["serial"]
+
+[checks]
+# Check each file's syntax after a change (see checks.md).
+syntax = true
+# Before finishing: "auto" (found from Cargo.toml, package.json and the like), "off", or a command.
+finish = "auto"
+
+[web]
+# The SearXNG instance web_search uses; web_search is offered only with one (see web.md).
+searxng = "http://localhost:8888"
+# The most characters web_get returns in one call.
+max_chars = 20000
+
+[pages]
+# The browser for the page tools; found by itself when not set (see pages.md).
+browser = "/usr/bin/chromium"
+# Let pages load from other computers.
+allow_external = false
+width = 1280
+height = 800
+
+[vms]
+# See vms.md. All optional.
+memory_mb = 2048
+cpus = 2
+disk_gb = 20
+keep_running = false
+# image = "~/images/my.img"      # a path or an https address; Ubuntu 24.04's cloud image when not set
+# image_sha256 = "..."           # for an address with no SHA256SUMS beside it
+# dir = "~/vms"                  # where VMs are kept
+
+[python]
+# The Python to run, such as a project's virtual environment.
+program = "python3"
+
+[serial]
+# Offer the serial tool even when no port is found at the start.
+always = false
+# log_dir = "~/serial-logs"      # where every byte is logged
 
 [context]
 # Shorten old tool output, all at once, when the prompt fills this share of the model's context (0 turns it off).

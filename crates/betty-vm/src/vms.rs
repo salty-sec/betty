@@ -909,7 +909,7 @@ impl Vms {
     }
 
     /// Copy a file out of a running VM to `local`, a new file inside the project and outside the folders that always
-    /// ask ([`check_writable`](Self::check_writable)).
+    /// ask (`check_writable`).
     pub async fn get(&self, name: &str, remote: &str, local: &Path, timeout: Duration) -> Result<String, String> {
         let (files, meta) = self.running(name)?;
         self.check_writable(local)?;

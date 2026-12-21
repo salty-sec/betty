@@ -26,8 +26,20 @@ format with recorded replies.
 The sandbox that Betty runs commands in uses features of the Linux kernel itself (Landlock, seccomp and namespaces),
 so it needs no extra libraries or packages to build. To work, it needs a kernel with Landlock switched on, which is
 Linux 5.13 or newer with `landlock` in its list of security modules; Ubuntu, Debian, Fedora and Arch kernels all have
-it. Step 7 below shows how to check. One test runs a tiny MCP server written in Python, and is skipped (with a note)
-on a machine without `python3`.
+it, and the ability to make unprivileged user namespaces, which Ubuntu 24.04 and later restrict (step 7 says what to
+do). Step 7 below shows how to check. Some tests use Python (a tiny MCP server, a stand-in model server, the python
+tool), and are skipped, with a note, on a machine without `python3`.
+
+Milestone 4's tools use programs you may already have; none is needed to build Betty, and each tool is simply not
+offered when its program is missing. The tests that need one skip, saying so, without it:
+
+- the syntax checks use `python3`, `node`, TypeScript's `tsc`, `cc` or `gcc`, `rustfmt`, `javac` and `bash`, each
+  only for its own language;
+- the page tools need a Chromium-family browser (Chromium, Google Chrome, or Playwright's headless shell:
+  `npx playwright install chromium-headless-shell`);
+- the VMs need QEMU and SSH (`sudo apt install qemu-system-x86 qemu-utils openssh-client`; see `docs/vms.md` for
+  Fedora and Arch, and for KVM);
+- web search needs a SearXNG you run yourself (`docs/web.md` shows how).
 
 ## Step 1: install Rust
 
@@ -192,9 +204,13 @@ network). You can watch it refuse something:
 cargo run --release -- sandbox -- touch ~/outside-the-project.txt
 ```
 
-If it says it can't start, it says why. The usual reason is a kernel without Landlock switched on. Betty then tries
-bubblewrap (`bwrap`), if it is installed, and if neither works, `betty ask` tells you so when it starts and asks you
-before every command, because each would run outside the sandbox.
+If it says it can't start, or only partly works, it says why. The usual reasons are a kernel without Landlock switched
+on, and, on Ubuntu 24.04 and later, AppArmor's restriction on unprivileged user namespaces: the sandbox needs a mount
+namespace of its own to make `.git`, `.betty` and `.claude` read-only and hide your session's sockets, so without one
+it counts as only partly working, and every command asks before it runs. Betty then tries bubblewrap (`bwrap`), if it
+is installed. Allowing user namespaces is a system setting, and your choice: an AppArmor profile for the betty program
+that allows `userns`, or `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0` (CI does the latter, so the
+sandbox tests run there).
 
 ## The layout of the code
 
@@ -209,6 +225,8 @@ The repository is a Cargo workspace: one repository holding several Rust package
   mode), the permission modes and rules, the sandbox, hooks and the settings files.
 - `crates/betty-mcp` holds the MCP client, which brings in tools from MCP servers, and the MCP server, which offers
   Betty's tools to other programs.
+- `crates/betty-checks` holds the checks after each edit and before finishing; `crates/betty-memory` the notebook and
+  lasting memory; `crates/betty-web` the web tools; `crates/betty-page` the page tools; `crates/betty-vm` the VMs.
 - `crates/betty` is the `betty` command, which wires all of these to your terminal, or to an app over JSON lines.
 - `profiles/` holds the model profiles that come with Betty (they are also built into the program).
 - `prompts/` holds the system prompt Betty ships with, as plain text.
@@ -216,7 +234,8 @@ The repository is a Cargo workspace: one repository holding several Rust package
 - `scripts/` holds the conformance run against llama.cpp's server and the tool that makes its test model.
 - `docs/` holds the design: `SPEC.md` (the agreed plan), `architecture.md` (how the code fits together),
   `tools.md` (Betty's tools), `permissions-and-sandbox.md`, `settings.md`, `skills-and-hooks.md`, `mcp.md`,
-  `models.md` (profiles and the checks), `compatibility.md` (engines tried), `protocol.md` (what an app reads and
+  `models.md` (profiles, the checks and server care), `compatibility.md` (engines tried), `checks.md`, `memory.md`,
+  `python-and-serial.md`, `web.md`, `pages.md`, `vms.md`, `protocol.md` (what an app reads and
   sends), `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were made).
 
 ## When something goes wrong
@@ -251,9 +270,9 @@ in to it.
 **`betty sandbox` says the sandbox can't start.** It says why. "This kernel doesn't have Landlock switched on" means
 the kernel is older than 5.13, or was built or booted without Landlock in its list of security modules (check with
 `cat /sys/kernel/security/lsm`). Installing bubblewrap (`sudo apt install bubblewrap`) gives Betty a second way to
-build the sandbox. On Ubuntu 24.04 and later, AppArmor stops bubblewrap making the user namespaces it needs unless a
-profile allows it; Betty's own sandbox doesn't need them, so this only matters when Landlock is missing too. Changing
-any of this is a system setting, and your choice: Betty works without a sandbox, asking before every command.
+build the sandbox. "It only partly works" means the kernel's Landlock is too old (before Linux 6.2) or user namespaces
+aren't allowed; on Ubuntu 24.04 and later, AppArmor restricts them unless a profile allows it (step 7). Changing any
+of this is a system setting, and your choice: Betty works without a full sandbox, asking before every command.
 
 **A test fails on a fresh checkout.** That shouldn't happen, and it's worth reporting. Run `cargo test -- --nocapture`
 to see the full output, and include it with your system and `cargo --version`.

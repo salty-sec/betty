@@ -101,7 +101,7 @@ enum Command {
     },
     /// List the model profiles Betty can find, and where it looks for them.
     Profiles,
-    /// Look after a profile's model server (its [server] table): start it and leave it running, stop it, or say
+    /// Look after a profile's model server (its `[server]` table): start it and leave it running, stop it, or say
     /// how it is.
     Server {
         /// start, stop or status.

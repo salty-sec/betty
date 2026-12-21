@@ -4,8 +4,9 @@ This page describes the code as it stands, for someone about to change it. `SPEC
 
 ## The packages
 
-Betty is a Cargo workspace of five packages. Later milestones add more beside them, so that the core never grows a
-dependency on any of them.
+Betty is a Cargo workspace of ten packages: the five below, and the five milestone 4 added beside them
+(`betty-checks`, `betty-memory`, `betty-web`, `betty-page`, `betty-vm`, described after them). The core never grows
+a dependency on any of them.
 
 **`betty-core`** holds the agent loop and everything the loop needs to know about: the conversation, model replies,
 tools, approvals, events, the session log and the prompt. It talks to no network and starts no process. Everything
@@ -25,6 +26,14 @@ which is an approver); the sandbox and its helper; hooks run as commands; and th
 
 **`betty-mcp`** holds the MCP client (each tool from an MCP server becomes a Betty tool) and the MCP server (Betty's
 tools for other programs). See `mcp.md`.
+
+**`betty-checks`** is a set of hooks: the syntax checks after each edit and the finish check (`checks.md`).
+**`betty-memory`** holds the notebook (a tool, and a hook that keeps it through compaction) and lasting memory
+(`memory.md`). **`betty-web`** holds `web_search` and `web_get` (`web.md`). **`betty-page`** holds the page tools and
+the headless browser behind them, talking the DevTools protocol over pipes (`pages.md`). **`betty-vm`** holds the
+throwaway VMs: QEMU, a QMP client, SSH and a writer for cloud-init's seed disc (`vms.md`). The python and serial tools
+are in `betty-tools` (they share its sandbox), and server care is in `betty-models` (`server.rs`), because it holds
+requests the client is making.
 
 **`betty`** is the command. It works with a model on the current folder (`betty ask`, in `session.rs`, with the
 person's side in `front.rs`), serves Betty's tools over MCP (`betty mcp`), checks the sandbox (`betty sandbox`), runs
@@ -63,8 +72,9 @@ checks (`conformance`) run fixed requests through the same client against a live
 2. It starts the reader of standard input and picks the person's side: the terminal, JSON lines for an app, or nobody
    (run from a script, where approvals are refused and questions go unanswered).
 3. It builds the toolbox (`betty_tools::toolbox`): the sandbox, the mode, the file record, the background jobs, the
-   todo list and the tools that share them, in a fixed order. Then it connects to the MCP servers and adds their
-   tools after Betty's own.
+   todo list and the tools that share them, in a fixed order. Then milestone 4's tools and hooks
+   (`crates/betty/src/abilities.rs`), each only where it can work here, and the lasting notes' indexes at the end of
+   the system prompt. Then it connects to the MCP servers and adds their tools after Betty's own.
 4. It builds the permission policy from the mode, the rules and the whole tool list, and checks that the sandbox
    works, so the first notice can say how commands will run.
 5. It builds the agent with the tools, the policy as its approver, the hooks, the limits (with trimming and
@@ -152,7 +162,6 @@ These come from the lab's measurements with Nyquist and Claude Code (see `SPEC.m
 
 ## What is deliberately not here yet
 
-Shannon's tools (checks after each edit, goals, the notebook, lasting memory, page tools, web search, VMs, a Python
-session, serial ports, server care) are milestone 4. Shannon v2 is milestone 5. Subagents on other machines, finding
-machines on the network and `betty bench` are milestone 6. ACP for editors isn't started. The record of file contents
-that lets a rewind put files back is kept in memory, so it doesn't outlast the process.
+Shannon v2 is milestone 5. Subagents on other machines, finding machines on the network and `betty bench` are
+milestone 6. ACP for editors isn't started. The record of file contents that lets a rewind put files back is kept in
+memory, so it doesn't outlast the process.

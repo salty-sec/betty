@@ -235,7 +235,7 @@ impl McpClient {
     /// Connect to a server over HTTP.
     ///
     /// The HTTP client has no read timeout of its own: every exchange has its own deadline (the tool call's, or
-    /// [`SETUP_WAIT`]), and a read timeout would cut off a long tool call whose event stream is quiet meanwhile.
+    /// `SETUP_WAIT`), and a read timeout would cut off a long tool call whose event stream is quiet meanwhile.
     pub async fn connect_http(name: &str, config: &ServerConfig) -> Result<Arc<McpClient>, String> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))

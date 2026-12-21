@@ -10,7 +10,7 @@
 //! A tour:
 //!
 //! - [`vms`]: where VMs are kept and everything done to them ([`Vms`], [`VmConfig`]);
-//! - [`tools`]: the four tools ([`tools()`]);
+//! - [`mod@tools`]: the four tools ([`tools()`](fn@tools));
 //! - [`qemu`]: QEMU's command line, starting it, finding a running VM, and `qemu-img`;
 //! - [`qmp`]: the client for QEMU's control socket;
 //! - [`ssh`]: running commands and copying files over SSH, with the system's `ssh`;

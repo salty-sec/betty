@@ -57,7 +57,7 @@ pub fn normalize(path: &Path) -> PathBuf {
 /// A dangling link matters as much as one that resolves: writing to `notes -> ~/.ssh/authorized_keys` creates the
 /// target, so the target is what the permission rules must judge. [`std::fs::canonicalize`] can't be used because it
 /// fails on any path that doesn't exist; this walks the path one part at a time instead, reading each link with
-/// [`std::fs::read_link`], and gives up following after [`MAX_LINKS`] links (a loop), leaving the rest as written.
+/// [`std::fs::read_link`], and gives up following after `MAX_LINKS` links (a loop), leaving the rest as written.
 pub fn real(path: &Path) -> PathBuf {
     let start = if path.is_absolute() {
         path.to_path_buf()

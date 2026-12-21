@@ -27,12 +27,21 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # Ubuntu's runners restrict unprivileged user namespaces through AppArmor, and Betty's sandbox needs them to
+      # work fully. Allowing them lets the sandbox tests run instead of skipping. Bubblewrap is installed so its
+      # fallback is tested too; google-chrome (already on the runner) runs the page tools' browser tests.
+      - name: Allow the sandbox's namespaces, and install bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get install -y --no-install-recommends bubblewrap
       - name: Formatting
         run: cargo fmt --all --check
       - name: Lints
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --all-targets --locked
+        env:
+          BETTY_BROWSER: google-chrome
       - name: Documentation builds
         run: cargo doc --no-deps --locked
         env:

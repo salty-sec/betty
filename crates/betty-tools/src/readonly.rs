@@ -7,7 +7,7 @@
 //! in that direction costs a question; being wrong in the other direction could cost a file.
 //!
 //! The command is read the way the shell reads it: single quotes, double quotes, `$'...'`, backslash escapes and
-//! comments are all worked out first ([`lex`]), so that quoting can't hide a separator or a redirection from the test.
+//! comments are all worked out first (`lex`), so that quoting can't hide a separator or a redirection from the test.
 //! A few things are refused outright because they are too easy to get wrong: a backslash outside quotes, `$'...'`,
 //! command and process substitution, `${...}`, subshells and here-documents, settings in front of a command other
 //! than a handful of harmless ones, and a program named by a path outside the system's own folders.
