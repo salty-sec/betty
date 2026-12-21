@@ -558,6 +558,7 @@ fn events_have_stable_json_shapes() {
         ok: true,
         output: "hi".into(),
         ms: 3,
+        wait_ms: 0,
         images: 0,
     };
     assert_eq!(

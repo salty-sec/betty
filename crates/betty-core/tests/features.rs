@@ -211,9 +211,9 @@ async fn a_hook_can_send_the_model_back_to_work_a_limited_number_of_times() {
 async fn old_output_is_trimmed_in_one_sweep_and_the_latest_is_kept() {
     let long = "x".repeat(5_000);
     let replies = vec![
-        probe_call(json!({})),
-        probe_call(json!({})),
-        probe_call(json!({})),
+        probe_call(json!({"n": 1})),
+        probe_call(json!({"n": 2})),
+        probe_call(json!({"n": 3})),
         ScriptReply::says("done"),
     ];
     let (mut a, model, sink) = agent(replies, vec![Probe::new(&long)]);

@@ -65,18 +65,23 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         reason: String,
     },
-    /// A tool call finished (or was refused, or didn't run). `output` is what the model is shown.
+    /// A tool call finished (or was refused, or didn't run). `output` is what the model is shown. `ms` is how long
+    /// the tool itself ran; `wait_ms` is the time around it spent on hooks and waiting for an approval.
     ToolResult {
         id: String,
         name: String,
         ok: bool,
         output: String,
         ms: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        wait_ms: u64,
         /// How many pictures came back with the output.
         #[serde(default, skip_serializing_if = "is_zero")]
         images: usize,
     },
-    /// One model call finished: what it cost, how it ended, and the reply limit that was asked for.
+    /// One model call finished: what it cost, how it ended, and the reply limit that was asked for. `n` counts the
+    /// turn's model calls from 1; it is 0 for a call made outside the turn's own steps (writing a summary when the
+    /// conversation is compacted, or a question asked to the side with `Agent::ask_aside`).
     Step {
         n: u32,
         usage: Usage,
@@ -135,6 +140,10 @@ pub enum Event {
 }
 
 fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 

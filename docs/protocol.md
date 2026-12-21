@@ -51,11 +51,15 @@ it. The app shows a card and answers with an `approval` message (below).
 edit removes (`-`) and adds (`+`), or the start of a file being written. `why` says why Betty is asking rather than
 going ahead. `session` says what answering "allow for the session" would allow.
 
-**`approval_given`**: the answer: `id`, `allowed`, and `reason` when one was given.
+**`approval_given`**: the answer: `id`, `allowed`, and `reason` when one was given. When the person stops the turn
+while the approval waits, it comes with `allowed` false and `reason` `stopped`, so every `approval_needed` is closed.
 
-**`tool_result`**: a call finished: `id`, `name`, `ok`, the `output` the model is shown, the `ms` it took, and
-`images` (how many pictures came back with it, when there were any). A call that was refused or couldn't run also ends
-with a `tool_result`, with `ok` false and the explanation in `output`.
+**`tool_result`**: a call finished: `id`, `name`, `ok`, the `output` the model is shown, the `ms` the tool itself
+ran, `wait_ms` (the time around it spent on hooks and waiting for an approval, when there was any), and `images` (how
+many pictures came back with it, when there were any). A call that was refused or couldn't run also ends with a
+`tool_result`, with `ok` false and the explanation in `output`. When the model makes the same call (same tool, same
+arguments, word for word) a third and fourth time in one request, its `output` ends with a note suggesting another
+approach; a fifth time, it isn't run, and the `output` says so (`Limits::repeat_note` and `repeat_skip`).
 
 **`question`**: the model asked the person a question (the `ask_user` tool): `id`, `question`, and the `options` on
 offer, with `multiple` true when more than one may be picked. The app answers with an `answer` message.
@@ -68,7 +72,7 @@ go-ahead: `id` and `plan` (Markdown). The app answers with a `plan` message.
 **`effort_changed`**: the effort level changed, to `level` (empty for none).
 
 **`trimmed`**: old tool output was shortened in one sweep to make room: how many `results`, and roughly how many
-`chars_saved`.
+characters that saved (`chars_saved`).
 
 **`compacted`**: the conversation was replaced by a summary of it: `before_tokens`, an estimate of `after_tokens`,
 and the `summary` itself.
@@ -78,7 +82,9 @@ and `messages_removed`.
 
 **`notice`**: something the person should know that isn't an error, in `message`: the sandbox's state when the
 session starts, an MCP server that couldn't be reached, a hook that failed, parts of a project's settings that were
-left out, or the answer to a command such as `/sandbox`.
+left out, two tools with the same name (only the first is offered), a carried-on session whose unfinished tool calls
+were marked as such, a summary that was cut short, a compaction that was stopped or that can't make enough room, or
+the answer to a command such as `/sandbox`.
 
 **`step`**: one model call finished.
 
@@ -87,7 +93,9 @@ left out, or the answer to a command such as `/sandbox`.
  "first_token_s":0.1,"total_s":1.6},"stop":"tool_use","calls_from_text":false,"max_tokens":65536}
 ```
 
-`usage` also carries `read_tps` and `write_tps` when the server reports its speeds. `stop` is `end`, `tool_use`,
+`n` counts the turn's model calls from 1. It is 0 for a model call outside the turn's own steps: writing the summary
+when the conversation is compacted, or a question asked to the side (`Agent::ask_aside`). `usage` also carries
+`read_tps` and `write_tps` when the server reports its speeds. `stop` is `end`, `tool_use`,
 `length` or `other`. `calls_from_text` is true when the tool calls were written inside the text and pulled out by the
 client. `max_tokens` is the reply limit that was asked for.
 
