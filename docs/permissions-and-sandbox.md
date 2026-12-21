@@ -121,33 +121,68 @@ time); the sandbox is the wall.
 ## The sandbox
 
 Commands run in a sandbox by default. Inside it, a command sees the whole system but can only read it; it can write
-only inside the project folder and the temporary folder (and any folders added under `writable` in the settings); and
-it has no network, unless the settings turn it on.
+only inside the project folder and the temporary folder (and any folders added under `writable` in the settings),
+except the `.git`, `.betty` and `.claude` folders in them, which are read-only; it can't reach the person's session
+(the session bus, the display, ssh-agent, gpg-agent) or local services (Docker, Podman, libvirt, snapd); and it has no
+network, unless the settings turn it on.
 
 On Linux, Betty builds the sandbox itself. It runs each command through its own helper (`betty sandbox-exec`, which
 is how the sandbox starts, not a command for people), which, before the command starts:
 
-1. gives itself a network of its own with nothing in it (a network namespace inside a user namespace), where the
-   system allows ordinary users to make one;
-2. restricts which files may be written with **Landlock**, a feature of the Linux kernel that any program can use on
-   itself, with no special rights. On kernels from 6.7 on, Landlock also stops TCP connections;
-3. installs a **seccomp** filter, which refuses network sockets (so there is no network even where step 1 isn't
-   allowed), and a handful of system calls a project's commands never need and that could be used to get around the
-   sandbox or reach into the kernel: tracing other processes, mounting, loading kernel modules, keyrings, and
-   io_uring (which can open sockets without the system call the filter watches).
+1. gives itself **namespaces** of its own, inside a user namespace (which lets an ordinary user make the others),
+   where the system allows ordinary users to make one:
+   - a **network** with nothing in it;
+   - its own view of the **mounts**, in which the `.git`, `.betty` and `.claude` folders are made read-only (at the
+     top of each writable folder and up to four levels down, such as a vendored repository's `.git`; the folder a
+     worktree's or submodule's `.git` file points to, and the main repository's folder behind it; and the person's
+     own `~/.config/betty`, `~/.config/git`, `~/.gitconfig` and `~/.claude` if a writable folder holds them), and
+     the sockets of the session and of local services are covered: the runtime folder (`/run/user/UID`, where the
+     session bus, Wayland, PipeWire, gpg-agent and rootless Docker and Podman are), `/run/dbus`, the Docker,
+     Podman, containerd, libvirt, LXD, Incus and snapd sockets, X11's `/tmp/.X11-unix`, Docker Desktop's and
+     gpg-agent's sockets in the home folder, and whatever socket `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`,
+     `DOCKER_HOST` and the like name. Those variables are also taken out of the command's environment. None of
+     this is seen outside the sandbox;
+   - its own **process numbers**: the command can't see or signal anything outside, and when it ends, or Betty
+     stops it, or Betty itself ends, everything it started ends too, even what left its session to run on;
+2. leaves Betty's terminal (a session of its own), so the command can't read from it or type into it;
+3. restricts which files may be written with **Landlock**, a feature of the Linux kernel that any program can use on
+   itself, with no special rights. On kernels from 6.7 on, Landlock also stops TCP connections, and from 6.12 on it
+   stops the command reaching abstract sockets (which have no file to cover, such as an X server's) or signalling
+   processes outside the sandbox;
+4. installs a **seccomp** filter, which refuses network sockets (so there is no network even where a network
+   namespace isn't allowed), typing into a terminal (`TIOCSTI`), and a handful of system calls a project's commands
+   never need and that could be used to get around the sandbox or reach into the kernel: tracing or reading other
+   processes, mounting (the old and the new calls), joining or making user namespaces, loading kernel modules,
+   keyrings, BPF, `userfaultfd`, and io_uring (which can open sockets without the system call the filter watches).
+   On x86-64 it also refuses the x32 numbers of system calls, which the rest of the filter doesn't look at.
 
 These restrictions carry over to everything the command starts, and can't be lifted from inside.
 
-If the helper can't run (a kernel without Landlock), Betty tries **bubblewrap**, if it is installed. If neither works,
-Betty says so plainly when the session starts, with the reason and what would change it, and asks before every
-command, because each would then run outside the sandbox. It never falls back silently.
+The sandbox counts as working only when all of that is in place, apart from the parts newer kernels add (TCP ports,
+abstract sockets and signals, where a network namespace keeps the first two out anyway): the mount and process
+namespaces, and a Landlock of version 3 or later (Linux 6.2), the first that stops a command emptying a file it may
+only read. When the helper starts but one of those is missing, the sandbox **only partly works**: Betty says so and
+why when the session starts, and commands that change things ask first, as they do without a sandbox, but still run
+inside the parts that work. This is the case on Ubuntu 24.04 and later as installed, where AppArmor stops ordinary
+programs from making namespaces; an AppArmor profile for the `betty` program that allows `userns` (or
+`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`) lets the sandbox work fully, and choosing that is a
+system setting for the person. `docs/decisions/0012-the-sandbox-keeps-commands-from-what-runs-later.md` explains
+why.
+
+If the helper can't do all of that (a kernel without Landlock, or an old one), Betty tries **bubblewrap**, if it is
+installed, with the same read-only folders, covered sockets and cleared variables, its own network, process and IPC
+namespaces, a session of its own, and the helper's seccomp filter installed inside it (without the filter if the
+`betty` program can't be run there). If neither works, Betty says so plainly when the session starts, with the
+reason and what would change it, and asks before every command, because each would then run outside the sandbox.
+It never falls back silently.
 
 `betty sandbox` checks the sandbox on your machine and says what it allows; `betty sandbox -- COMMAND` runs a command
 inside it, to see for yourself what it refuses. `/sandbox` in a session shows the same.
 
-Full access switches the sandbox off; leaving full access switches it back on. `--no-sandbox`, or `enabled = false`
-under `[sandbox]` in the settings, switches it off for the whole session, and then commands ask first in the default
-mode.
+Full access switches the sandbox off; leaving full access switches it back on. The sandbox is checked when the
+session starts even if it starts in full access, so leaving full access finds it ready. `--no-sandbox`, or
+`enabled = false` under `[sandbox]` in the settings, switches it off for the whole session, and then commands ask
+first in the default mode.
 
 Hooks and MCP servers run outside the sandbox: they are the person's own programs, set up in their own settings.
 
@@ -156,7 +191,21 @@ Hooks and MCP servers run outside the sandbox: they are the person's own program
 - **Mac.** The sandbox is built for Linux. On a Mac it will use the system's own sandbox profiles, in a later
   version; until then, Betty there asks before every command.
 - **Reading.** Commands can read anything the person can, including files outside the project, such as keys in the
-  home folder. Hiding chosen folders from commands would be a small addition to the helper, and isn't done yet.
+  home folder, and (because `/proc` still shows the whole system) other programs' details, such as their command
+  lines. Hiding chosen folders from commands would be a small addition to the helper, and isn't done yet.
+- **Git that writes.** Because `.git` is read-only, `git add`, `git commit`, `git checkout` and the like fail inside
+  the sandbox (git that only looks, such as `git status`, works). The person runs them, or switches to full access
+  for them.
+- **Folders that don't exist yet.** Only folders that exist can be made read-only: a command can create `.git`,
+  `.betty` or `.claude` where there was none, such as `.betty/settings.toml` in a project that had no `.betty`
+  folder. A project's settings only loosen anything when the person trusts the project (see
+  `docs/decisions/0009-project-settings-need-trust-to-loosen.md`), but in a trusted project such a file would count.
+  Nested folders deeper than four levels, or past the first 2,000 folders, aren't covered either.
+- **Sockets nobody lists.** Unix sockets in other places (a service's own socket somewhere in `/run`, or one in the
+  temporary folder that no variable names) can still be reached, as can abstract sockets when the network is turned
+  on and the kernel is older than 6.12 (or the sandbox is bubblewrap).
+- **Exit codes.** A command ended by a signal reports 128 and the signal's number (143 for `SIGTERM`), as a shell
+  does, rather than the signal itself.
 - **Changes made by commands can't be undone** with `/rewind`; only changes made by Betty's own file tools can.
 - **Risky work belongs in a VM.** Installing system packages and similar changes belong in a throwaway virtual
   machine, which arrives with milestone 4.
