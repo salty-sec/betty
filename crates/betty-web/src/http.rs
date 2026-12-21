@@ -162,11 +162,11 @@ impl Http {
             }
             // Another host, or the same host moving from https down to plain http, is the caller's to decide on.
             if !same_site(&current, &next) || (current.scheme() == "https" && next.scheme() == "http") {
-                return Err(FetchError::OtherSite {
+                return Err(FetchError::OtherSite(Box::new(Redirect {
                     from: current,
                     to: next,
                     status,
-                });
+                })));
             }
             current = next;
         }
@@ -343,6 +343,14 @@ impl Resolve for GuardedResolver {
     }
 }
 
+/// A redirect that wasn't followed.
+#[derive(Debug)]
+pub(crate) struct Redirect {
+    from: Url,
+    to: Url,
+    status: StatusCode,
+}
+
 /// Why a fetch failed. `Display` gives a sentence for the model that says what went wrong and what to do next.
 #[derive(Debug)]
 pub(crate) enum FetchError {
@@ -352,11 +360,8 @@ pub(crate) enum FetchError {
     Other(Url, String),
     TooManyRedirects(Url),
     BadRedirect(Url, String),
-    OtherSite {
-        from: Url,
-        to: Url,
-        status: StatusCode,
-    },
+    /// A redirect to another host (boxed: two addresses would make every result large).
+    OtherSite(Box<Redirect>),
     /// A public name that leads to this local address.
     LeadsHere(Url, IpAddr),
     TooLarge {
@@ -409,13 +414,13 @@ impl std::fmt::Display for FetchError {
                  server is read only when its address is given as such (such as http://localhost:8080/).",
                 shown(url)
             ),
-            FetchError::OtherSite { from, to, status } => write!(
+            FetchError::OtherSite(r) => write!(
                 f,
                 "{} redirected ({}) to {}, on another host or without https. It wasn't followed; call again with \
                  that address to read it.",
-                shown(from),
-                status.as_u16(),
-                shown(to)
+                shown(&r.from),
+                r.status.as_u16(),
+                shown(&r.to)
             ),
             FetchError::TooLarge { url, max, size } => match size {
                 Some(size) => write!(

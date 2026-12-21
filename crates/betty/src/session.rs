@@ -793,7 +793,7 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
                 let cancel = fresh_cancel(input);
                 let ended = session.agent.turn_with(vec![Part::text(request)], &cancel).await;
                 if matches!(ended, Ok(EndReason::Done)) {
-                    work_towards_goal(session, input).await;
+                    let _ = work_towards_goal(session, input).await;
                 } else {
                     session.say("The turn didn't finish, so work on the goal stopped. The goal is still set.");
                 }

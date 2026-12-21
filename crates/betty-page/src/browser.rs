@@ -70,7 +70,12 @@ pub(crate) fn launch_args(config: &PageConfig, exe: &Path, profile: &Path, root:
         // WebRTC may not send its own traffic around the proxy.
         args.push(format!("--proxy-server={DEAD_PROXY}"));
         args.push("--proxy-bypass-list=localhost;*.localhost;127.0.0.1/8;[::1]".into());
-        args.push("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE *.localhost".into());
+        // The rules apply to addresses written as numbers too, so the loopback addresses are left out by name.
+        args.push(
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE *.localhost, EXCLUDE 127.0.0.1, \
+             EXCLUDE [::1], EXCLUDE ::1, EXCLUDE 0.0.0.0"
+                .into(),
+        );
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
     }
     let sandbox = config.sandbox.unwrap_or(!root);
