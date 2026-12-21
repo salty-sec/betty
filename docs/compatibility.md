@@ -20,9 +20,17 @@ with at least one real model that isn't Qwen 4. That needs runs on real hardware
 | Strata server | commit 3c18849, scripted engine | (scripted replies) | chat completions | 2026-12-20 | 9 | 0 | 1 | 1 |
 | Strata server | commit 3c18849, scripted engine | (scripted replies) | Anthropic Messages | 2026-12-20 | 9 | 0 | 1 | 1 |
 | Strata server | commit 3c18849, scripted engine | (scripted replies) | Responses | 2026-12-20 | 9 | 0 | 1 | 1 |
+| Basalt | v0.10.0-283 (commit 5d8597d9) | Muse Glimmer 1.5 30B (STQ 3.00 bpw pack) | chat completions | 2026-12-21 | 11 | 0 | 0 | 0 |
+| Basalt | v0.10.0-283 (commit 5d8597d9) | Muse Glimmer 1.5 30B (STQ 3.00 bpw pack) | Anthropic Messages | 2026-12-21 | 10 | 0 | 0 | 1 |
+| Basalt | v0.10.0-283 (commit 5d8597d9) | Muse Glimmer 1.5 30B (STQ 3.00 bpw pack) | Responses | 2026-12-21 | 10 | 0 | 0 | 1 |
+| Strata, CUDA engine | commit 209be8e612 with 760e8512b | Qwen 4 35B-A3B (Unsloth UD-Q4_K_XL) | chat completions | 2026-12-21 | 11 | 0 | 0 | 0 |
+| Strata, Intel GPU engine | v0.2.28-66 (commit 760e8512b) | Qwen 4 35B-A3B (Unsloth UD-Q4_K_XL) | chat completions | 2026-12-21 | 11 | 0 | 0 | 0 |
+| llama.cpp server | 1.2.0-dev (build 60, commit cecd421) | Mistral 5 Nano Preview 95B-A7B (Unsloth UD-Q4_K_XL) | chat completions | 2026-12-21 | 10 | 0 | 0 | 1 |
 
 The skipped check in every row is `image`: these runs were made before pictures arrived in milestone 3, and the tiny
-test model can't read pictures anyway (its profile has no `vision`, so the check is skipped now too). All of these
+test model can't read pictures anyway (its profile has no `vision`, so the check is skipped now too). On the
+real-model rows, `image` is skipped where the run had no `vision` profile setting (Basalt's Messages and Responses
+runs used `--url`) or the model can't read pictures (the Mistral model as served). All of these
 ran on a 4-core Linux machine with no GPU. CI repeats the three llama.cpp rows on every pull request.
 
 ## Betty's tools against llama.cpp's server (milestone 3)
@@ -39,16 +47,33 @@ These runs show that the engine takes Betty's requests and that the loop survive
 say nothing about how well a real model uses the tools: that needs a real model, which this machine couldn't
 download.
 
+## Real models (2026-12-21)
+
+The first runs with real models, on three machines: Muse Glimmer 1.5 30B on Basalt (an RTX 5060 Ti 16 GB), Qwen 4
+35B-A3B on Strata's CUDA engine (the same card) and on its Intel GPU engine (a Core Ultra laptop's integrated GPU),
+and Mistral 5 Nano Preview on llama.cpp's server (an RTX A1000 6 GB laptop GPU, with the experts on the CPU). Each
+passed every conformance check that applied (the rows above).
+
+Each then did the same two-request coding task through `betty ask --jsonl`, driven the way an app drives it, with
+every approval answered over the protocol: write a Python module and its unittest tests and make them pass, then add
+a command-line interface with a test and run everything again.
+
+| Engine and model | Time | Tool calls | Failed calls | Approvals | Tests at the end |
+| --- | --- | --- | --- | --- | --- |
+| Basalt, Muse Glimmer 1.5 30B | 42 s | 18 | 0 | 6 | 12 pass |
+| Strata (CUDA), Qwen 4 35B-A3B | 59 s | 15 | 0 | 8 | 17 pass |
+| Strata (Intel GPU), Qwen 4 35B-A3B | 294 s | 17 | 0 | 10 | pass |
+| llama.cpp server, Mistral 5 Nano Preview (32K context) | 419 s | 13 | 0 | 7 | pass |
+
+Glimmer also ran a plan-mode request that had to ask a question first: the `question` event was answered, the
+`plan_ready` event was accepted with `accept_edits`, and it then made the change and its tests (17 calls, none
+failed, 29 s). The opening prompt was about 2,400 tokens with all of Betty's tools that were available on these
+machines, and the servers' prefix caches held between requests (most steps read over 95% of the prompt from cache).
+
 ## Not tried yet
 
-- **Strata's engine, and Basalt.** Strata's own server code was run here with its scripted engine (see below), but
-  not its real engine: that needs a graphics card, or a CPU-only build with a model pack of 11.5 GB or more, and the
-  packs come from Hugging Face. Basalt needs an NVIDIA Blackwell graphics card.
 - **vLLM.** Not tried: it needs a GPU (or a long CPU build) and a model download.
-- **Any real model.** The machine these runs used could not download models: its network settings refuse
-  `huggingface.co` (and `ollama.com`), where the models are. Every run so far used the tiny test model or scripted
-  replies. The first real-model runs should be Qwen 4 on Strata (the daily setup) and one other family, such as Gemma or
-  Mistral, on llama.cpp's server.
+- **Ollama with a real model**, and Strata's and llama.cpp's Messages and Responses APIs with one.
 - **Anthropic's and OpenAI's cloud APIs.** Not tried: they need keys. The clients are tested against recorded replies
   in each API's format (`crates/betty-models/tests/clients.rs`).
 
