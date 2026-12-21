@@ -24,4 +24,4 @@ shown, and because the accept-edits mode exists for people who don't.
 
 A command inside the sandbox can still change or delete files inside the project without asking. Version control is
 the safety net for that, and the person can choose `sandboxed_commands = "ask"`, plan mode, or ask and deny rules
-for particular commands. Dillon can reverse this default with one line if he prefers the stricter one.
+for particular commands. The default can be reversed with one line if the stricter one is preferred.

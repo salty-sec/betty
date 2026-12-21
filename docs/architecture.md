@@ -146,7 +146,7 @@ it to ask, for example, whether a goal has been met.
 
 ## Lessons built in from the start
 
-These come from the lab's measurements with Nyquist and Claude Code (see `SPEC.md`, "Lessons kept"):
+These come from measurements with an earlier prototype and with Claude Code (see `SPEC.md`, "Lessons kept"):
 
 - **Tool calls go back byte for byte.** `ToolCall::raw` keeps the arguments exactly as the model wrote them, and
   `serde_json`'s `preserve_order` keeps the parsed keys in the model's order. Re-serialised calls break the server's

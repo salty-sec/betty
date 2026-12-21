@@ -14,7 +14,7 @@ The loop is where most of Betty's behaviour lives, and it has to be right under 
 with a real model: a reply cut off mid-call, a tool that hangs, a person stopping the turn halfway through three tool
 calls, a server that repeats call ids. With everything outside the loop behind a trait, each of those is a few lines
 of script, and the tests run in a second with no GPU. It also means any front end (the terminal, Shannon v2, an
-editor over ACP) drives exactly the same loop. Nyquist was built the same way, and it worked.
+editor over ACP) drives exactly the same loop. An earlier prototype was built the same way, and it worked.
 
 ## Cost
 

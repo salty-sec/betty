@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Only the names and descriptions go into the opening prompt, inside the `skill` tool's description. The model
-//! loads a skill's instructions by calling the tool. The lab found that skills only work this way: instructions that
+//! loads a skill's instructions by calling the tool. Testing found that skills only work this way: instructions that
 //! sit in the prompt waiting to be remembered are forgotten, while a tool in the list gets used (2026-11-06). It also
 //! keeps the opening short, which is speed on local hardware.
 //!

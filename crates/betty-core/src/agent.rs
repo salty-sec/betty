@@ -32,7 +32,7 @@ const STOPPED_WHILE_RUNNING: &str = "[stopped by the user while this was running
 
 /// What the model is asked when the conversation is compacted. It goes at the end of the conversation the server has
 /// already read, so the server reads only this request before writing the summary: compaction as a continuation,
-/// not a fresh read of everything (a lesson from Nyquist and Shannon's proxy).
+/// not a fresh read of everything (a lesson from earlier harnesses on local servers).
 const COMPACT_REQUEST: &str = "The context is nearly full, so the conversation so far is about to be replaced by a \
 summary that you write now. Write it as plain text and call no tools. Include: what the user asked for, in their own \
 words where the wording matters; the decisions made and why; every file read, changed or created, and what changed; \
@@ -581,7 +581,7 @@ impl Agent {
 
             // A reply that ran into the reply limit partway through a tool call leaves that call's arguments
             // unfinished, and some servers still call it a tool call. The model is told it ran out of room, which
-            // it can act on, rather than "invalid JSON", which sent it in circles (Nyquist run 1).
+            // it can act on, rather than "invalid JSON", which sent an earlier prototype's model in circles.
             let completion = reply.usage.completion_tokens;
             let cut_off = reply.stop == Stop::Length
                 || (reply.calls.iter().any(ToolCall::args_broken) && completion * 100 >= u64::from(max_tokens) * 97);

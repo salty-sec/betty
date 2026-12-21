@@ -1,6 +1,6 @@
 # Betty and Shannon v2: the spec
 
-Agreed with Dillon on 2026-12-20. The living copy is a Claude Doc; this file is the copy kept with the code.
+The design as agreed on 2026-12-20, kept with the code.
 
 ## Summary
 
@@ -21,7 +21,7 @@ under salty-sec and go public once they are polished.
 | Finding machines | Betty finds other machines on the same network by itself; machines can also be listed in a config file. |
 | Memory | Across sessions, important lasting facts only. |
 | Sandbox | On by default, with a switch for full access. |
-| Name | Betty, after Betty Shannon. The old Nyquist repo stays as it is. |
+| Name | Betty, after Betty Shannon. |
 | Old Shannon | Its own project, going on independently. Betty work makes no fixes to it. |
 | Done bar | Betty replaces Claude Code under Shannon for daily work, nothing missing, plus all our own features, and lighter. |
 
@@ -44,46 +44,46 @@ and the MCP tools. Any other app built on Betty then gets them too.
 
 - [ ] Every Claude Code feature in the feature list works on Betty.
 - [ ] Every tool Shannon offers today works on Betty, plus VMs, page search and syntax checks for C, TypeScript, Java and Rust.
-- [ ] The same sessions use less memory and a shorter opening prompt than Claude Code under Shannon (baseline from the lab: Claude Code ~220 MB a session and 17,244 opening tokens; Electron ~400 MB, measured 2026-11-13).
+- [ ] The same sessions use less memory and a shorter opening prompt than Claude Code under Shannon (baseline: Claude Code ~220 MB a session and 17,244 opening tokens; Electron ~400 MB, measured 2026-11-13).
 - [ ] The conformance tests pass on Strata, Basalt, llama.cpp server, vLLM and Ollama, each with at least one model that isn't Qwen 4.
 - [ ] Someone who has never seen the repo can build Betty and Shannon v2 from the readmes alone.
-- [ ] Dillon's play tests (the car game and a real repo task) pass on Qwen 4 through Strata.
+- [ ] The maintainers' play tests (a small game and a real repository task) pass on Qwen 4 through Strata.
 
 ## Architecture
 
 - **Core:** the loop, messages, events, tools and approvals as interfaces, the prompt folder and the session log. No network or processes inside, so it is tested against a scripted model.
 - **Model clients:** one per API, plus parsers for tool calls that models write as text.
 - **Tools:** the built-ins, Shannon's tools, and an MCP client and server.
-- **Front ends:** a terminal mode for people, a JSON-lines mode for apps like Shannon, and ACP for editors such as Zed and JetBrains. The JSON-lines protocol starts from Nyquist's version 0 and grows to cover approvals with options, questions, plans, goals and memory.
+- **Front ends:** a terminal mode for people, a JSON-lines mode for apps like Shannon, and ACP for editors such as Zed and JetBrains. The JSON-lines protocol starts from an earlier prototype's version 0 and grows to cover approvals with options, questions, plans, goals and memory.
 - **Config:** plain files for settings, model profiles, prompts, skills, hooks and MCP servers, so most changes need no rebuild.
 
 ## Features
 
 | Area | Betty does | Comes from |
 | --- | --- | --- |
-| Core tools | Run commands (foreground and background, with stop), read, write, edit, search files, a todo list | Claude Code, Nyquist |
+| Core tools | Run commands (foreground and background, with stop), read, write, edit, search files, a todo list | Claude Code, earlier prototype |
 | Approvals | Ask, allow once, allow for the session, rules; permission modes (default, accept edits, plan, full access) | Claude Code, Shannon's adapter |
 | Plan mode | Look and plan without changing files, then hand the plan over for a go-ahead | Claude Code |
 | Questions | Ask the user a question with options | Claude Code |
-| Subagents | Delegate to another machine's server when one is free | Claude Code, llmnet |
-| Skills | Instruction folders loaded through a Skill tool, in the open Agent Skills format | Claude Code; lab finding: skills only work through a tool |
+| Subagents | Delegate to another machine's server when one is free | Claude Code, earlier experiments |
+| Skills | Instruction folders loaded through a Skill tool, in the open Agent Skills format | Claude Code; found in testing: skills only work through a tool |
 | Hooks | Before and after tool calls, on finish, on compaction | Claude Code |
 | Checks | After each edit: syntax and page errors for Python, JavaScript, TypeScript, C, Rust, Java, shell, JSON. On finish: the project's check must have run after the last change and passed | Shannon's hooks, extended |
 | Goals | Run until a goal is met, judged by the same model, with loop detection and limits | Shannon |
 | Notebook | Short working notes kept through compaction | Shannon |
 | Memory | Lasting notes across sessions | New |
-| Compaction | Summaries past a threshold, as a continuation of what the server already read | Nyquist, Shannon's proxy |
-| Resume and rewind | Saved sessions, carry on, cut back to a request, undo | Claude Code, Nyquist |
-| Pictures | Images in requests, read on image files, screenshots from tools; notes instead for models without vision | Nyquist, Shannon |
+| Compaction | Summaries past a threshold, as a continuation of what the server already read | Earlier prototype, Shannon's proxy |
+| Resume and rewind | Saved sessions, carry on, cut back to a request, undo | Claude Code, earlier prototype |
+| Pictures | Images in requests, read on image files, screenshots from tools; notes instead for models without vision | Earlier prototype, Shannon |
 | Effort | Low, medium, high, mapped to each engine's own words | Shannon's proxy |
 | Page tools | look_at_page, read_page, click, type on files and localhost pages | Shannon |
-| Web | web_search and web_get (SearXNG and a page reader), asking first | Shannon, llmnet |
+| Web | web_search and web_get (SearXNG and a page reader), asking first | Shannon, earlier experiments |
 | VMs | Throwaway Ubuntu VMs: new, start, stop, snapshot, revert, run, put, screen, internet switch | Shannon |
 | Python | One interpreter per conversation that keeps its state | Shannon |
 | Serial | Open, send, read a serial port, every byte logged | Shannon |
-| MCP | Client for stdio and HTTP servers; Betty's own tools are served the same way | Nyquist, Shannon |
+| MCP | Client for stdio and HTTP servers; Betty's own tools are served the same way | Earlier prototype, Shannon |
 | Server care | Start and stop commands, crash restart, holding requests while a server comes back | Shannon |
-| Cache care | Tool calls sent back exactly as written, keys in the model's order, an alarm when the server's cache stops matching | Nyquist, Shannon's proxy |
+| Cache care | Tool calls sent back exactly as written, keys in the model's order, an alarm when the server's cache stops matching | Earlier prototype, Shannon's proxy |
 
 ## Models and engines
 
@@ -150,12 +150,12 @@ It does no agent work of its own; it drives Betty, one Betty process per session
 
 | Lesson | Evidence |
 | --- | --- |
-| Send tool calls back byte for byte, keys in the model's order | Sorted keys made Strata re-read 21K tokens (Nyquist run 1) |
-| Size the reply to the room left, and say plainly when a reply was cut off | A cut-off reply looked like broken JSON (Nyquist run 1) |
+| Send tool calls back byte for byte, keys in the model's order | Sorted keys made Strata re-read 21K tokens (earlier prototype) |
+| Size the reply to the room left, and say plainly when a reply was cut off | A cut-off reply looked like broken JSON (earlier prototype) |
 | Trim old output in one sweep; compact as a continuation | Keeps the server's prefix cache warm |
 | Never name a model, vendor or the harness to the model | Models claimed to be another model until the prompt stopped naming one (2026-11-29) |
-| Models use the tools in their list and forget prompt-only instructions | Lab finding, 2026-11-06 |
-| A short opening is speed on local hardware; load tools and skills when needed | Same task: 56 s on Nyquist (3.1K opening) vs 4 min 43 s on Claude Code (15.3K), 2026-12-19 |
+| Models use the tools in their list and forget prompt-only instructions | Found in testing, 2026-11-06 |
+| A short opening is speed on local hardware; load tools and skills when needed | Same task: 56 s on an earlier prototype (3.1K opening) vs 4 min 43 s on Claude Code (15.3K), 2026-12-19 |
 | Never send images to a server without vision | One image fails every later request |
 | Chat templates need care with mid-conversation system messages | A model dropped tool calls after a system block (2026-12-19) |
 | Guard against reasoning loops | One reply ran 15,342 thinking tokens; time limits and reply caps help |
@@ -179,7 +179,7 @@ The readmes and how-tos are written for a person to read and understand, in full
 3. **Claude Code's features:** tools, approvals and modes, plan mode, questions, skills, hooks, compaction, resume and rewind, pictures, effort, MCP, the sandbox.
 4. **Shannon's tools and ours:** checks for eight languages, goals, notebook, memory, page tools, web, VMs, Python, serial, server care.
 5. **Shannon v2 on Tauri:** the WebKitGTK check first, then the port, driving Betty.
-6. **Across machines and the bench:** subagents on free nodes, network discovery, `betty bench`, then the done bar and Dillon's play tests.
+6. **Across machines and the bench:** subagents on free nodes, network discovery, `betty bench`, then the done bar and the maintainers' play tests.
 
 ## Choices made while writing (can change)
 

@@ -1,7 +1,7 @@
 //! Progress on a tool call whose arguments are still arriving.
 //!
 //! A model writing a 2,000-line file sends its arguments for minutes. Without word of it, Betty looks stuck (a lesson
-//! from Nyquist run 1, where long writes were silent). Each client reports how many characters of a call have
+//! from an earlier prototype, where long writes were silent). Each client reports how many characters of a call have
 //! arrived, and the file's path as soon as it can be read from the half-written arguments.
 
 use betty_core::Delta;
