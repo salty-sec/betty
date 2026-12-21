@@ -11,6 +11,12 @@ together, and a project's single values win over yours, with one exception, desc
 A file that can't be read is reported when the session starts, and none of it is used; a rule that can't be read is
 reported and left out. Betty carries on either way.
 
+An app can give one session settings of its own with `betty ask --settings FILE` (it may be repeated). Such a file
+counts as yours, since whoever starts Betty chose it: its MCP servers, hooks, permission rules, left-out tools and
+mode join the ones already loaded. Shannon v2 uses it to give each agent in a swarm the board's MCP server without
+changing anyone's own settings. In the same way, `betty ask --append-prompt TEXT` adds an app's own lines to the end
+of the system prompt, such as an agent's role in a team.
+
 ## Projects you trust
 
 A project's settings come with the project, and the project may be someone else's code. So the parts that would

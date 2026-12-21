@@ -220,6 +220,30 @@ pub fn load(project: &Path) -> Loaded {
     )
 }
 
+/// Add a settings file given on the command line (`betty ask --settings FILE`), as the person's own: its MCP
+/// servers, hooks, permission rules, left-out tools and mode join what is already loaded. Apps use it to give one
+/// session something of its own, such as an MCP server, without touching the person's settings.
+pub fn add_given(loaded: &mut Loaded, file: &Path) {
+    let Some(extra) = read(file, &mut loaded.notices) else {
+        if !file.exists() {
+            loaded
+                .notices
+                .push(format!("The settings file {} doesn't exist.", file.display()));
+        }
+        return;
+    };
+    let s = &mut loaded.settings;
+    s.mcp.servers.extend(extra.mcp.servers);
+    s.hooks.extend(extra.hooks);
+    s.permissions.allow.extend(extra.permissions.allow);
+    s.permissions.ask.extend(extra.permissions.ask);
+    s.permissions.deny.extend(extra.permissions.deny);
+    s.tools.disabled.extend(extra.tools.disabled);
+    if extra.mode.is_some() {
+        s.mode = extra.mode;
+    }
+}
+
 /// [`load`], with the files given (for tests).
 pub fn load_from(user_file: Option<&Path>, project_file: &Path, project: &Path) -> Loaded {
     let mut notices = Vec::new();

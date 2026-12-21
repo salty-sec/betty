@@ -72,6 +72,13 @@ enum Command {
         /// A prompt folder to use instead of the built-in prompt.
         #[arg(long, value_name = "DIR")]
         prompt_dir: Option<PathBuf>,
+        /// Lines to add to the end of the system prompt (an app's own, such as an agent's role). May be repeated.
+        #[arg(long, value_name = "TEXT")]
+        append_prompt: Vec<String>,
+        /// A settings file to add to your own, such as one naming an MCP server for this session only. May be
+        /// repeated. See docs/settings.md.
+        #[arg(long, value_name = "FILE")]
+        settings: Vec<PathBuf>,
     },
     /// Serve Betty's own tools to another program over MCP (standard input and output).
     Mcp {
@@ -191,6 +198,8 @@ async fn run(cli: Cli) -> ExitCode {
             log_dir,
             no_log,
             prompt_dir,
+            append_prompt,
+            settings,
         } => {
             session::ask(session::AskArgs {
                 model,
@@ -199,6 +208,8 @@ async fn run(cli: Cli) -> ExitCode {
                 log_dir,
                 no_log,
                 prompt_dir,
+                append_prompt,
+                settings,
                 mode,
                 full_access,
                 no_tools,
