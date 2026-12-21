@@ -206,3 +206,59 @@ pub fn profiles() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+/// `betty server`: start a profile's model server and leave it running, stop it, or say how it is.
+pub async fn server(action: &str, model: ModelArgs) -> ExitCode {
+    let client = match model.client() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("betty: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let client = client.with_notices(std::sync::Arc::new(|message: String| eprintln!("{message}")));
+    let Some(keeper) = client.server() else {
+        eprintln!(
+            "{}",
+            client.profile().server_blocked().unwrap_or_else(|| {
+                "This profile has no [server] table, so Betty doesn't look after its server.".into()
+            })
+        );
+        return ExitCode::from(2);
+    };
+    match action {
+        "status" => {
+            println!("{}", keeper.status().await);
+            ExitCode::SUCCESS
+        }
+        "start" => match keeper.ensure_running().await {
+            Ok(()) => {
+                // Left running when this command ends: that is what starting it from here is for.
+                keeper.release();
+                println!(
+                    "The model server is answering. Its output goes to {}.",
+                    keeper.log_path().display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("betty: the model server couldn't be started: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "stop" => match keeper.stop().await {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("betty: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        other => {
+            eprintln!("betty: there is no server action {other:?}; use start, stop or status");
+            ExitCode::from(2)
+        }
+    }
+}

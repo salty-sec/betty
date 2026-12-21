@@ -20,6 +20,7 @@ use betty_tools::{
 };
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     io::Write,
     sync::{
         Arc, Mutex,
@@ -43,6 +44,8 @@ pub enum Incoming {
 /// Standard input, read by one task for the whole session.
 pub struct Input {
     requests: AsyncMutex<mpsc::UnboundedReceiver<Incoming>>,
+    /// Requests typed ahead while a prompt was waiting, kept for after it (see [`Input::line`]).
+    held: Mutex<VecDeque<Incoming>>,
     replies: AsyncMutex<mpsc::UnboundedReceiver<Value>>,
     /// The switch for the turn that is running, so a stop read from input reaches it.
     pub current: Arc<Mutex<Cancel>>,
@@ -82,6 +85,11 @@ impl Input {
                             let _ = req_tx.send(Incoming::Json(v));
                         }
                     },
+                    // Something meant as a message that didn't parse is reported, never taken as a request: a
+                    // broken approval mustn't reach the model as words.
+                    _ if trimmed.starts_with('{') => {
+                        eprintln!("betty: a line on standard input wasn't valid JSON, so it was ignored: {trimmed}");
+                    }
                     // A line that isn't a JSON object is taken as a request in plain words.
                     _ => {
                         let _ = req_tx.send(Incoming::Text(line));
@@ -91,6 +99,7 @@ impl Input {
         });
         Arc::new(Input {
             requests: AsyncMutex::new(req_rx),
+            held: Mutex::new(VecDeque::new()),
             replies: AsyncMutex::new(rep_rx),
             current,
         })
@@ -98,27 +107,38 @@ impl Input {
 
     /// The next request or command; None when input has ended.
     pub async fn next(&self) -> Option<Incoming> {
+        if let Some(held) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
+            return Some(held);
+        }
         self.requests.lock().await.recv().await
     }
 
-    /// The next line typed, for a prompt at the terminal; None when input has ended.
+    /// The next line typed after the prompt was shown, for a prompt at the terminal; None when input has ended.
+    /// Lines typed before it (the next request, typed while the model was working) are kept for afterwards rather
+    /// than taken as the answer: a "yes..." typed ahead mustn't approve a call nobody has seen yet.
     async fn line(&self) -> Option<String> {
+        let mut requests = self.requests.lock().await;
+        while let Ok(early) = requests.try_recv() {
+            if let Ok(mut h) = self.held.lock() {
+                h.push_back(early);
+            }
+        }
         loop {
-            match self.requests.lock().await.recv().await? {
+            match requests.recv().await? {
                 Incoming::Text(t) => return Some(t),
                 Incoming::Json(_) => continue,
             }
         }
     }
 
-    /// The app's reply of type `kind` for `id`; None when input has ended. Replies for something else are reported
-    /// and dropped.
+    /// The app's reply of type `kind` for `id`; None when input has ended. Replies for something else (another id,
+    /// or no id at all) are reported and dropped, so a late reply for an earlier call can't answer this one.
     async fn reply(&self, kind: &str, id: &str, sink: &dyn Sink) -> Option<Value> {
         let mut replies = self.replies.lock().await;
         loop {
             let v = replies.recv().await?;
-            let matches = v.get("type").and_then(Value::as_str) == Some(kind)
-                && v.get("id").and_then(Value::as_str).is_none_or(|got| got == id);
+            let matches =
+                v.get("type").and_then(Value::as_str) == Some(kind) && v.get("id").and_then(Value::as_str) == Some(id);
             if matches {
                 return Some(v);
             }

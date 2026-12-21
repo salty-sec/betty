@@ -84,10 +84,15 @@ name = "betty"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "betty-checks",
  "betty-core",
  "betty-mcp",
+ "betty-memory",
  "betty-models",
+ "betty-page",
  "betty-tools",
+ "betty-vm",
+ "betty-web",
  "clap",
  "serde_json",
  "tokio",

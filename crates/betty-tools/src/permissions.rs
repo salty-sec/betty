@@ -619,9 +619,9 @@ impl Policy {
                 match &self.sandbox {
                     Some(sb) if sb.active() => Verdict::Allow,
                     Some(sb) => match sb.status() {
-                        Status::Unavailable { why } => Verdict::Ask(format!(
-                            "the sandbox couldn't start, so this would run outside it ({why})"
-                        )),
+                        Status::Unavailable { why } => {
+                            Verdict::Ask(format!("the sandbox doesn't fully work here ({why})"))
+                        }
                         _ => Verdict::Ask("the sandbox is switched off, so this would run outside it".into()),
                     },
                     None => Verdict::Ask("there is no sandbox, so this would run outside one".into()),
@@ -837,6 +837,21 @@ fn command_prefix(cmd: &str) -> Option<Vec<String>> {
 fn describe(call: &ToolCall, kind: ToolKind, subject: Option<&str>) -> (String, Option<String>) {
     let args = &call.args;
     match (kind, call.name.as_str()) {
+        // Python's code is what runs; show it, so nobody approves code they can't see.
+        (ToolKind::Execute, "python") => {
+            let code = args::opt_text(args, "code").unwrap_or("");
+            let lines: Vec<&str> = code.lines().collect();
+            let mut shown = lines
+                .iter()
+                .take(30)
+                .map(|l| format!("  {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if lines.len() > 30 {
+                shown.push_str(&format!("\n  … {} more lines", lines.len() - 30));
+            }
+            (format!("run Python ({} lines)", lines.len()), Some(shown))
+        }
         (ToolKind::Execute, _) => (format!("run: {}", subject.unwrap_or("")), None),
         (ToolKind::Edit, "edit") => {
             let old = args::opt_text(args, "old_text").unwrap_or("");

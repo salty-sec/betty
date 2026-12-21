@@ -259,11 +259,25 @@ impl Killer {
     }
 
     /// Ask the code to stop (SIGINT, which the driver turns into `KeyboardInterrupt`).
+    ///
+    /// Inside the sandbox's own process namespace, Python reports the id it has there (2, say), which means nothing
+    /// out here. Then the signal goes to the sandbox helper, which passes it on to the command; under bubblewrap,
+    /// which passes nothing on, it goes to the descendant of the leader whose id inside its namespace is the one
+    /// Python reported.
     fn interrupt(&self) {
         #[cfg(unix)]
-        if let Some(pid) = self.python_pid() {
+        {
             use nix::{sys::signal, unistd::Pid};
-            let _ = signal::kill(Pid::from_raw(pid), signal::Signal::SIGINT);
+            if let Some(pid) = self.python_pid() {
+                let _ = signal::kill(Pid::from_raw(pid), signal::Signal::SIGINT);
+                return;
+            }
+            let (Some(leader), true) = (self.leader, self.live.load(Ordering::SeqCst)) else {
+                return;
+            };
+            let reported = self.python.load(Ordering::SeqCst);
+            let target = descendant_with_inner_pid(leader as i32, reported).unwrap_or(leader as i32);
+            let _ = signal::kill(Pid::from_raw(target), signal::Signal::SIGINT);
         }
     }
 
@@ -922,6 +936,44 @@ impl Tool for PythonTool {
             self.0.run(code, limit, restart, ctx).await
         })
     }
+}
+
+/// The process below `leader` (at most a few levels down) whose id inside its own process namespace is `inner`,
+/// read from the last field of the `NSpid:` line in `/proc/<pid>/status`. None when there is none, or off Linux.
+#[cfg(unix)]
+fn descendant_with_inner_pid(leader: i32, inner: i32) -> Option<i32> {
+    if inner <= 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid == leader {
+            continue;
+        }
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let nspid = status
+            .lines()
+            .find_map(|l| l.strip_prefix("NSpid:"))
+            .and_then(|l| l.split_whitespace().last())
+            .and_then(|n| n.parse::<i32>().ok());
+        if nspid != Some(inner) {
+            continue;
+        }
+        let mut up = pid;
+        for _ in 0..4 {
+            match parent_of(up) {
+                Some(p) if p == leader => return Some(pid),
+                Some(p) if p > 1 => up = p,
+                _ => break,
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

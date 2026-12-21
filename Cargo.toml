@@ -27,6 +27,11 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 betty-tools = { path = "crates/betty-tools" }
 betty-mcp = { path = "crates/betty-mcp" }
+betty-checks = { path = "crates/betty-checks" }
+betty-web = { path = "crates/betty-web" }
+betty-page = { path = "crates/betty-page" }
+betty-vm = { path = "crates/betty-vm" }
+betty-memory = { path = "crates/betty-memory" }
 # Walking a project's files the way git sees them (.gitignore respected), and matching glob patterns.
 ignore = "0.4"
 globset = "0.4"

@@ -383,3 +383,44 @@ async fn without_namespaces_commands_ask_but_still_run_inside_landlock() {
     assert!(out.contains("wrote-inside") && !out.contains("WROTE-OUTSIDE"), "{out}");
     assert!(!outside.exists());
 }
+
+/// Python inside the sandbox reports the process id it has in the sandbox's own namespace, so a time limit has to
+/// reach it through the helper: the code is interrupted and the interpreter's state is kept.
+#[tokio::test]
+async fn python_in_the_sandbox_is_interrupted_and_keeps_its_state() {
+    use betty_core::Tool;
+    use betty_tools::python::{Python, PythonTool};
+    let dir = Dir::new("python-interrupt");
+    let Some(sb) = sandbox(dir.path()).await else {
+        return;
+    };
+    if std::process::Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipped: python3 isn't installed");
+        return;
+    }
+    let py = Arc::new(Python::new(Arc::new(sb)));
+    let tool = PythonTool(py.clone());
+    let ctx = ToolCtx {
+        cwd: dir.path().to_path_buf(),
+        timeout: Duration::from_secs(60),
+        ..ToolCtx::default()
+    };
+    let out = tool.call(&json!({"code": "x = 41"}), &ctx).await;
+    assert!(!out.is_error, "{}", out.text);
+    let out = tool
+        .call(&json!({"code": "while True: pass", "timeout": 2}), &ctx)
+        .await;
+    assert!(out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("KeyboardInterrupt") || out.text.contains("interrupt"),
+        "{}",
+        out.text
+    );
+    let out = tool.call(&json!({"code": "x + 1"}), &ctx).await;
+    assert!(
+        out.text.contains("42"),
+        "the state should survive the interrupt: {}",
+        out.text
+    );
+    py.stop();
+}
