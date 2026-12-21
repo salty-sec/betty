@@ -1,0 +1,29 @@
+[package]
+name = "betty-checks"
+description = "Betty's work checks: a syntax check after every edit, and the project's own check before the model may finish."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+betty-core.workspace = true
+betty-tools = { path = "../betty-tools" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+regex.workspace = true
+ignore.workspace = true
+tokio = { workspace = true, features = ["process", "fs", "io-util", "time", "sync", "rt", "macros"] }
+
+# Stopping a checker's whole process group when it runs past its time limit.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal", "process"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

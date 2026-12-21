@@ -4,9 +4,13 @@
 //! downloaded dependencies) are skipped, as is the `.git` folder itself, so a search returns the project's own
 //! files and not a flood of generated ones.
 
-use crate::{args, files::is_binary, paths};
+use crate::{
+    args,
+    files::{blocking, is_binary},
+    paths,
+};
 use betty_core::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
-use globset::{Glob, GlobMatcher};
+use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 use std::{
@@ -30,16 +34,30 @@ fn walker(root: &Path) -> ignore::Walk {
         .build()
 }
 
+/// A glob pattern, matched against a path relative to the folder searched. `*` and `?` stay within one folder and
+/// `**` crosses folders, so `src/*.rs` finds `src/main.rs` but not `src/a/b.rs`. A pattern with no folder part
+/// (`*.rs`) matches at any depth, as people expect.
 fn glob_matcher(pattern: &str) -> Result<GlobMatcher, ToolOutput> {
-    // A pattern with no folder part ("*.rs") matches at any depth, as people expect.
+    let pattern = pattern.trim_start_matches("./");
     let pattern = if pattern.contains('/') {
         pattern.to_string()
     } else {
         format!("**/{pattern}")
     };
-    Glob::new(&pattern)
+    GlobBuilder::new(&pattern)
+        .literal_separator(true)
+        .build()
         .map(|g| g.compile_matcher())
         .map_err(|e| ToolOutput::err(format!("{pattern:?} isn't a valid glob pattern: {e}")))
+}
+
+/// A path found in a search, for the model: relative to the working folder when it is under it, otherwise as it was
+/// found (links not followed, so the model sees the path it can use again).
+fn shown_path(cwd: &Path, path: &Path) -> String {
+    match path.strip_prefix(cwd) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+        _ => path.display().to_string(),
+    }
 }
 
 /// `glob`: files whose path matches a pattern, newest first.
@@ -66,18 +84,19 @@ impl Tool for GlobTool {
         false
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        Box::pin(async move { glob(args, ctx).unwrap_or_else(|e| e) })
+        let (args, cwd) = (args.clone(), ctx.cwd.clone());
+        Box::pin(blocking(move || glob(&args, &cwd)))
     }
 }
 
-fn glob(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
+fn glob(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
     let pattern = args::text(args, "pattern")?;
     let shown_root = args::opt_text(args, "path").unwrap_or(".");
-    let root = paths::resolve(&ctx.cwd, shown_root);
+    let root = paths::resolve(cwd, shown_root);
     if !root.is_dir() {
         return Err(ToolOutput::err(format!("{shown_root} isn't a folder.")));
     }
-    let matcher = glob_matcher(pattern.trim_start_matches("./"))?;
+    let matcher = glob_matcher(pattern)?;
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in walker(&root).flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -103,7 +122,7 @@ fn glob(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
     let list: Vec<String> = found
         .iter()
         .take(MAX_RESULTS)
-        .map(|(_, p)| paths::relative_to(&ctx.cwd, p))
+        .map(|(_, p)| shown_path(cwd, p))
         .collect();
     let mut out = list.join("\n");
     if total > MAX_RESULTS {
@@ -143,7 +162,8 @@ impl Tool for GrepTool {
         false
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        Box::pin(async move { grep(args, ctx).unwrap_or_else(|e| e) })
+        let (args, cwd) = (args.clone(), ctx.cwd.clone());
+        Box::pin(blocking(move || grep(&args, &cwd)))
     }
 }
 
@@ -154,7 +174,7 @@ enum Mode {
     Count,
 }
 
-fn grep(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
+fn grep(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
     let pattern = args::text(args, "pattern")?;
     let re: Regex = RegexBuilder::new(pattern)
         .case_insensitive(args::opt_bool(args, "ignore_case").unwrap_or(false))
@@ -162,7 +182,7 @@ fn grep(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
         .build()
         .map_err(|e| ToolOutput::err(format!("The pattern isn't a valid regular expression: {e}")))?;
     let shown_root = args::opt_text(args, "path").unwrap_or(".");
-    let root = paths::resolve(&ctx.cwd, shown_root);
+    let root = paths::resolve(cwd, shown_root);
     if !root.exists() {
         return Err(ToolOutput::err(format!("{shown_root} doesn't exist.")));
     }
@@ -182,11 +202,9 @@ fn grep(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
             .flatten()
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
             .filter(|e| {
-                filter.as_ref().is_none_or(|m| {
-                    e.path()
-                        .strip_prefix(&root)
-                        .is_ok_and(|rel| m.is_match(rel) || e.file_name().to_str().is_some_and(|n| m.is_match(n)))
-                })
+                filter
+                    .as_ref()
+                    .is_none_or(|m| e.path().strip_prefix(&root).is_ok_and(|rel| m.is_match(rel)))
             })
             .filter(|e| e.metadata().is_ok_and(|m| m.len() <= MAX_GREP_FILE))
             .map(|e| e.path().to_path_buf())
@@ -216,7 +234,7 @@ fn grep(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
             continue;
         }
         matched_files += 1;
-        let name = paths::relative_to(&ctx.cwd, &path);
+        let name = shown_path(cwd, &path);
         match mode {
             Mode::Files | Mode::Count => {
                 if results >= limit {

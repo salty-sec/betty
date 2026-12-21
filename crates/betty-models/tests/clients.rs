@@ -497,3 +497,159 @@ async fn the_whole_loop_sends_the_models_own_call_back_byte_for_byte() {
     // The second request's reply limit was sized from the first reply's real token count.
     assert!(seen[1].body["max_tokens"].as_u64().is_some());
 }
+
+fn read_tool() -> Vec<ToolSpec> {
+    let mut tools = write_tool();
+    tools.push(ToolSpec {
+        name: "read".into(),
+        description: "Read a file.".into(),
+        parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+    });
+    tools
+}
+
+#[tokio::test]
+async fn parallel_calls_stay_apart_however_the_server_keys_them() {
+    let call = |extra: Value| json!({"choices": [{"delta": {"tool_calls": [extra]}}]});
+    let end = json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]});
+    // No index at all, each call in its own chunks, their pieces interleaved: the ids keep them apart.
+    let no_index = sse(&[
+        call(json!({"id": "a", "function": {"name": "read", "arguments": "{\"path\":"}})),
+        call(json!({"id": "b", "function": {"name": "write", "arguments": "{\"path\":"}})),
+        call(json!({"id": "a", "function": {"arguments": " \"x\"}"}})),
+        call(json!({"id": "b", "function": {"arguments": " \"y\"}"}})),
+        end.clone(),
+    ]);
+    // Every call under index 0, each with its own id: a new id is a new call.
+    let reused_index = sse(&[
+        call(json!({"index": 0, "id": "a", "function": {"name": "read", "arguments": ""}})),
+        call(json!({"index": 0, "function": {"arguments": "{\"path\": \"x\"}"}})),
+        call(json!({"index": 0, "id": "b", "function": {"name": "write", "arguments": ""}})),
+        call(json!({"index": 0, "function": {"arguments": "{\"path\": \"y\"}"}})),
+        end.clone(),
+    ]);
+    // Proper indexes, pieces interleaved.
+    let interleaved = sse(&[
+        call(json!({"index": 0, "id": "a", "function": {"name": "read", "arguments": "{\"path\":"}})),
+        call(json!({"index": 1, "id": "b", "function": {"name": "write", "arguments": "{\"path\":"}})),
+        call(json!({"index": 0, "function": {"arguments": " \"x\"}"}})),
+        call(json!({"index": 1, "function": {"arguments": " \"y\"}"}})),
+        end,
+    ]);
+    for (what, reply) in [
+        ("no index", no_index),
+        ("reused index", reused_index),
+        ("interleaved", interleaved),
+    ] {
+        let (url, _) = serve(vec![reply]).await;
+        let client = Client::new(profile(Api::Chat, &url)).unwrap();
+        let (r, _) = ask(&client, &[Message::user("both")], &read_tool()).await;
+        let r = r.unwrap();
+        let got: Vec<(&str, &str, Value)> = r
+            .calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.args.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", "read", json!({"path": "x"})),
+                ("b", "write", json!({"path": "y"}))
+            ],
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_after_a_call_written_as_text_is_kept_and_shown() {
+    let (url, _) = serve(vec![sse(&[
+        json!({"choices": [{"delta": {"content": "Reading it.\n<tool_call>{\"name\": \"read\", "}}]}),
+        json!({"choices": [{"delta": {"content": "\"arguments\": {\"path\": \"a\"}}</tool_call>\nBack soon."}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+    ])])
+    .await;
+    let client = Client::new(profile(Api::Chat, &url)).unwrap();
+    let (r, deltas) = ask(&client, &[Message::user("read a")], &read_tool()).await;
+    let r = r.unwrap();
+    assert_eq!(r.calls.len(), 1);
+    assert_eq!(r.text, "Reading it.\nBack soon.");
+    let shown = joined_text(&deltas);
+    assert!(
+        shown.contains("Back soon.") && !shown.contains("tool_call"),
+        "{shown:?}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_tool_calls_turned_off_is_said_out_loud() {
+    let ok = || sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})]);
+    let (url, seen) = serve(vec![ok(), ok()]).await;
+    let mut p = profile(Api::Chat, &url);
+    p.parallel_tool_calls = false;
+    let client = Client::new(p).unwrap();
+    ask(&client, &[Message::user("hi")], &write_tool()).await.0.unwrap();
+    let mut p = profile(Api::Responses, &url);
+    p.parallel_tool_calls = false;
+    let body = Client::new(p).unwrap().request_body(
+        &Request {
+            system: "",
+            messages: &[Message::user("hi")],
+            tools: &write_tool(),
+            turn_start: 0,
+            max_tokens: None,
+        },
+        &CallOptions::default(),
+    );
+    assert_eq!(seen.lock().unwrap()[0].body["parallel_tool_calls"], false);
+    assert_eq!(body["parallel_tool_calls"], false);
+}
+
+#[tokio::test]
+async fn a_server_that_accepts_and_says_nothing_is_given_up_on() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock); // keep the connection open and never answer
+        }
+    });
+    let mut p = profile(Api::Chat, &url);
+    p.idle_timeout_s = 1;
+    p.retries = 0;
+    let client = Client::new(p).unwrap();
+    let started = std::time::Instant::now();
+    let (r, _) = ask(&client, &[Message::user("hi")], &[]).await;
+    assert!(
+        matches!(&r, Err(ModelError::Unreachable(m)) if m.contains("didn't answer")),
+        "{r:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn header_values_take_keys_from_the_environment_and_debug_hides_them() {
+    let home = std::env::var("HOME").expect("HOME is set when the tests run");
+    let ok = sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})]);
+    let (url, seen) = serve(vec![ok]).await;
+    let mut p = profile(Api::Chat, &url);
+    p.headers.insert("x-key".into(), "Key ${HOME}".into());
+    p.api_key_env = "HOME".into();
+    let client = Client::new(p).unwrap();
+    let debug = format!("{client:?}");
+    assert!(!debug.contains(&home), "{debug}");
+    assert!(debug.contains("(hidden)"), "{debug}");
+    ask(&client, &[Message::user("hi")], &[]).await.0.unwrap();
+    assert!(
+        seen.lock().unwrap()[0]
+            .headers
+            .contains(&format!("x-key: key {}", home.to_lowercase()))
+    );
+
+    let mut p = profile(Api::Chat, &url);
+    p.headers
+        .insert("x-key".into(), "${BETTY_TEST_SURELY_NOT_SET_9F3A}".into());
+    let e = Client::new(p).unwrap_err().to_string();
+    assert!(e.contains("BETTY_TEST_SURELY_NOT_SET_9F3A"), "{e}");
+}

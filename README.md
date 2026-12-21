@@ -36,9 +36,30 @@ Milestone 3 gives Betty Claude Code's features, written as our own code:
 - **JSON lines both ways**, so an app such as Shannon v2 can drive a session: requests, approvals, answers, plan
   go-aheads and stops in, events out. See `docs/protocol.md`.
 
-What isn't here yet is milestone 4's list (Shannon's tools: checks after each edit for eight languages, goals, the
-notebook, lasting memory, page tools, web search, VMs, a Python session, serial ports, server care) and what comes
-after it.
+Milestone 4 adds Shannon's tools and our own, each offered only where it can work on your machine, so the opening
+prompt stays short:
+
+- **Checks after each edit**: a syntax check for Python, JavaScript, TypeScript, C and C++, Rust, Java, shell and
+  JSON, and page errors for HTML; before finishing, the project's own check (such as `cargo test`) must have passed
+  since the last change. Nothing in the project is run to check it. See `docs/checks.md`.
+- **Goals**: `/goal <what done looks like>` keeps working, turn after turn, until the same model judges the goal met,
+  with a turn limit and a stop when the work goes in circles. The same call made over and over is noticed too.
+- **A notebook** for working notes that survive compaction, and **lasting memory** across sessions, for you and for
+  the project, kept as plain Markdown files you can read and edit. See `docs/memory.md`.
+- **Python** in one interpreter per session that keeps its state, inside the sandbox; **serial ports**, with every
+  byte logged. See `docs/python-and-serial.md`.
+- **The web**: `web_search` through your own SearXNG and `web_get`, a page reader; both ask first. See `docs/web.md`.
+- **Page tools**: `look_at_page`, `read_page`, `click` and `type` on the project's pages and local servers, in a
+  headless Chromium that may not reach other computers. See `docs/pages.md`.
+- **Throwaway VMs**: Ubuntu under QEMU, with no network until you allow it, snapshots and screenshots, for installs
+  and anything risky. See `docs/vms.md`.
+- **Server care**: a profile can say how to start and stop its model server; Betty starts it when asked, restarts it
+  if it crashes, and holds requests while it comes back. See "Looking after the server" in `docs/models.md`.
+
+Milestone 4 also came with a code review of the whole codebase for quality, integrity and correctness; the fixes
+(a much stricter sandbox among them) are described in the pages above and in `docs/decisions/`.
+
+Next is Shannon v2 on Tauri (milestone 5), then subagents across machines and `betty bench` (milestone 6).
 
 ## Using it
 
@@ -64,10 +85,14 @@ Between requests you can type commands:
 | `/effort [level]` | Show the model's effort levels, or change the level. |
 | `/todos`, `/tools`, `/skills`, `/jobs` | Show the todo list, the tools, the skills found, the background commands. |
 | `/context`, `/sandbox`, `/session` | How full the context is, what the sandbox allows, where the session is saved. |
+| `/goal [text\|off]` | Work until the goal is met, judged after each turn (at most 10 turns); show or clear it. |
+| `/notebook` | Show the model's working notes for this session. |
+| `/server [start\|stop\|status]` | Look after the model server, for a profile with a `[server]` table. |
 | `/quit` | End the session. |
 
 Put `@path/to/picture.png` in a request to attach a picture. Press Ctrl-C to stop a turn; press it again while it is
-stopping to quit.
+stopping to end the session (background commands, the browser and VMs are stopped first); a third press leaves at
+once.
 
 To check how well a server keeps to its API, and whether the sandbox works on your machine:
 

@@ -26,6 +26,8 @@
 //! - [`text_calls`]: tool calls that a model wrote into its text because the server didn't pick them out, and
 //!   thinking written inline between `<think>` tags.
 //! - [`conformance`]: the checks.
+//! - [`server`]: server care, for profiles with a `[server]` table: starting and stopping the model server,
+//!   restarting it after a crash, and holding requests while it comes back.
 
 pub mod chat;
 pub mod client;
@@ -34,6 +36,7 @@ pub mod messages;
 pub mod pictures;
 pub mod profile;
 pub mod responses;
+pub mod server;
 pub mod sse;
 pub mod text_calls;
 
@@ -42,3 +45,4 @@ mod progress;
 
 pub use client::{CallOptions, Client, ToolChoice};
 pub use profile::{Api, Profile, ProfileError, ToolCallMode};
+pub use server::{Notify, ServerConfig, ServerKeeper, ServerStatus};

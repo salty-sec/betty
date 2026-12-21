@@ -114,11 +114,13 @@ impl ToolCall {
     }
 
     /// The arguments as they go back to a server: the model's own text, except when it isn't valid JSON (a call cut
-    /// off by the reply limit), when it is `{}`. Servers that turn the conversation into a prompt with a chat
-    /// template parse every call's arguments, and llama.cpp's server refuses the whole request (HTTP 500) when one
-    /// doesn't parse. The tool's result already tells the model what happened to the call.
+    /// off by the reply limit) or is empty (a call with no arguments), when it is `{}`. Servers that turn the
+    /// conversation into a prompt with a chat template parse every call's arguments, and llama.cpp's server refuses
+    /// the whole request (HTTP 500) when one doesn't parse, an empty string included. The tool's result already tells
+    /// the model what happened to the call.
     pub fn args_to_send(&self) -> String {
-        if self.args_broken() {
+        let empty = self.raw.as_deref().is_some_and(|r| r.trim().is_empty());
+        if self.args_broken() || empty {
             "{}".to_string()
         } else {
             self.args_text()
@@ -135,6 +137,9 @@ pub enum Origin {
     Hook,
     /// The summary that replaced the conversation when it was compacted.
     Summary,
+    /// A question put to the model to the side of the conversation (whether a goal has been met, say). It is sent
+    /// once and never kept in the conversation.
+    Aside,
 }
 
 /// One entry in the conversation.
@@ -248,23 +253,107 @@ impl Message {
         }
     }
 
-    /// Roughly how many characters this message adds to a request. Used to guess the prompt's size between calls.
+    /// Roughly how many characters this message adds to a request, its thinking included. Used to guess the
+    /// prompt's size between calls.
     pub fn approx_chars(&self) -> usize {
+        self.approx_chars_sent(true)
+    }
+
+    /// Roughly how many characters this message adds to a request, in characters rather than bytes (so text in
+    /// scripts that need several bytes a character isn't counted several times over). `with_thinking` says whether
+    /// the reply's thinking is sent: it is only sent back within the turn that wrote it.
+    pub fn approx_chars_sent(&self, with_thinking: bool) -> usize {
+        let chars = |s: &str| s.chars().count();
         match self {
-            Message::User { .. } => self.user_text().len() + self.images().len() * IMAGE_CHARS,
+            Message::User { .. } => chars(&self.user_text()) + self.images().len() * IMAGE_CHARS,
             Message::Assistant {
                 text, thinking, calls, ..
             } => {
-                text.len()
-                    + thinking.len()
+                let thinking = if with_thinking { chars(thinking) } else { 0 };
+                chars(text)
+                    + thinking
                     + calls
                         .iter()
-                        .map(|c| c.name.len() + c.args_to_send().len())
+                        .map(|c| chars(&c.name) + chars(&c.args_to_send()))
                         .sum::<usize>()
             }
-            Message::Tool { output, images, .. } => output.len() + images.len() * IMAGE_CHARS,
+            Message::Tool { output, images, .. } => chars(output) + images.len() * IMAGE_CHARS,
         }
     }
+}
+
+/// What [`close_open_calls`] changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Repaired {
+    /// Tool calls that had no result and were given one saying they never finished.
+    pub added: usize,
+    /// Tool results that answered no call of the reply before them (or answered one a second time), left out.
+    pub dropped: usize,
+}
+
+impl Repaired {
+    pub fn changed(&self) -> bool {
+        self.added + self.dropped > 0
+    }
+}
+
+/// What a tool call is answered with when the conversation stopped before its result was written: Betty was closed
+/// or killed while the call ran, say, and the conversation is being carried on from its log.
+pub const ENDED_BEFORE_RESULT: &str = "[the session ended before this finished]";
+
+/// Put a conversation back into the shape every model server insists on: each tool call has exactly one result,
+/// straight after the reply that made it, in the order the calls were made. A conversation read back from a log can
+/// break this when the session stopped between a reply and its results (the last results never written), or when a
+/// line of the log couldn't be read. Missing results are added as errors saying the call never finished; results
+/// that answer nothing are left out. A conversation already in shape is left exactly as it is.
+pub fn close_open_calls(messages: &mut Vec<Message>) -> Repaired {
+    let mut repaired = Repaired::default();
+    let mut out = Vec::with_capacity(messages.len());
+    // The calls of the latest reply, and the results that answered them so far.
+    let mut open: Vec<ToolCall> = Vec::new();
+    let mut answers: Vec<Message> = Vec::new();
+
+    fn close(open: &mut Vec<ToolCall>, answers: &mut Vec<Message>, out: &mut Vec<Message>, repaired: &mut Repaired) {
+        for call in open.drain(..) {
+            let found = answers
+                .iter()
+                .position(|m| matches!(m, Message::Tool { call_id, .. } if *call_id == call.id));
+            match found {
+                Some(i) => out.push(answers.remove(i)),
+                None => {
+                    repaired.added += 1;
+                    out.push(Message::tool(call.id, call.name, ENDED_BEFORE_RESULT, true));
+                }
+            }
+        }
+        answers.clear();
+    }
+
+    for m in messages.drain(..) {
+        match &m {
+            Message::Tool { call_id, .. } => {
+                let asked = open.iter().any(|c| c.id == *call_id);
+                let answered = answers
+                    .iter()
+                    .any(|a| matches!(a, Message::Tool { call_id: id, .. } if id == call_id));
+                if asked && !answered {
+                    answers.push(m);
+                } else {
+                    repaired.dropped += 1;
+                }
+            }
+            _ => {
+                close(&mut open, &mut answers, &mut out, &mut repaired);
+                if let Message::Assistant { calls, .. } = &m {
+                    open = calls.clone();
+                }
+                out.push(m);
+            }
+        }
+    }
+    close(&mut open, &mut answers, &mut out, &mut repaired);
+    *messages = out;
+    repaired
 }
 
 #[cfg(test)]
@@ -298,5 +387,88 @@ mod tests {
     fn empty_arguments_mean_no_arguments() {
         let call = ToolCall::from_raw("1", "list", "");
         assert_eq!(call.args, serde_json::json!({}));
+    }
+
+    #[test]
+    fn empty_arguments_go_back_as_an_empty_object() {
+        assert_eq!(ToolCall::from_raw("1", "list", "").args_to_send(), "{}");
+        assert_eq!(ToolCall::from_raw("1", "list", "  \n").args_to_send(), "{}");
+    }
+
+    #[test]
+    fn sizes_are_counted_in_characters_and_old_thinking_can_be_left_out() {
+        let user = Message::user("é".repeat(100));
+        assert_eq!(user.approx_chars(), 100);
+        let reply = Message::Assistant {
+            text: "ok".into(),
+            thinking: "hmm".into(),
+            calls: vec![],
+            server_state: None,
+        };
+        assert_eq!(reply.approx_chars_sent(true), 5);
+        assert_eq!(reply.approx_chars_sent(false), 2);
+    }
+
+    fn reply_with(ids: &[&str]) -> Message {
+        Message::Assistant {
+            text: String::new(),
+            thinking: String::new(),
+            calls: ids
+                .iter()
+                .map(|id| ToolCall::new(*id, "read", serde_json::json!({})))
+                .collect(),
+            server_state: None,
+        }
+    }
+
+    #[test]
+    fn a_conversation_in_shape_is_left_alone() {
+        let mut messages = vec![
+            Message::user("go"),
+            reply_with(&["a", "b"]),
+            Message::tool("a", "read", "1", false),
+            Message::tool("b", "read", "2", false),
+            Message::user("again"),
+        ];
+        let before = messages.clone();
+        assert!(!close_open_calls(&mut messages).changed());
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn calls_left_without_a_result_get_one() {
+        // Cut after the reply: no results were written at all.
+        let mut messages = vec![Message::user("go"), reply_with(&["a", "b"])];
+        let r = close_open_calls(&mut messages);
+        assert_eq!(r, Repaired { added: 2, dropped: 0 });
+        assert_eq!(messages.len(), 4);
+        assert!(
+            matches!(&messages[2], Message::Tool { call_id, output, is_error: true, .. } if call_id == "a" && output == ENDED_BEFORE_RESULT)
+        );
+        assert!(matches!(&messages[3], Message::Tool { call_id, .. } if call_id == "b"));
+
+        // Cut between two results, with the person's next request after it.
+        let mut messages = vec![
+            Message::user("go"),
+            reply_with(&["a", "b"]),
+            Message::tool("a", "read", "1", false),
+            Message::user("carry on"),
+        ];
+        assert_eq!(close_open_calls(&mut messages).added, 1);
+        assert!(matches!(&messages[3], Message::Tool { call_id, .. } if call_id == "b"));
+        assert!(messages[4].is_request());
+    }
+
+    #[test]
+    fn results_that_answer_nothing_are_left_out() {
+        let mut messages = vec![
+            Message::user("go"),
+            reply_with(&["a"]),
+            Message::tool("a", "read", "1", false),
+            Message::tool("a", "read", "again", false),
+            Message::tool("zzz", "read", "stray", false),
+        ];
+        assert_eq!(close_open_calls(&mut messages), Repaired { added: 0, dropped: 2 });
+        assert_eq!(messages.len(), 3);
     }
 }

@@ -90,6 +90,9 @@ pub enum ToolKind {
     Talk,
     /// Anything else that changes something (a tool from an MCP server, say).
     Other,
+    /// Works only inside a throwaway machine, cut off from the person's own system and network (a VM). Like a
+    /// sandboxed command, it runs without asking; plan mode allows it, since it changes nothing of the person's.
+    Isolated,
 }
 
 /// A tool the model can call.
@@ -160,6 +163,13 @@ pub enum Decision {
 /// don't settle on to the person.
 pub trait Approver: Send + Sync {
     fn decide<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, Decision>;
+
+    /// A refusal that holds for any call, including the ones that only look and so never wait for
+    /// [`decide`](Approver::decide): a person's deny rule (`read(.env)`), say. The loop asks this for every call,
+    /// before it runs, and the model is told the reason. Quick and without asking anyone; None by default.
+    fn refuses(&self, _call: &ToolCall) -> Option<String> {
+        None
+    }
 }
 
 /// Yes to everything. For tests, and for when the user has chosen full access.

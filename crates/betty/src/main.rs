@@ -6,10 +6,12 @@
 //! - `betty sandbox` checks the sandbox and says what it allows, or runs a command inside it.
 //! - `betty check` runs the conformance checks against a server and says which pass (see docs/models.md).
 //! - `betty profiles` lists the model profiles Betty can find.
+//! - `betty server start|stop|status` looks after a profile's model server.
 //! - `betty script FILE` runs the loop against a scripted model and scripted tools, so you can watch a whole turn
 //!   (streaming text, tool calls, approvals, results, the per-call costs) without a model server.
 //! - `betty prompt` prints the system prompt Betty would send from a folder, with its rough size in tokens.
 
+mod abilities;
 mod approve;
 mod front;
 mod models;
@@ -99,6 +101,14 @@ enum Command {
     },
     /// List the model profiles Betty can find, and where it looks for them.
     Profiles,
+    /// Look after a profile's model server (its `[server]` table): start it and leave it running, stop it, or say
+    /// how it is.
+    Server {
+        /// start, stop or status.
+        action: String,
+        #[command(flatten)]
+        model: models::ModelArgs,
+    },
     /// Run one turn of the agent loop against a scripted model, from a script file (see docs/scripts.md).
     Script {
         /// The script file.
@@ -139,8 +149,17 @@ fn main() -> ExitCode {
     // The sandbox helper runs before anything else, and before any threads start: making a namespace of its own
     // only works in a process with a single thread. It is how Betty runs a command inside the sandbox, not a
     // command for people, so it isn't in --help.
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("sandbox-exec") {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw.get(1).is_some_and(|a| a == "sandbox-exec") {
+        // Paths that aren't valid UTF-8 can't be handed on faithfully, so they are refused rather than mangled.
+        let Some(args) = raw
+            .into_iter()
+            .map(|a| a.into_string().ok())
+            .collect::<Option<Vec<String>>>()
+        else {
+            eprintln!("betty sandbox-exec: an argument isn't valid UTF-8");
+            return ExitCode::from(126);
+        };
         return ExitCode::from(betty_tools::sandbox::helper_main(&args[2..]).clamp(0, 255) as u8);
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -194,6 +213,7 @@ async fn run(cli: Cli) -> ExitCode {
             json,
         } => models::check(model, only, long_tokens, json).await,
         Command::Profiles => models::profiles(),
+        Command::Server { action, model } => models::server(&action, model).await,
         Command::Prompt { prompt_dir, cwd } => {
             let cwd = cwd.unwrap_or_else(current_dir);
             let prompt = assemble(&PromptSources {

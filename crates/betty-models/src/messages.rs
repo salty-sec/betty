@@ -19,14 +19,14 @@
 //! own template, so the spacing it caches is its own and stays the same from one request to the next.
 
 use crate::{
-    chat::{check_error, clip, error_text},
+    chat::{check_error, clip, error_text, stop_of},
     client::{CallOptions, ToolChoice},
     collect::Collector,
     pictures,
     profile::{Profile, merge},
     sse::SseEvent,
 };
-use betty_core::{Message, ModelError, Request, Stop};
+use betty_core::{Message, ModelError, Request};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -98,7 +98,46 @@ pub fn body(profile: &Profile, req: &Request<'_>, opts: &CallOptions, stream: bo
         merge(&mut body, effort);
     }
     merge(&mut body, &opts.extra);
+    fit_thinking(&mut body);
     Value::Object(body)
+}
+
+/// The smallest thinking budget Anthropic's API takes.
+const MIN_THINKING_BUDGET: u64 = 1024;
+
+/// Make a thinking budget (from an effort level or the profile's body) fit the request, because Anthropic's API
+/// refuses the whole request otherwise. The budget must be at least 1,024 tokens and less than `max_tokens`, and the
+/// loop shrinks `max_tokens` to the room left in the context (and `betty check` asks for tiny replies), so the
+/// budget is lowered to `max_tokens - 1`, or thinking is left out of this call when there isn't room for the
+/// smallest budget. Thinking is also left out when the request makes the model call a tool, which the API refuses
+/// with thinking on.
+fn fit_thinking(body: &mut Map<String, Value>) {
+    let enabled = body
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "enabled");
+    if !enabled {
+        return;
+    }
+    let forced = body
+        .get("tool_choice")
+        .and_then(|c| c.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "any" || t == "tool");
+    let max = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
+    if forced || max <= MIN_THINKING_BUDGET {
+        body.remove("thinking");
+        return;
+    }
+    if let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut)
+        && thinking
+            .get("budget_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|b| b >= max)
+    {
+        thinking.insert("budget_tokens".into(), json!(max - 1));
+    }
 }
 
 /// An Anthropic picture block.
@@ -373,15 +412,6 @@ pub(crate) fn whole(v: &Value, col: &mut Collector<'_>) -> Result<(), ModelError
     Ok(())
 }
 
-fn stop_of(reason: &str) -> Stop {
-    match reason {
-        "end_turn" | "stop_sequence" => Stop::End,
-        "tool_use" => Stop::ToolUse,
-        "max_tokens" | "model_context_window_exceeded" => Stop::Length,
-        _ => Stop::Other,
-    }
-}
-
 /// Anthropic counts the prompt in three parts: read fresh, read from cache, and written to cache. Betty's prompt size
 /// is all three; its cached count is the part read from cache.
 fn usage(u: &Value, col: &mut Collector<'_>) {
@@ -457,5 +487,49 @@ mod tests {
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["max_tokens"], 50);
+    }
+
+    #[test]
+    fn a_thinking_budget_is_fitted_to_the_reply_limit() {
+        let history = [Message::user("hi")];
+        let tools = [ToolSpec {
+            name: "read".into(),
+            description: "Read.".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let mut profile = Profile::builtin("anthropic").unwrap();
+        profile.effort_level = "high".into(); // a budget of 16,000 tokens
+        let req = |max| Request {
+            system: "",
+            messages: &history,
+            tools: &tools,
+            turn_start: 0,
+            max_tokens: Some(max),
+        };
+        let opts = CallOptions::default();
+        // Room for the whole budget: unchanged.
+        let b = body(&profile, &req(32_000), &opts, false);
+        assert_eq!(b["thinking"]["budget_tokens"], 16_000);
+        // Less room than the budget: the budget shrinks to just under the limit.
+        let b = body(&profile, &req(5_000), &opts, false);
+        assert_eq!(b["thinking"]["budget_tokens"], 4_999);
+        assert_eq!(b["thinking"]["type"], "enabled");
+        // No room for the smallest budget (as in `betty check`'s 16-token reply): no thinking for this call.
+        let b = body(&profile, &req(1_024), &opts, false);
+        assert!(b.get("thinking").is_none());
+        let b = body(&profile, &req(16), &opts, false);
+        assert!(b.get("thinking").is_none());
+        // Making the model call a tool can't go with thinking.
+        let forced = CallOptions {
+            tool_choice: ToolChoice::Required,
+            ..CallOptions::default()
+        };
+        let b = body(&profile, &req(32_000), &forced, false);
+        assert_eq!(b["tool_choice"]["type"], "any");
+        assert!(b.get("thinking").is_none());
+        // Thinking turned off is left as it is.
+        profile.effort_level = "low".into();
+        let b = body(&profile, &req(16), &opts, false);
+        assert_eq!(b["thinking"]["type"], "disabled");
     }
 }

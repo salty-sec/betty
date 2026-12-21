@@ -43,6 +43,79 @@ pub trait Hooks: Send + Sync {
     fn on_compact<'a>(&'a self, _summary: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
+
+    /// Text that must outlast compaction word for word (the model's notebook, say). It is added to the summary
+    /// that replaces the conversation, after the summary itself.
+    fn keep_through_compaction<'a>(&'a self) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+}
+
+/// Several hooks, asked in order. Before a call, the first to block wins; after a call, every note is kept; when
+/// the model finishes, the first that sends it back to work wins; text kept through compaction is joined.
+#[derive(Default)]
+pub struct HookList(pub Vec<std::sync::Arc<dyn Hooks>>);
+
+impl HookList {
+    pub fn push(&mut self, hooks: std::sync::Arc<dyn Hooks>) {
+        self.0.push(hooks);
+    }
+}
+
+impl Hooks for HookList {
+    fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, HookVerdict> {
+        Box::pin(async move {
+            for h in &self.0 {
+                if let HookVerdict::Block(why) = h.before_tool(call).await {
+                    return HookVerdict::Block(why);
+                }
+            }
+            HookVerdict::Continue
+        })
+    }
+
+    fn after_tool<'a>(&'a self, call: &'a ToolCall, output: &'a ToolOutput) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let mut notes = Vec::new();
+            for h in &self.0 {
+                if let Some(n) = h.after_tool(call, output).await.filter(|n| !n.trim().is_empty()) {
+                    notes.push(n.trim().to_string());
+                }
+            }
+            (!notes.is_empty()).then(|| notes.join("\n\n"))
+        })
+    }
+
+    fn on_finish<'a>(&'a self, final_text: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            for h in &self.0 {
+                if let Some(m) = h.on_finish(final_text).await {
+                    return Some(m);
+                }
+            }
+            None
+        })
+    }
+
+    fn on_compact<'a>(&'a self, summary: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for h in &self.0 {
+                h.on_compact(summary).await;
+            }
+        })
+    }
+
+    fn keep_through_compaction<'a>(&'a self) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let mut kept = Vec::new();
+            for h in &self.0 {
+                if let Some(k) = h.keep_through_compaction().await.filter(|k| !k.trim().is_empty()) {
+                    kept.push(k.trim().to_string());
+                }
+            }
+            (!kept.is_empty()).then(|| kept.join("\n\n"))
+        })
+    }
 }
 
 /// No hooks.

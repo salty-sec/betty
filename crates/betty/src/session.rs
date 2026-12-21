@@ -2,19 +2,21 @@
 //! and the commands a person types between requests (`/mode`, `/compact`, `/rewind` and the rest).
 
 use crate::{
+    abilities::{Abilities, Options as AbilityOptions},
     current_dir,
     front::{Incoming, Input, JsonPrompts, NoReviewer, TerminalPrompts, YesToAll},
     models::ModelArgs,
     show,
 };
-use base64::Engine;
 use betty_core::{
-    Agent, Cancel, EndReason, Event, Image, Limits, NoOneToAsk, Part, Questioner, SessionLog, Sink, Tool, ToolCtx,
+    Agent, Cancel, EndReason, Event, HookList, Hooks, Image, Limits, NoOneToAsk, Part, Questioner, SessionLog, Sink,
+    Tool, ToolCall, ToolCtx,
     prompt::{PromptSources, assemble},
     session::load,
     time::utc_now,
 };
-use betty_mcp::{ServerConfig, connect_all};
+use betty_mcp::{McpClient, ServerConfig, connect_all};
+use betty_models::Client;
 use betty_tools::{
     Toolbox, ToolboxOptions,
     hooks::CommandHooks,
@@ -26,13 +28,18 @@ use betty_tools::{
     toolbox,
 };
 use serde_json::Value;
+use std::io::Write as _;
 use std::{
     collections::BTreeMap,
     io::IsTerminal,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
+use tokio::sync::Notify;
 
 pub struct AskArgs {
     pub model: ModelArgs,
@@ -106,11 +113,36 @@ fn find_session(which: &str, dir: Option<&Path>, cwd: &Path) -> Result<PathBuf, 
 struct Session {
     agent: Agent,
     tools: Option<Toolbox>,
+    abilities: Option<Abilities>,
+    mcp_clients: Vec<Arc<McpClient>>,
+    client: Arc<Client>,
     sink: Arc<dyn Sink>,
     jsonl: bool,
     context: u64,
     log_path: Option<PathBuf>,
     mcp_tools: Vec<String>,
+    /// The goal being worked towards, set with `/goal` (see [`work_towards_goal`]).
+    goal: Option<String>,
+    /// Set when the person asked to quit (a second Ctrl-C, or SIGTERM or SIGHUP): the session ends cleanly.
+    quit: Arc<Quit>,
+}
+
+/// The request to end the session, from a signal.
+#[derive(Default)]
+struct Quit {
+    asked: AtomicBool,
+    notify: Notify,
+}
+
+impl Quit {
+    fn ask(&self) {
+        self.asked.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        self.notify.notify_one();
+    }
+    fn asked(&self) -> bool {
+        self.asked.load(Ordering::SeqCst)
+    }
 }
 
 impl Session {
@@ -121,7 +153,8 @@ impl Session {
                 message: text.to_string(),
             });
         } else {
-            eprintln!("{text}");
+            // A closed terminal (after SIGHUP) mustn't stop the cleanup with a panic, so write errors are ignored.
+            let _ = writeln!(std::io::stderr(), "{text}");
         }
     }
 }
@@ -134,23 +167,58 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let context = client.profile().context;
-    let max_reply = client.profile().max_reply;
-    let cwd = current_dir();
-    let (date, stamp) = utc_now();
-    let system = assemble(&PromptSources {
-        folder: args.prompt_dir.clone(),
-        cwd: cwd.clone(),
-        date,
-    });
     let sink: Arc<dyn Sink> = if args.jsonl {
         Arc::new(show::JsonLines)
     } else {
         Arc::new(show::Terminal::default())
     };
+    let notice_sink = sink.clone();
+    let client = Arc::new(client.with_notices(Arc::new(move |message: String| {
+        notice_sink.emit(Event::Notice { message })
+    })));
+    let context = client.profile().context;
+    let max_reply = client.profile().max_reply;
+    let cwd = current_dir();
+    let (date, stamp) = utc_now();
+    let mut system = assemble(&PromptSources {
+        folder: args.prompt_dir.clone(),
+        cwd: cwd.clone(),
+        date,
+    });
     let loaded = settings::load(&cwd);
     let mut notices = loaded.notices.clone();
     let s = &loaded.settings;
+    // The model server's key is Betty's, not the commands': keep it out of their environment.
+    betty_tools::sandbox::hide_variables(&[client.profile().api_key_env.clone()]);
+    if let Some(why) = client.profile().server_blocked() {
+        notices.push(why);
+    }
+    if let Some(keeper) = client.server()
+        && let Err(e) = keeper.start_if_auto().await
+    {
+        notices.push(format!("The model server couldn't be started: {e}"));
+    }
+
+    // Where this session is saved: the log being carried on, or a new one named by the time. Worked out before the
+    // tools, because the notebook is kept beside it.
+    let log_dir = args.log_dir.clone().or_else(sessions_dir);
+    let resume_path = match &args.resume {
+        Some(which) => match find_session(which, log_dir.as_deref(), &cwd) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("betty: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let planned_log = if args.no_log {
+        None
+    } else {
+        resume_path
+            .clone()
+            .or_else(|| log_dir.as_ref().map(|d| d.join(format!("{stamp}.jsonl"))))
+    };
 
     let input = Input::start(args.jsonl);
     let tty = std::io::stdin().is_terminal();
@@ -199,6 +267,8 @@ pub async fn ask(args: AskArgs) -> ExitCode {
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     let mut kit = None;
     let mut mcp_tools = Vec::new();
+    let mut mcp_clients = Vec::new();
+    let mut abilities: Option<Abilities> = None;
     if !args.no_tools {
         let mut policy = SandboxPolicy::for_project(&cwd);
         for w in s.writable() {
@@ -220,6 +290,22 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         notices.extend(k.problems.iter().cloned());
         k.mode.set_sink(sink.clone());
         tools.extend(k.tools.iter().cloned());
+
+        let a = Abilities::build(AbilityOptions {
+            project: &cwd,
+            settings: s,
+            trusted: loaded.project_trusted,
+            sandbox: k.sandbox.clone(),
+            notebook_file: planned_log.as_ref().map(|p| p.with_extension("notebook.md")),
+            sink: sink.clone(),
+        });
+        notices.extend(a.notices.iter().cloned());
+        tools.extend(a.tools.iter().cloned());
+        if let Some(opening) = &a.opening {
+            system.push_str("\n\n");
+            system.push_str(opening);
+        }
+        abilities = Some(a);
 
         let servers: BTreeMap<String, ServerConfig> = s
             .mcp
@@ -244,6 +330,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             notices.extend(connected.notices);
             mcp_tools = connected.tools.iter().map(|t| t.spec().name).collect();
             tools.extend(connected.tools);
+            mcp_clients = connected.clients;
         }
         let mut rules_notices = Vec::new();
         let rules = s.rules(&mut rules_notices);
@@ -255,7 +342,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             Status::Ready { how } => format!("sandbox: {how}"),
             Status::Off => "sandbox: off (commands run with your own access)".into(),
             Status::Unavailable { why } => {
-                format!("sandbox: it couldn't start, so every command will ask before it runs outside it. Why: {why}")
+                format!("sandbox: it doesn't fully work here, so every command will ask before it runs. Why: {why}")
             }
             Status::Unchecked => "sandbox: not checked".into(),
         });
@@ -267,7 +354,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         Some(x) => Some(x.min(0.99)),
         None => Some(default),
     };
-    let mut agent = Agent::new(Arc::new(client), system)
+    let mut agent = Agent::new(client.clone(), system)
         .with_tools(tools)
         .with_ctx(ToolCtx {
             cwd: cwd.clone(),
@@ -286,18 +373,23 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             agent = agent.with_approver(Arc::new(policy));
             let hooks = CommandHooks::new(s.hooks.clone(), cwd.clone(), stamp.clone(), sink.clone());
             notices.extend(hooks.problems());
-            agent = agent.with_hooks(Arc::new(hooks));
+            // The person's own hooks first, then the checks and the notebook.
+            let mut list = HookList::default();
+            list.push(Arc::new(hooks));
+            for h in abilities.iter().flat_map(|a| a.hooks.iter()) {
+                list.push(h.clone() as Arc<dyn Hooks>);
+            }
+            agent = agent.with_hooks(Arc::new(list));
             Some(k)
         }
         None => None,
     };
 
     // The session log: where the conversation is kept, so it can be carried on later.
-    let log_dir = args.log_dir.clone().or_else(sessions_dir);
     let mut log_path = None;
-    if let Some(which) = &args.resume {
-        match find_session(which, log_dir.as_deref(), &cwd) {
-            Ok(path) => match load(&path) {
+    if let Some(path) = resume_path {
+        {
+            match load(&path) {
                 Ok(saved) => {
                     let n = saved.messages.len();
                     agent.restore(saved.messages);
@@ -319,10 +411,6 @@ pub async fn ask(args: AskArgs) -> ExitCode {
                     eprintln!("betty: couldn't read {}: {e}", path.display());
                     return ExitCode::from(2);
                 }
-            },
-            Err(e) => {
-                eprintln!("betty: {e}");
-                return ExitCode::from(2);
             }
         }
     } else if !args.no_log
@@ -343,26 +431,74 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         agent = agent.with_session_id(stamp.clone());
     }
 
-    // Ctrl-C stops the turn that is running; a second Ctrl-C while it is stopping quits.
+    // Ctrl-C stops the turn that is running; a second Ctrl-C while it is stopping ends the session, cleanly, so
+    // background commands, the browser and VMs are stopped; a third leaves at once. SIGTERM and SIGHUP (the
+    // terminal closing) end the session cleanly too.
+    let quit = Arc::new(Quit::default());
     let watched = input.current.clone();
+    let q = quit.clone();
+    let jobs = toolbox.as_ref().map(|k| k.shell.clone());
     tokio::spawn(async move {
+        let presses = AtomicU32::new(0);
         while tokio::signal::ctrl_c().await.is_ok() {
             let cancel = watched.lock().map(|c| c.clone()).unwrap_or_default();
-            if cancel.is_cancelled() {
+            if !cancel.is_cancelled() {
+                cancel.cancel();
+                continue;
+            }
+            if presses.fetch_add(1, Ordering::SeqCst) == 0 {
+                q.ask();
+            } else {
+                if let Some(shell) = &jobs {
+                    shell.jobs.stop_all();
+                }
                 std::process::exit(130);
             }
-            cancel.cancel();
         }
     });
+    #[cfg(unix)]
+    for kind in [
+        tokio::signal::unix::SignalKind::terminate(),
+        tokio::signal::unix::SignalKind::hangup(),
+    ] {
+        if let Ok(mut signal) = tokio::signal::unix::signal(kind) {
+            let watched = input.current.clone();
+            let q = quit.clone();
+            let jobs = toolbox.as_ref().map(|k| k.shell.clone());
+            tokio::spawn(async move {
+                // The first ends the session cleanly; a second, while that cleanup runs, leaves at once.
+                let mut first = true;
+                while signal.recv().await.is_some() {
+                    if first {
+                        first = false;
+                        if let Ok(c) = watched.lock() {
+                            c.cancel();
+                        }
+                        q.ask();
+                    } else {
+                        if let Some(shell) = &jobs {
+                            shell.jobs.stop_all();
+                        }
+                        std::process::exit(143);
+                    }
+                }
+            });
+        }
+    }
 
     let mut session = Session {
         agent,
         tools: toolbox,
+        abilities,
+        mcp_clients,
+        client,
         sink: sink.clone(),
         jsonl: args.jsonl,
         context,
         log_path,
         mcp_tools,
+        goal: None,
+        quit,
     };
     session.agent.announce();
     for n in &notices {
@@ -376,10 +512,27 @@ pub async fn ask(args: AskArgs) -> ExitCode {
     } else {
         conversation(&mut session, &input, tty && !args.jsonl).await
     };
-    if let Some(k) = &session.tools {
-        k.shell.jobs.stop_all();
-    }
+    end_session(&session).await;
     code
+}
+
+/// Stop everything the session started: background commands, the interpreter, the browser, VMs, MCP servers, and
+/// the model server if Betty started it and it isn't to be kept running.
+async fn end_session(session: &Session) {
+    if let Some(k) = &session.tools {
+        k.shell.jobs.stop_all_and_wait().await;
+    }
+    if let Some(a) = &session.abilities {
+        a.shutdown().await;
+    }
+    for c in &session.mcp_clients {
+        c.close().await;
+    }
+    if let Some(keeper) = session.client.server()
+        && let Some(Err(e)) = keeper.shutdown().await
+    {
+        let _ = writeln!(std::io::stderr(), "betty: couldn't stop the model server: {e}");
+    }
 }
 
 fn fresh_cancel(input: &Input) -> Cancel {
@@ -399,9 +552,19 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
         if prompt {
             eprint!("> ");
         }
-        let Some(incoming) = input.next().await else {
+        if session.quit.asked() {
+            break;
+        }
+        let incoming = tokio::select! {
+            i = input.next() => i,
+            _ = session.quit.notify.notified() => None,
+        };
+        let Some(incoming) = incoming else {
             break;
         };
+        // A slash command comes typed as a line, or from an app as a `command`; an app's `request` is always words
+        // for the model, even when it starts with a slash ("/etc/hosts is wrong").
+        let mut may_be_command = true;
         let (text, images) = match incoming {
             Incoming::Text(t) => (t, Vec::new()),
             Incoming::Json(v) => {
@@ -415,6 +578,7 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
                     };
                     (text, Vec::new())
                 } else if kind == "request" {
+                    may_be_command = false;
                     (text, json_images(&v, session.agent.cwd(), &session.sink))
                 } else {
                     session.sink.emit(Event::Error {
@@ -428,7 +592,7 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
         if trimmed.is_empty() && images.is_empty() {
             continue;
         }
-        if trimmed.starts_with('/') && images.is_empty() {
+        if may_be_command && trimmed.starts_with('/') && images.is_empty() {
             match command(session, trimmed, input).await {
                 Flow::Continue => continue,
                 Flow::Quit => break,
@@ -437,7 +601,15 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
         let mut parts = request_parts(trimmed, session.agent.cwd(), &session.sink);
         parts.extend(images.into_iter().map(Part::Image));
         let cancel = fresh_cancel(input);
-        last = exit_code(session.agent.turn_with(parts, &cancel).await);
+        let ended = session.agent.turn_with(parts, &cancel).await;
+        let finished = matches!(ended, Ok(EndReason::Done));
+        last = exit_code(ended);
+        if session.goal.is_some() && finished {
+            let goal_code = work_towards_goal(session, input).await;
+            if goal_code != ExitCode::SUCCESS {
+                last = goal_code;
+            }
+        }
     }
     last
 }
@@ -445,6 +617,104 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
 enum Flow {
     Continue,
     Quit,
+}
+
+/// The most turns a goal gets before Betty stops and hands back to the person.
+const GOAL_ROUNDS: u32 = 10;
+
+/// What the model is asked, on the side, after each turn while a goal is set.
+fn goal_question(goal: &str) -> String {
+    format!(
+        "Judge the work so far against this goal, strictly and from what was actually done and checked, not from \
+         what was planned or said:\n\n{goal}\n\nAnswer with MET or NOT MET on the first line, then one or two \
+         sentences: how you know it is met, or what is still missing."
+    )
+}
+
+/// Read the judge's answer: met or not, and its reason.
+fn read_verdict(answer: &str) -> (bool, String) {
+    let answer = answer.trim();
+    let first = answer.lines().next().unwrap_or("").trim().to_uppercase();
+    let words: Vec<&str> = first
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    // Met only when the first word says so and nothing on the line takes it back ("MET? No", "Met: not yet").
+    let met = matches!(words.first(), Some(&"MET") | Some(&"YES"))
+        && !words.iter().any(|w| matches!(*w, "NOT" | "NO" | "UNMET"));
+    let reason = answer.lines().skip(1).collect::<Vec<_>>().join(" ").trim().to_string();
+    let reason = if reason.is_empty() { answer.to_string() } else { reason };
+    (met, reason)
+}
+
+/// Keep working until the goal is met: after each turn, the same model judges the work against the goal on the
+/// side (the conversation isn't changed by the question), and if it isn't met, the next turn starts with what is
+/// missing. It stops when the goal is met, after [`GOAL_ROUNDS`] turns, when a turn ends any other way than
+/// finishing (stopped, failed, out of steps), or when the work goes in circles (the judge gives the same reason
+/// twice running).
+async fn work_towards_goal(session: &mut Session, input: &Input) -> ExitCode {
+    let mut last = ExitCode::SUCCESS;
+    let mut previous: Option<String> = None;
+    let mut round = 1;
+    while let Some(goal) = session.goal.clone() {
+        if session.quit.asked() {
+            break;
+        }
+        let cancel = fresh_cancel(input);
+        let answer = match session.agent.ask_aside(&goal_question(&goal), 2_000, &cancel).await {
+            Ok(a) => a,
+            Err(_) if cancel.is_cancelled() => {
+                session.say("Stopped while judging the goal. The goal is still set; /goal off clears it.");
+                break;
+            }
+            Err(e) => {
+                session.say(&format!(
+                    "Couldn't judge the goal ({e}); stopping here. The goal is still set."
+                ));
+                break;
+            }
+        };
+        if answer.trim().is_empty() {
+            session.say(
+                "The model gave no judgement of the goal (its reply was empty); stopping here. The goal is still set.",
+            );
+            break;
+        }
+        let (met, reason) = read_verdict(&answer);
+        if met {
+            session.say(&format!("Goal met: {reason}"));
+            session.goal = None;
+            break;
+        }
+        if previous.as_deref() == Some(reason.as_str()) {
+            session.say(&format!(
+                "The goal isn't met, and the work seems to be going in circles (the same thing is missing as last \
+                 time: {reason}). Stopping here; the goal is still set, so a request carries on with it."
+            ));
+            break;
+        }
+        if round >= GOAL_ROUNDS {
+            session.say(&format!(
+                "The goal isn't met after {GOAL_ROUNDS} turns, so Betty stopped to let you look. What's missing: \
+                 {reason}"
+            ));
+            break;
+        }
+        round += 1;
+        session.say(&format!("Goal not met yet (turn {round} of {GOAL_ROUNDS}): {reason}"));
+        let request =
+            format!("The goal isn't met yet. What's missing: {reason}\n\nKeep working towards the goal: {goal}");
+        previous = Some(reason);
+        let cancel = fresh_cancel(input);
+        let ended = session.agent.turn_with(vec![Part::text(request)], &cancel).await;
+        let finished = matches!(ended, Ok(EndReason::Done));
+        last = exit_code(ended);
+        if !finished {
+            session.say("The turn didn't finish, so work on the goal stopped. The goal is still set.");
+            break;
+        }
+    }
+    last
 }
 
 const HELP: &str = "Commands:
@@ -462,6 +732,9 @@ const HELP: &str = "Commands:
   /sandbox            the sandbox's state
   /jobs               commands running in the background
   /session            where this session is saved, and how to carry it on later
+  /goal [text|off]    work until the goal is met, judged after each turn (at most 10 turns); show or clear it
+  /notebook           the model's working notes for this session
+  /server [start|stop|status]  the model server, for a profile with a [server] table
   /quit               end the session
 Pictures: put @path/to/picture.png in a request to attach it.";
 
@@ -499,11 +772,71 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
             let focus = (!rest.is_empty()).then_some(rest);
             match session.agent.compact(&cancel, focus).await {
                 Ok(true) => {}
-                Ok(false) => session.say("Nothing was compacted."),
+                Ok(false) if !cancel.is_cancelled() => session.say("Nothing was compacted."),
+                Ok(false) => {}
                 Err(_) => {}
             }
         }
         "rewind" | "undo" => rewind(session, name, rest),
+        "goal" => match rest {
+            "" => match &session.goal {
+                Some(g) => session.say(&format!("Goal: {g}")),
+                None => session.say("No goal is set. /goal <what done looks like> sets one and starts work on it."),
+            },
+            "off" | "clear" | "none" => {
+                session.goal = None;
+                session.say("The goal is cleared.");
+            }
+            goal => {
+                session.goal = Some(goal.to_string());
+                let request = format!("Work towards this goal until it is met: {goal}");
+                let cancel = fresh_cancel(input);
+                let ended = session.agent.turn_with(vec![Part::text(request)], &cancel).await;
+                if matches!(ended, Ok(EndReason::Done)) {
+                    let _ = work_towards_goal(session, input).await;
+                } else {
+                    session.say("The turn didn't finish, so work on the goal stopped. The goal is still set.");
+                }
+            }
+        },
+        "notebook" => match session.abilities.as_ref().and_then(|a| a.notebook.as_ref()) {
+            Some(nb) => {
+                let text = nb.content();
+                session.say(if text.trim().is_empty() { "The notebook is empty." } else { &text });
+            }
+            None => session.say("There is no notebook in this session."),
+        },
+        "server" => {
+            let Some(keeper) = session.client.server() else {
+                let why = session
+                    .client
+                    .profile()
+                    .server_blocked()
+                    .unwrap_or_else(|| "This profile has no [server] table, so Betty doesn't look after its server.".into());
+                session.say(&why);
+                return Flow::Continue;
+            };
+            match rest {
+                "" | "status" => session.say(&keeper.status().await.to_string()),
+                "start" => {
+                    let cancel = fresh_cancel(input);
+                    let started = tokio::select! {
+                        r = keeper.ensure_running() => Some(r),
+                        _ = cancel.cancelled() => None,
+                    };
+                    match started {
+                        Some(Ok(())) => session.say("The model server is answering."),
+                        Some(Err(e)) => session.say(&format!("The model server couldn't be started: {e}")),
+                        None => session.say("Stopped waiting for the model server."),
+                    }
+                }
+                "stop" => match keeper.stop().await {
+                    Ok(msg) => session.say(&msg),
+                    Err(e) => session.say(&format!("Couldn't stop the model server: {e}")),
+                },
+                _ => session.say("/server status, /server start or /server stop."),
+            }
+        }
         "effort" => {
             let (levels, now) = session.agent.efforts();
             if rest.is_empty() {
@@ -739,25 +1072,7 @@ fn json_images(v: &Value, cwd: &Path, sink: &Arc<dyn Sink>) -> Vec<Image> {
 
 /// The file as a picture, if it is one (by its first bytes).
 fn picture(path: &Path) -> Result<Option<Image>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let media = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF8") {
-        "image/gif"
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        return Ok(None);
-    };
-    if bytes.len() > 5 * 1024 * 1024 {
-        return Err(format!("it is {} MB; the most is 5 MB", bytes.len() / (1024 * 1024)));
-    }
-    Ok(Some(Image {
-        media_type: media.into(),
-        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
-    }))
+    betty_tools::files::picture_from_file(path)
 }
 
 pub fn exit_code(r: Result<EndReason, betty_core::ModelError>) -> ExitCode {
@@ -787,19 +1102,52 @@ pub async fn serve_mcp(no_sandbox: bool) -> ExitCode {
         plan_reviewer: Arc::new(NoReviewer),
         skill_folders: Vec::new(),
     });
-    match k.sandbox.start().await {
+    // Nobody is there to ask, so commands are only served when they run in the sandbox (or the person said
+    // --no-sandbox): an MCP client shows its own approvals, but they don't stand in for Betty's sandbox.
+    let commands_ok = match k.sandbox.start().await {
         Status::Unavailable { why } => {
-            eprintln!("betty mcp: the sandbox couldn't start ({why}); commands run outside it")
+            eprintln!(
+                "betty mcp: the sandbox doesn't fully work here ({why}), so bash isn't served (use --no-sandbox to \
+                 serve it anyway)"
+            );
+            false
         }
-        Status::Ready { how } => eprintln!("betty mcp: sandbox: {how}"),
-        _ => {}
+        Status::Ready { how } => {
+            eprintln!("betty mcp: sandbox: {how}");
+            true
+        }
+        _ => true,
+    };
+    let mut rules_notices = Vec::new();
+    let rules = s.rules(&mut rules_notices);
+    for n in rules_notices {
+        eprintln!("betty mcp: {n}");
     }
     // Questions and plan mode belong to a conversation with a person; an MCP client has its own.
-    let served: Vec<Arc<dyn Tool>> = k
+    let shown: Vec<Arc<dyn Tool>> = k
         .tools
         .iter()
         .filter(|t| !matches!(t.spec().name.as_str(), "ask_user" | "exit_plan_mode"))
+        .filter(|t| commands_ok || !matches!(t.spec().name.as_str(), "bash" | "bash_output" | "bash_stop"))
         .cloned()
+        .collect();
+    // The person's deny rules hold here as everywhere: each served tool checks them before it runs.
+    let policy = Arc::new(Policy::new(
+        k.mode.clone(),
+        rules,
+        &shown,
+        &cwd,
+        Some(k.sandbox.clone()),
+        Arc::new(NoOneToApprove),
+    ));
+    let served: Vec<Arc<dyn Tool>> = shown
+        .into_iter()
+        .map(|t| {
+            Arc::new(DenyGuard {
+                inner: t,
+                policy: policy.clone(),
+            }) as Arc<dyn Tool>
+        })
         .collect();
     let ctx = ToolCtx {
         cwd,
@@ -812,13 +1160,46 @@ pub async fn serve_mcp(no_sandbox: bool) -> ExitCode {
         tokio::io::stdout(),
     )
     .await;
-    k.shell.jobs.stop_all();
+    k.shell.jobs.stop_all_and_wait().await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("betty mcp: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// A served tool that checks the person's deny rules before it runs, for `betty mcp`, where no agent loop asks
+/// the policy.
+struct DenyGuard {
+    inner: Arc<dyn Tool>,
+    policy: Arc<Policy>,
+}
+
+impl Tool for DenyGuard {
+    fn spec(&self) -> betty_core::ToolSpec {
+        self.inner.spec()
+    }
+    fn changes_things(&self) -> bool {
+        self.inner.changes_things()
+    }
+    fn kind(&self) -> betty_core::ToolKind {
+        self.inner.kind()
+    }
+    fn subject(&self, args: &Value) -> Option<String> {
+        self.inner.subject(args)
+    }
+    fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> betty_core::BoxFuture<'a, betty_core::ToolOutput> {
+        Box::pin(async move {
+            let call = ToolCall::new(ctx.call_id.clone(), self.inner.spec().name, args.clone());
+            if let Some(why) = betty_core::Approver::refuses(self.policy.as_ref(), &call) {
+                return betty_core::ToolOutput::err(format!(
+                    "It isn't allowed, so it didn't run. The reason given: {why}"
+                ));
+            }
+            self.inner.call(args, ctx).await
+        })
     }
 }
 
@@ -883,7 +1264,20 @@ pub async fn sandbox(command: Vec<String>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_join;
+    use super::{read_verdict, shell_join};
+
+    #[test]
+    fn a_goal_is_met_only_when_the_judge_says_so_plainly() {
+        assert!(read_verdict("MET\nAll tests pass.").0);
+        assert!(read_verdict("**MET**\nDone.").0);
+        assert!(read_verdict("Yes\nThe page loads.").0);
+        assert!(!read_verdict("NOT MET\nTests fail.").0);
+        assert!(!read_verdict("Met: no, the tests still fail").0);
+        assert!(!read_verdict("MET? No.").0);
+        assert!(!read_verdict("METHODOLOGY is unclear").0);
+        assert!(!read_verdict("Not met yet").0);
+        assert_eq!(read_verdict("NOT MET\nThe build fails.").1, "The build fails.");
+    }
 
     #[test]
     fn words_are_quoted_for_the_shell_only_when_needed() {

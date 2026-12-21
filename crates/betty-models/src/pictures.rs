@@ -60,3 +60,50 @@ pub fn after_tool_results(
     }
     (!parts.is_empty()).then(|| json!({"role": "user", "content": parts}))
 }
+
+/// For chat completions and Responses, which write pictures the same way but name the parts differently: the
+/// content of a user message. Plain text when it has no pictures; the text and each picture as parts when the model
+/// can read them; the text with a note for each picture when it can't.
+pub fn user_content(m: &Message, vision: bool, text: impl Fn(&str) -> Value, part: impl Fn(&Image) -> Value) -> Value {
+    let images = m.images();
+    if images.is_empty() {
+        json!(m.user_text())
+    } else if vision {
+        let mut parts = Vec::new();
+        let words = m.user_text();
+        if !words.is_empty() {
+            parts.push(text(&words));
+        }
+        parts.extend(images.into_iter().map(part));
+        Value::Array(parts)
+    } else {
+        json!(text_with_notes(m))
+    }
+}
+
+/// A tool result's output for chat completions and Responses: as it is when the model can read the pictures (they
+/// follow in a message of their own, see [`flush_tool_run`]) or there are none, and with notes in their place when it
+/// can't.
+pub fn tool_output(output: &str, images: &[Image], vision: bool) -> String {
+    if vision || images.is_empty() {
+        output.to_string()
+    } else {
+        output_with_notes(output, images)
+    }
+}
+
+/// For chat completions and Responses: the end of a run of tool results. When the model can read pictures, the
+/// pictures from the run go into `out` as one user message (see [`after_tool_results`]). The run is emptied either
+/// way.
+pub fn flush_tool_run(
+    vision: bool,
+    run: &mut Vec<&Message>,
+    out: &mut Vec<Value>,
+    text: impl Fn(&str) -> Value,
+    part: impl Fn(&Image) -> Value,
+) {
+    if vision && let Some(m) = after_tool_results(run, text, part) {
+        out.push(m);
+    }
+    run.clear();
+}

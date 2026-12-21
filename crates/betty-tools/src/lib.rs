@@ -12,6 +12,8 @@
 //! - [`permissions`]: the permission modes, the person's rules, and the approver built from them.
 //! - [`talk`]: the todo list, questions for the person, and leaving plan mode.
 //! - [`skills`]: skills in the open Agent Skills format, loaded through the `skill` tool.
+//! - [`python`]: `python`, one interpreter per session that keeps its variables between calls.
+//! - [`serial`]: `serial`, serial ports opened, written and read, with every byte logged.
 //! - [`hooks`]: the person's own commands, run before and after tool calls, when the model finishes, and after
 //!   compaction.
 //! - [`settings`]: the user's and the project's settings files.
@@ -23,9 +25,11 @@ pub mod files;
 pub mod hooks;
 pub mod paths;
 pub mod permissions;
+pub mod python;
 pub mod readonly;
 pub mod sandbox;
 pub mod search;
+pub mod serial;
 pub mod settings;
 pub mod shell;
 pub mod skills;

@@ -1,0 +1,22 @@
+[package]
+name = "betty-memory"
+description = "Betty's notebook (working notes for one conversation, kept through compaction) and memory (lasting notes across sessions, as plain Markdown files)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+betty-core.workspace = true
+# For the argument readers and the user's configuration folder, so both behave exactly like the other tools'.
+betty-tools = { path = "../betty-tools" }
+serde_json.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

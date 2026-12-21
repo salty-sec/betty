@@ -6,19 +6,24 @@
 //! model call fails, or when the turn has used its allowed number of model calls.
 //!
 //! Whatever way a turn ends, the conversation is left in a shape a model server will accept on the next turn: every
-//! tool call has exactly one result.
+//! tool call has exactly one result. That holds for a turn stopped through its [`Cancel`] switch; a turn whose future
+//! is simply dropped stops wherever it was, and can leave a call without its result.
 
 use crate::{
     cancel::Cancel,
     event::{Discard, EndReason, Event, PROTOCOL_VERSION, Sink},
     hooks::{HookVerdict, Hooks, NoHooks},
-    message::{Message, Origin, Part, ToolCall},
+    message::{IMAGE_CHARS, Message, Origin, Part, ToolCall, close_open_calls},
     model::{Delta, Model, ModelError, Request, Stop, ToolSpec},
     prompt::rough_tokens,
     session::SessionLog,
     tool::{Approver, Decision, DenyAll, Tool, ToolCtx, ToolOutput, clip_middle},
 };
-use std::{collections::HashSet, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 /// What a tool call that was stopped partway is answered with.
 pub const NOT_RUN_CANCELLED: &str = "[stopped by the user before this ran]";
@@ -34,12 +39,36 @@ words where the wording matters; the decisions made and why; every file read, ch
 commands that mattered and what they showed, with exact error messages; what is finished; what is left; and the very \
 next step. Leave out nothing needed to carry on, and nothing else.";
 
+/// Added to the compaction request when the conversation had to be shortened to leave room for the summary.
+const COMPACT_SHORTENED: &str = "Some of the conversation above was shortened, or its earliest part left out, so \
+that there is room for the summary; summarise what is there.";
+
+/// Roughly how many tokens the compaction request and the summary's introduction take.
+const COMPACT_ASK_TOKENS: u64 = 600;
+
+/// The least room, in tokens, that compaction leaves for the summary before it shortens the conversation it sends.
+const SUMMARY_FLOOR: u64 = 1_024;
+
 /// What the summary is introduced with when it replaces the conversation.
 const SUMMARY_INTRO: &str = "This conversation continues from an earlier part that was replaced by a summary to make \
 room. The summary:";
 
+/// Added after a summary that ran into the reply limit.
+const SUMMARY_CUT_SHORT: &str = "[This summary reached the length limit and was cut short, so its end may be \
+missing. Check the files and the state of the work before relying on what it says is left to do.]";
+
 /// What an old tool result is cut down to when old output is trimmed.
 const TRIMMED_NOTE: &str = "[older output trimmed to make room]";
+
+/// The shortest a tool's output is clipped to when the context is nearly full, in characters.
+const OUTPUT_FLOOR: usize = 2_000;
+
+/// The longest note a hook may add to a tool's result, in characters.
+const HOOK_NOTE_MAX: usize = 2_000;
+
+/// How many times the conversation may be compacted by itself in one turn. A second compaction can be needed in a
+/// long turn on a small context; more than that means each summary is about as big as what it replaced.
+const MAX_AUTO_COMPACTIONS: u32 = 2;
 
 /// The limits one agent works within.
 #[derive(Clone, Debug)]
@@ -56,7 +85,9 @@ pub struct Limits {
     /// Tokens kept free at the end of the context, because the prompt's size between calls is only an estimate.
     pub reply_margin: u32,
     /// Shorten old tool output, all in one sweep, once the prompt fills this share of the context (0.65 for 65%).
-    /// None: never. Needs `context_tokens`.
+    /// A sweep shortens results, oldest first, until the prompt is 15 points under this share (but no lower than
+    /// 30%), so the next sweep, and the cache break it costs, waits until the conversation has grown again.
+    /// None: never, unless the prompt no longer fits at all and compaction is on. Needs `context_tokens`.
     pub trim_at: Option<f64>,
     /// Old tool results longer than this many characters are cut down to it when output is trimmed.
     pub trim_keep: usize,
@@ -65,6 +96,12 @@ pub struct Limits {
     pub compact_at: Option<f64>,
     /// The most times hooks may send the model back to work in one turn.
     pub max_hook_continues: u32,
+    /// When the model makes the same tool call (same tool, same arguments, word for word) this many times in one
+    /// request, the call still runs but its result says so, suggesting another approach. 0: never.
+    pub repeat_note: u32,
+    /// When the model makes the same tool call this many times in one request, it isn't run again; its result says
+    /// why. 0: never.
+    pub repeat_skip: u32,
 }
 
 impl Default for Limits {
@@ -79,6 +116,8 @@ impl Default for Limits {
             trim_keep: 1_500,
             compact_at: None,
             max_hook_continues: 3,
+            repeat_note: 3,
+            repeat_skip: 5,
         }
     }
 }
@@ -88,6 +127,9 @@ pub struct Agent {
     model: Arc<dyn Model>,
     tools: Vec<Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,
+    /// Names given to more than one tool. Only the first tool of each name is kept; the `ready` event is followed
+    /// by a notice naming these.
+    duplicate_tools: Vec<String>,
     system: String,
     history: Vec<Message>,
     ctx: ToolCtx,
@@ -108,9 +150,33 @@ pub struct Agent {
     recount: bool,
     /// For each of the person's requests in the conversation: where it is, and the turn it started.
     requests: Vec<(usize, u32)>,
+    /// Where the current turn (or, between turns, the last one) began in the conversation. Every request of the turn
+    /// sends it, and so does a compaction or a question to the side, so the server sees the same thinking and
+    /// server state as on the last call and its cached prefix still matches.
+    turn_start: usize,
+    /// The person's request for the current turn, exactly as it came (text and pictures), so a summary made partway
+    /// through the turn carries it word for word however many times the conversation is compacted.
+    open_request: Vec<Part>,
     /// The turn in which compacting by itself last failed. It isn't tried again in that turn, so a model that can't
     /// write a summary doesn't cost an extra call on every step.
     compact_failed: Option<u32>,
+    /// Automatic compactions in the current turn.
+    compactions: u32,
+    /// Whether the notice that compaction won't be tried again this turn has been sent.
+    compact_skip_noticed: bool,
+    /// The last compaction left the prompt still past `compact_at` (the system prompt, the tools and the summary
+    /// alone fill that much), so compacting by itself again would only cost a model call each step. Cleared when
+    /// the conversation is cut back, carried on from elsewhere, or compacted on request.
+    compact_futile: bool,
+    /// The prompt's estimated size after the last trimming sweep. The next sweep waits until the prompt has grown
+    /// well past it, so a conversation that trimming can't bring under `trim_at` isn't trimmed again on every step.
+    trimmed_to: Option<u64>,
+    /// How many times each tool call (by tool and arguments, word for word) has been made in the current turn.
+    repeats: HashMap<(String, String), u32>,
+    /// A carried-on conversation was repaired before a log was attached; the log is told when it is.
+    repaired_unlogged: bool,
+    /// Notices raised before the `ready` event, sent straight after it, so an app always hears `ready` first.
+    early_notices: Vec<String>,
 }
 
 /// What a rewind removed.
@@ -132,6 +198,7 @@ impl Agent {
             model,
             tools: Vec::new(),
             specs: Vec::new(),
+            duplicate_tools: Vec::new(),
             system: system.into(),
             history: Vec::new(),
             ctx: ToolCtx::default(),
@@ -147,15 +214,39 @@ impl Agent {
             sent_len: 0,
             recount: false,
             requests: Vec::new(),
+            turn_start: 0,
+            open_request: Vec::new(),
             compact_failed: None,
+            compactions: 0,
+            compact_skip_noticed: false,
+            compact_futile: false,
+            trimmed_to: None,
+            repeats: HashMap::new(),
+            repaired_unlogged: false,
+            early_notices: Vec::new(),
         }
     }
 
     /// The tools the model can call. Their order is the order the model sees them in, and it stays the same for the
     /// whole session so the server's cached prefix keeps matching.
+    ///
+    /// Two tools with the same name would leave the model unable to choose between them, and the loop and the
+    /// permission rules could each pick a different one, so only the first tool of each name is kept. The names
+    /// left out are reported in a notice after the `ready` event.
     pub fn with_tools(mut self, tools: Vec<Arc<dyn Tool>>) -> Self {
-        self.specs = tools.iter().map(|t| t.spec()).collect();
-        self.tools = tools;
+        let mut names = HashSet::new();
+        self.tools.clear();
+        self.specs.clear();
+        self.duplicate_tools.clear();
+        for tool in tools {
+            let spec = tool.spec();
+            if names.insert(spec.name.clone()) {
+                self.specs.push(spec);
+                self.tools.push(tool);
+            } else if !self.duplicate_tools.contains(&spec.name) {
+                self.duplicate_tools.push(spec.name);
+            }
+        }
         self
     }
 
@@ -187,6 +278,12 @@ impl Agent {
     /// Keep every message and model call in a session log. The log's id becomes the session's id.
     pub fn with_log(mut self, mut log: SessionLog) -> Self {
         log.header(&self.ctx.cwd, self.model.name());
+        if self.repaired_unlogged {
+            // The conversation was carried on from this log and repaired; the log has to say so, or its message
+            // count and the conversation's would differ and a later rewind would cut in the wrong place.
+            log.reset("repaired", &self.history);
+            self.repaired_unlogged = false;
+        }
         self.session = log.id.clone();
         self.log = Some(log);
         self
@@ -242,7 +339,13 @@ impl Agent {
 
     /// Carry on an earlier conversation, for example one read back from a session log. The messages are not logged
     /// again. Each of the person's requests in it counts as one turn.
-    pub fn restore(&mut self, messages: Vec<Message>) {
+    ///
+    /// A conversation that stopped while a tool call ran (Betty closed or killed partway through a turn) has a call
+    /// with no result, which every model server refuses. Each such call is given a result saying the session ended
+    /// before it finished, and a notice says how many. The repair is written to the session log as a `reset`
+    /// record, now if the agent has a log, or when it is given one.
+    pub fn restore(&mut self, mut messages: Vec<Message>) {
+        let repaired = close_open_calls(&mut messages);
         self.history = messages;
         self.requests.clear();
         self.turns = 0;
@@ -252,9 +355,29 @@ impl Agent {
                 self.requests.push((i, self.turns));
             }
         }
+        self.turn_start = self.requests.last().map_or(self.history.len(), |(i, _)| *i);
         self.last_prompt_tokens = 0;
         self.sent_len = 0;
         self.recount = true;
+        self.trimmed_to = None;
+        self.compact_futile = false;
+        if repaired.changed() {
+            if repaired.added > 0 {
+                let calls = if repaired.added == 1 {
+                    "1 tool call".to_string()
+                } else {
+                    format!("{} tool calls", repaired.added)
+                };
+                self.notice(format!(
+                    "The saved session stopped before {calls} finished; the conversation now says so, so it can \
+                     carry on."
+                ));
+            }
+            match &mut self.log {
+                Some(log) => log.reset("repaired", &self.history),
+                None => self.repaired_unlogged = true,
+            }
+        }
     }
 
     /// The person's requests in the conversation, oldest first, as text (pictures counted, not shown). A rewind
@@ -300,6 +423,9 @@ impl Agent {
         }
         self.recount = true;
         self.sent_len = self.sent_len.min(index);
+        self.turn_start = self.turn_start.min(index);
+        self.trimmed_to = None;
+        self.compact_futile = false;
         self.sink.emit(Event::Rewound {
             request: n,
             messages_removed: removed,
@@ -325,7 +451,8 @@ impl Agent {
         Ok(())
     }
 
-    /// Send the `Ready` event, if it hasn't been sent. A turn sends it by itself; call this to send it sooner.
+    /// Send the `Ready` event, if it hasn't been sent. A turn sends it by itself; call this to send it sooner. When
+    /// tools were left out because another tool had the same name, a notice follows naming them.
     pub fn announce(&mut self) {
         if self.announced {
             return;
@@ -339,27 +466,57 @@ impl Agent {
             tools: self.tool_names(),
             opening_tokens: self.opening_tokens(),
         });
+        if !self.duplicate_tools.is_empty() {
+            self.sink.emit(Event::Notice {
+                message: format!(
+                    "More than one tool is named {}; only the first of each name is offered.",
+                    self.duplicate_tools.join(", ")
+                ),
+            });
+        }
+        for message in std::mem::take(&mut self.early_notices) {
+            self.sink.emit(Event::Notice { message });
+        }
+    }
+
+    /// Send a notice, or keep it until the `ready` event has gone out.
+    fn notice(&mut self, message: String) {
+        if self.announced {
+            self.sink.emit(Event::Notice { message });
+        } else {
+            self.early_notices.push(message);
+        }
     }
 
     /// One turn: the user's words, then model calls and tool calls until the model answers without a tool.
     ///
     /// Returns how the turn ended. A failed model call is also reported as an `Error` event and returned as the
     /// error, so a caller can tell a broken server from a finished turn.
+    ///
+    /// Stop a turn by throwing its [`Cancel`] switch and letting the future finish, never by dropping the future:
+    /// only a turn that runs to its end gives every tool call a result and writes its `turn_end`.
     pub async fn turn(&mut self, text: impl Into<String>, cancel: &Cancel) -> Result<EndReason, ModelError> {
         self.turn_with(vec![Part::text(text)], cancel).await
     }
 
     /// One turn from a request made of parts: text and pictures.
+    ///
+    /// As with [`Agent::turn`], stop it through `cancel`, not by dropping the future, or the conversation can be
+    /// left with a tool call that has no result.
     pub async fn turn_with(&mut self, content: Vec<Part>, cancel: &Cancel) -> Result<EndReason, ModelError> {
         self.announce();
         self.turns += 1;
+        self.open_request = content.clone();
         let request = Message::user_parts(content);
         self.sink.emit(Event::TurnStart {
             turn: self.turns,
             text: request.user_text(),
         });
         self.requests.push((self.history.len(), self.turns));
-        let mut turn_start = self.history.len();
+        self.turn_start = self.history.len();
+        self.compactions = 0;
+        self.compact_skip_noticed = false;
+        self.repeats.clear();
         self.push(request);
         let mut hook_continues = 0;
 
@@ -368,14 +525,12 @@ impl Agent {
                 return Ok(self.end(step - 1, EndReason::Cancelled));
             }
 
-            // Make room first if the conversation has grown past the limits: trim old output, then compact.
-            match self.make_room(cancel).await {
-                Ok(true) => turn_start = 0,
-                Ok(false) => {}
-                Err(_) if cancel.is_cancelled() => return Ok(self.end(step - 1, EndReason::Cancelled)),
-                // A failed compaction is reported as an error event; the turn carries on and the model call that
-                // follows says whether there is still room.
-                Err(_) => {}
+            // Make room first if the conversation has grown past the limits: trim old output, then compact. A
+            // failed compaction is reported as an error event; the turn carries on and the model call that follows
+            // says whether there is still room.
+            let _ = self.make_room(cancel).await;
+            if cancel.is_cancelled() {
+                return Ok(self.end(step - 1, EndReason::Cancelled));
             }
 
             let max_tokens = self.reply_room();
@@ -390,7 +545,7 @@ impl Agent {
                 system: &self.system,
                 messages: &self.history,
                 tools: &self.specs,
-                turn_start,
+                turn_start: self.turn_start,
                 max_tokens: Some(max_tokens),
             };
             let result = tokio::select! {
@@ -420,9 +575,9 @@ impl Agent {
             self.log_event(&event);
             self.sink.emit(event);
 
-            // Some servers leave call ids empty or repeat them. Every call needs its own id, because its result is
-            // matched to it.
-            fix_call_ids(&mut reply.calls, self.turns, step);
+            // Some servers leave call ids empty or repeat them, within a reply or across the conversation. Every
+            // call needs its own id, because its result is matched to it.
+            fix_call_ids(&mut reply.calls, &self.history, self.turns, step);
 
             // A reply that ran into the reply limit partway through a tool call leaves that call's arguments
             // unfinished, and some servers still call it a tool call. The model is told it ran out of room, which
@@ -450,6 +605,9 @@ impl Agent {
                         _ = cancel.cancelled() => None,
                         m = self.hooks.on_finish(&final_text) => m,
                     };
+                    if cancel.is_cancelled() {
+                        return Ok(self.end(step, EndReason::Cancelled));
+                    }
                     if let Some(message) = more.filter(|m| !m.trim().is_empty()) {
                         hook_continues += 1;
                         self.sink.emit(Event::Notice {
@@ -463,8 +621,9 @@ impl Agent {
             }
 
             for (i, call) in calls.iter().enumerate() {
-                match self.run_call(call, cut_off.then_some(max_tokens), cancel).await {
-                    CallOutcome::Finished(out) => self.push_result(call, out),
+                let repeat = self.count_repeat(call);
+                match self.run_call(call, cut_off.then_some(max_tokens), repeat, cancel).await {
+                    CallOutcome::Finished { out, .. } => self.push_result(call, out),
                     CallOutcome::Stopped { started } => {
                         let note = if started {
                             STOPPED_WHILE_RUNNING
@@ -485,29 +644,118 @@ impl Agent {
         Ok(self.end(self.limits.max_steps, EndReason::MaxSteps))
     }
 
-    async fn run_call(&self, call: &ToolCall, cut_off: Option<u32>, cancel: &Cancel) -> CallOutcome {
+    /// Ask the model one question to the side of the conversation, and return its answer's text.
+    ///
+    /// The model is sent the system prompt, the conversation as it stands and `question` as a last message marked
+    /// as Betty's own ([`Origin::Aside`]), with the same tool list as every other call so the server's cached prefix
+    /// still matches; any tool call in the reply is ignored. The answer is held to `max_tokens`, or to the room left
+    /// in the context when that is less. Nothing is added to the conversation or the session log, except a `step`
+    /// event (with `n` 0) recording what the call cost. Front ends use it to ask, say, whether a goal has been met.
+    ///
+    /// A failed call returns the model's error and sends no event. When `cancel` is thrown the call is abandoned
+    /// and an error is returned too; check `cancel.is_cancelled()` to tell a stop from a failure.
+    pub async fn ask_aside(&mut self, question: &str, max_tokens: u32, cancel: &Cancel) -> Result<String, ModelError> {
+        let limit = match self.limits.context_tokens.filter(|c| *c > 0) {
+            Some(context) => {
+                let used = self.prompt_estimate() + rough_tokens(question) as u64 + u64::from(self.limits.reply_margin);
+                let room = context.saturating_sub(used);
+                let floor = u64::from(self.limits.min_reply.min(max_tokens));
+                room.max(floor).min(u64::from(max_tokens)) as u32
+            }
+            None => max_tokens,
+        };
+        let mut messages = self.history.clone();
+        messages.push(Message::from_betty(Origin::Aside, question));
+        let req = Request {
+            system: &self.system,
+            messages: &messages,
+            tools: &self.specs,
+            turn_start: self.turn_start.min(self.history.len()),
+            max_tokens: Some(limit),
+        };
+        let quiet = |_: Delta| {};
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            r = self.model.complete(req, &quiet) => Some(r),
+        };
+        let reply = match result {
+            None => {
+                return Err(ModelError::Unreachable(
+                    "stopped by the user before the answer came".into(),
+                ));
+            }
+            Some(r) => r?,
+        };
+        let step = Event::Step {
+            n: 0,
+            usage: reply.usage.clone(),
+            stop: reply.stop,
+            calls_from_text: reply.calls_from_text,
+            max_tokens: Some(limit),
+        };
+        self.log_event(&step);
+        self.sink.emit(step);
+        Ok(reply.text.trim().to_string())
+    }
+
+    /// Count one more making of this call in the current turn, and return how many times it has now been made.
+    fn count_repeat(&mut self, call: &ToolCall) -> u32 {
+        let n = self.repeats.entry((call.name.clone(), call.args_text())).or_insert(0);
+        *n += 1;
+        *n
+    }
+
+    async fn run_call(&self, call: &ToolCall, cut_off: Option<u32>, repeat: u32, cancel: &Cancel) -> CallOutcome {
         self.sink.emit(Event::ToolCall {
             id: call.id.clone(),
             name: call.name.clone(),
             args: call.args.clone(),
         });
         let t0 = Instant::now();
-        let mut outcome = self.decide_and_run(call, cut_off, cancel).await;
-        if let CallOutcome::Finished(out) = &mut outcome {
-            let note = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                n = self.hooks.after_tool(call, out) => n,
-            };
-            if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
-                out.text = format!("{}\n\n[note from a hook] {}", out.text, note.trim());
+        let skip = self.limits.repeat_skip > 0 && repeat >= self.limits.repeat_skip;
+        let mut outcome = if skip {
+            // The model is going in circles: running the same call again would cost time and show it nothing new.
+            CallOutcome::Finished {
+                out: ToolOutput::err(format!(
+                    "This exact call has now been made {repeat} times in this request, so it was skipped rather than \
+                     run again. Try a different approach."
+                )),
+                ran_ms: 0,
             }
+        } else {
+            self.decide_and_run(call, cut_off, cancel).await
+        };
+        if let CallOutcome::Finished { out, ran_ms } = &mut outcome {
+            if !skip {
+                let note = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    n = self.hooks.after_tool(call, out) => n,
+                };
+                if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+                    out.text = format!(
+                        "{}\n\n[note from a hook] {}",
+                        out.text,
+                        clip_middle(note.trim(), HOOK_NOTE_MAX)
+                    );
+                }
+                if self.limits.repeat_note > 0 && repeat >= self.limits.repeat_note {
+                    out.text = format!(
+                        "{}\n\n[You have made this exact call {repeat} times in this request. If it isn't working, \
+                         try a different approach.]",
+                        out.text
+                    );
+                }
+            }
+            let total = t0.elapsed().as_millis() as u64;
             self.sink.emit(Event::ToolResult {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 ok: !out.is_error,
                 output: out.text.clone(),
-                ms: t0.elapsed().as_millis() as u64,
+                ms: *ran_ms,
+                wait_ms: total.saturating_sub(*ran_ms),
                 images: out.images.len(),
             });
         }
@@ -515,6 +763,10 @@ impl Agent {
     }
 
     async fn decide_and_run(&self, call: &ToolCall, cut_off: Option<u32>, cancel: &Cancel) -> CallOutcome {
+        let refused = |text: String| CallOutcome::Finished {
+            out: ToolOutput::err(text),
+            ran_ms: 0,
+        };
         if call.args_broken() {
             let text = match cut_off {
                 Some(limit) => format!(
@@ -529,13 +781,13 @@ impl Agent {
                     clip_middle(&call.args_text(), 2_000)
                 ),
             };
-            return CallOutcome::Finished(ToolOutput::err(text));
+            return refused(text);
         }
         if !call.args.is_object() {
-            return CallOutcome::Finished(ToolOutput::err(format!(
+            return refused(format!(
                 "The arguments for {} must be a JSON object, so it didn't run.",
                 call.name
-            )));
+            ));
         }
         let Some(index) = self.specs.iter().position(|s| s.name == call.name) else {
             let known = if self.specs.is_empty() {
@@ -543,10 +795,10 @@ impl Agent {
             } else {
                 self.tool_names().join(", ")
             };
-            return CallOutcome::Finished(ToolOutput::err(format!(
+            return refused(format!(
                 "There is no tool named {:?}. The tools are: {known}.",
                 call.name
-            )));
+            ));
         };
         let tool = self.tools[index].clone();
 
@@ -562,7 +814,18 @@ impl Agent {
             } else {
                 format!("A hook blocked this call, so it didn't run. The hook said: {why}")
             };
-            return CallOutcome::Finished(ToolOutput::err(text));
+            return refused(text);
+        }
+
+        // A refusal that holds whatever the call is (a deny rule) applies to the tools that only look, too.
+        if let Some(why) = self.approver.refuses(call) {
+            let why = why.trim();
+            let text = if why.is_empty() {
+                "It isn't allowed, so it didn't run.".to_string()
+            } else {
+                format!("It isn't allowed, so it didn't run. The reason given: {why}")
+            };
+            return refused(text);
         }
 
         if tool.changes_things() {
@@ -573,8 +836,17 @@ impl Agent {
             });
             let decision = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return CallOutcome::Stopped { started: false },
-                d = self.approver.decide(call) => d,
+                _ = cancel.cancelled() => None,
+                d = self.approver.decide(call) => Some(d),
+            };
+            let Some(decision) = decision else {
+                // An app shows a card for every `approval_needed`; this closes it.
+                self.sink.emit(Event::ApprovalGiven {
+                    id: call.id.clone(),
+                    allowed: false,
+                    reason: "stopped".into(),
+                });
+                return CallOutcome::Stopped { started: false };
             };
             let (allowed, reason) = match &decision {
                 Decision::Allow => (true, String::new()),
@@ -591,7 +863,7 @@ impl Agent {
                 } else {
                     format!(" The reason given: {reason}")
                 };
-                return CallOutcome::Finished(ToolOutput::err(format!("It wasn't approved, so it didn't run.{why}")));
+                return refused(format!("It wasn't approved, so it didn't run.{why}"));
             }
         }
 
@@ -601,6 +873,7 @@ impl Agent {
             call_id: call.id.clone(),
             ..self.ctx.clone()
         };
+        let started = Instant::now();
         let out = tokio::select! {
             biased;
             _ = cancel.cancelled() => return CallOutcome::Stopped { started: true },
@@ -613,8 +886,26 @@ impl Agent {
                 )),
             },
         };
-        let text = clip_middle(&out.text, self.ctx.max_output);
-        CallOutcome::Finished(ToolOutput { text, ..out })
+        let ran_ms = started.elapsed().as_millis() as u64;
+        let text = clip_middle(&out.text, self.output_limit());
+        CallOutcome::Finished {
+            out: ToolOutput { text, ..out },
+            ran_ms,
+        }
+    }
+
+    /// The longest a tool's output may be, in characters: `max_output`, or less when the context has less room
+    /// left. Half the room left (at about four characters a token) goes to the output, so the reply still has room
+    /// after it, but never less than 2,000 characters. Without this, one big result on a small context fills the
+    /// window, and neither trimming (which spares the latest results) nor compaction (which sends them) can help.
+    fn output_limit(&self) -> usize {
+        let max = self.ctx.max_output;
+        let Some(context) = self.limits.context_tokens.filter(|c| *c > 0) else {
+            return max;
+        };
+        let room = context.saturating_sub(self.prompt_estimate() + u64::from(self.limits.reply_margin));
+        let fit = usize::try_from(room.saturating_mul(2)).unwrap_or(usize::MAX);
+        max.min(fit.max(OUTPUT_FLOOR))
     }
 
     /// The reply limit to ask for: up to `max_reply`, less when the context has less room left. The prompt's size is
@@ -632,7 +923,8 @@ impl Agent {
 
     /// The prompt's size in tokens as the next request would send it: the server's own count from the last call
     /// plus an estimate (about four characters a token) for what has been added since. Before the first call, or
-    /// after the conversation changed in place, it is estimated from scratch.
+    /// after the conversation changed in place, it is estimated from scratch. Thinking from before the current turn
+    /// isn't counted, because it isn't sent back.
     pub fn prompt_estimate(&self) -> u64 {
         let fresh = self.last_prompt_tokens == 0 || self.recount;
         let start = if fresh {
@@ -640,7 +932,11 @@ impl Agent {
         } else {
             self.sent_len.min(self.history.len())
         };
-        let added: usize = self.history[start..].iter().map(Message::approx_chars).sum();
+        let added: usize = self.history[start..]
+            .iter()
+            .enumerate()
+            .map(|(k, m)| m.approx_chars_sent(start + k >= self.turn_start))
+            .sum();
         let base = if fresh {
             self.opening_tokens() as u64
         } else {
@@ -650,72 +946,187 @@ impl Agent {
     }
 
     /// Trim old output and compact when the conversation has passed the limits. Returns whether it compacted.
+    ///
+    /// In order: a trimming sweep of old output once the prompt passes `trim_at`; compaction once it passes
+    /// `compact_at`; and, as a last resort, a sweep that trims the latest results too, when the prompt leaves no room
+    /// for the shortest reply or compaction can't help. The last resort needs trimming or compaction to be on.
     async fn make_room(&mut self, cancel: &Cancel) -> Result<bool, ModelError> {
         let Some(context) = self.limits.context_tokens.filter(|c| *c > 0) else {
             return Ok(false);
         };
-        let share = |tokens: u64| tokens as f64 / context as f64;
-        if let Some(at) = self.limits.trim_at
-            && share(self.prompt_estimate()) >= at
-        {
-            self.trim_old_output();
+        let size = context as f64;
+        let share = |tokens: u64| tokens as f64 / size;
+        let tokens_at = |share: f64| (share * size) as u64;
+
+        if let Some(at) = self.limits.trim_at {
+            let estimate = self.prompt_estimate();
+            let (target, gap) = trim_target(at);
+            let due = self.trimmed_to.is_none_or(|t| estimate >= t + tokens_at(gap));
+            // Only a sweep that cut something broke the server's cache; one that found nothing to cut tries again
+            // on the next step, when this step's results have become old output.
+            if share(estimate) >= at && due && self.trim_sweep(Some(tokens_at(target)), false) > 0 {
+                self.trimmed_to = Some(self.prompt_estimate());
+            }
         }
+
+        let mut result = Ok(false);
+        let mut compaction_stuck = false;
         if let Some(at) = self.limits.compact_at
             && share(self.prompt_estimate()) >= at
-            && self.compact_failed != Some(self.turns)
         {
-            let result = self.compact_inner(cancel, None, true).await;
-            if !matches!(result, Ok(true)) {
-                self.compact_failed = Some(self.turns);
+            if self.compact_failed == Some(self.turns) || self.compact_futile {
+                compaction_stuck = true;
+            } else if self.compactions >= MAX_AUTO_COMPACTIONS {
+                compaction_stuck = true;
+                if !self.compact_skip_noticed {
+                    self.compact_skip_noticed = true;
+                    self.sink.emit(Event::Notice {
+                        message: format!(
+                            "The conversation has been compacted {MAX_AUTO_COMPACTIONS} times in this request, so it \
+                             won't be compacted again until the next one; old output is trimmed instead."
+                        ),
+                    });
+                }
+            } else {
+                result = self.compact_inner(cancel, None, true).await;
+                if cancel.is_cancelled() {
+                    return result;
+                }
+                if matches!(result, Ok(true)) {
+                    self.compactions += 1;
+                    let after = self.prompt_estimate();
+                    if share(after) >= at {
+                        // The system prompt, the tools and the summary alone fill that much: compacting again
+                        // would cost a model call on every step and change nothing.
+                        self.compact_futile = true;
+                        compaction_stuck = true;
+                        self.sink.emit(Event::Notice {
+                            message: format!(
+                                "Even after compacting, the conversation fills about {:.0}% of the context, past the \
+                                 {:.0}% at which it is compacted, so it won't be compacted by itself again; old \
+                                 output is trimmed instead. A larger context, a shorter system prompt or fewer tools \
+                                 would help.",
+                                share(after) * 100.0,
+                                at * 100.0
+                            ),
+                        });
+                    }
+                } else {
+                    self.compact_failed = Some(self.turns);
+                    compaction_stuck = true;
+                }
             }
-            return result;
         }
-        Ok(false)
+
+        // The last resort: trim the latest results too, rather than send a request that can't fit or keep a
+        // conversation over the compaction limit that compaction can't bring down.
+        if self.limits.trim_at.is_some() || self.limits.compact_at.is_some() {
+            let estimate = self.prompt_estimate();
+            let reserve = u64::from(self.limits.reply_margin) + u64::from(self.limits.min_reply);
+            let no_room = estimate + reserve >= context;
+            if no_room || compaction_stuck {
+                let at = self.limits.trim_at.or(self.limits.compact_at).unwrap_or(0.65);
+                let target = tokens_at(trim_target(at).0).min(context.saturating_sub(reserve));
+                self.trim_sweep(Some(target), true);
+            }
+        }
+        result
     }
 
     /// Cut every long tool result down to `trim_keep` characters, except the results of the latest reply. Done all
     /// at once, so the server's cached prefix is broken once rather than on every call. Returns how many results
     /// were cut.
     pub fn trim_old_output(&mut self) -> usize {
+        self.trim_sweep(None, false)
+    }
+
+    /// Cut long tool results down to `trim_keep` characters, oldest first, until the prompt is estimated at
+    /// `target` tokens or under (all of them, with no target). The latest reply's results are what the model is
+    /// working with right now, so they are left whole unless `include_latest`. A sweep that cut anything is reported
+    /// as a `trimmed` event and written to the session log as a `reset`, so a carried-on session sees the same
+    /// shortened conversation. Returns how many results were cut.
+    fn trim_sweep(&mut self, target: Option<u64>, include_latest: bool) -> usize {
         let keep = self.limits.trim_keep.max(200);
-        // The latest reply's results are what the model is working with right now; leave them whole.
-        let last_reply = self
-            .history
-            .iter()
-            .rposition(|m| matches!(m, Message::Assistant { .. }))
-            .unwrap_or(0);
-        let mut results = 0;
-        let mut saved = 0;
-        for m in &mut self.history[..last_reply] {
-            if let Message::Tool { output, images, .. } = m
-                && (output.chars().count() > keep + TRIMMED_NOTE.len() || !images.is_empty())
-            {
-                if output.chars().count() > keep + TRIMMED_NOTE.len() {
-                    let before = output.len();
-                    let short = clip_middle(output, keep);
-                    *output = format!("{TRIMMED_NOTE}\n{short}");
-                    saved += before.saturating_sub(output.len());
-                }
-                saved += images.len() * crate::message::IMAGE_CHARS;
-                images.clear();
-                results += 1;
-            }
-        }
+        let end = if include_latest {
+            self.history.len()
+        } else {
+            self.history
+                .iter()
+                .rposition(|m| matches!(m, Message::Assistant { .. }))
+                .unwrap_or(0)
+        };
+        let estimate = self.prompt_estimate();
+        let (results, saved) = clip_results(&mut self.history[..end], keep, estimate, target);
         if results > 0 {
             self.recount = true;
             self.sink.emit(Event::Trimmed {
                 results,
                 chars_saved: saved,
             });
+            if let Some(log) = &mut self.log {
+                log.reset("trimmed", &self.history);
+            }
         }
         results
     }
 
     /// Replace the conversation with a summary the model writes of it. `focus` adds the person's own words on what
     /// the summary should keep. Returns whether the conversation was replaced; a failed model call is reported and
-    /// returned, and the conversation is left as it was.
+    /// returned, and the conversation is left as it was. When `cancel` is thrown, the conversation is left as it was,
+    /// a notice says so, and `Ok(false)` is returned.
     pub async fn compact(&mut self, cancel: &Cancel, focus: Option<&str>) -> Result<bool, ModelError> {
-        self.compact_inner(cancel, focus, false).await
+        let done = self.compact_inner(cancel, focus, false).await;
+        if matches!(done, Ok(true)) {
+            self.compact_futile = false;
+        }
+        done
+    }
+
+    /// The conversation as the compaction request sends it, where the current turn starts in it, its estimated size
+    /// in tokens, and whether it had to be shortened. It is the conversation as it stands, so the server reads only
+    /// the request for the summary, unless that would leave less than [`SUMMARY_FLOOR`] tokens for the summary.
+    /// Then a copy is shortened: tool results are cut down, oldest first, and if that isn't enough the oldest
+    /// exchanges are left out.
+    fn compaction_messages(&self, estimate: u64) -> (Vec<Message>, usize, u64, bool) {
+        let mut messages = self.history.clone();
+        let Some(context) = self.limits.context_tokens.filter(|c| *c > 0) else {
+            return (messages, self.turn_start, estimate, false);
+        };
+        let need = COMPACT_ASK_TOKENS + SUMMARY_FLOOR + u64::from(self.limits.reply_margin);
+        let limit = context.saturating_sub(need);
+        if estimate <= limit {
+            return (messages, self.turn_start, estimate, false);
+        }
+        let mut tokens = estimate;
+        let mut changed = false;
+        let first = self.limits.trim_keep.max(200);
+        for keep in [first, first.min(300)] {
+            let (results, saved) = clip_results(&mut messages, keep, tokens, Some(limit));
+            changed |= results > 0;
+            tokens = tokens.saturating_sub(saved as u64 / 4);
+            if tokens <= limit {
+                return (messages, self.turn_start, tokens, changed);
+            }
+        }
+        // Leave out the oldest exchanges, each up to the next user message, so the copy still starts where a
+        // conversation can start and every call keeps its result.
+        let mut dropped = 0;
+        while tokens > limit {
+            let Some(cut) = messages
+                .iter()
+                .skip(1)
+                .position(|m| matches!(m, Message::User { .. }))
+                .map(|p| p + 1)
+            else {
+                break;
+            };
+            let chars: usize = messages[..cut].iter().map(|m| m.approx_chars_sent(false)).sum();
+            messages.drain(..cut);
+            dropped += cut;
+            tokens = tokens.saturating_sub(chars as u64 / 4);
+            changed = true;
+        }
+        (messages, self.turn_start.saturating_sub(dropped), tokens, changed)
     }
 
     async fn compact_inner(
@@ -728,23 +1139,19 @@ impl Agent {
             return Ok(false);
         }
         let before = self.prompt_estimate();
-        // The request being worked on, when the summary is made partway through a turn: the summary alone may not
-        // carry its exact words.
-        let open_request = if mid_turn {
-            self.requests.last().map(|(i, _)| self.history[*i].user_text())
-        } else {
-            None
-        };
         let mut ask = COMPACT_REQUEST.to_string();
         if let Some(focus) = focus.map(str::trim).filter(|f| !f.is_empty()) {
             ask.push_str(&format!(
                 "\n\nThe user asked that the summary keep this in particular: {focus}"
             ));
         }
-        let mut messages = self.history.clone();
+        let (mut messages, turn_start, sent, shortened) = self.compaction_messages(before);
+        if shortened {
+            ask.push_str(&format!("\n\n{COMPACT_SHORTENED}"));
+        }
         messages.push(Message::from_betty(Origin::Summary, ask));
         let room = self.limits.context_tokens.map_or(8_192, |c| {
-            c.saturating_sub(before + 600 + u64::from(self.limits.reply_margin))
+            c.saturating_sub(sent + COMPACT_ASK_TOKENS + u64::from(self.limits.reply_margin))
                 .clamp(512, 8_192)
         }) as u32;
         let sink = self.sink.clone();
@@ -753,21 +1160,28 @@ impl Agent {
                 sink.emit(Event::Thinking { delta });
             }
         };
+        // The same turn start as the last request, so the server sees the same thinking and server state it saw
+        // then: anything else breaks its cached prefix, and Anthropic refuses a tool-use reply stripped of its
+        // signed thinking.
         let req = Request {
             system: &self.system,
             messages: &messages,
             tools: &self.specs,
-            turn_start: self.history.len(),
+            turn_start,
             max_tokens: Some(room),
         };
         let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(ModelError::Unreachable("stopped by the user".into())),
-            r = self.model.complete(req, &on_delta) => r,
+            _ = cancel.cancelled() => None,
+            r = self.model.complete(req, &on_delta) => Some(r),
         };
         let reply = match result {
-            Ok(r) => r,
-            Err(e) => {
+            None => {
+                self.stopped_compacting();
+                return Ok(false);
+            }
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
                 self.sink.emit(Event::Error {
                     message: format!("Couldn't compact the conversation: {e}"),
                 });
@@ -790,17 +1204,55 @@ impl Agent {
             });
             return Ok(false);
         }
+        // A summary cut off by the reply limit is still kept: it holds most of what matters, and asking again
+        // would run into the same limit. Both the model and the person are told it is incomplete.
         let mut text = format!("{SUMMARY_INTRO}\n\n{summary}");
-        if let Some(request) = open_request {
-            text.push_str(&format!(
-                "\n\nThe request being worked on when the summary was made, in the user's words:\n\n{request}\n\n\
-                 Carry on with it from where the summary leaves off."
-            ));
+        if reply.stop == Stop::Length {
+            text.push_str(&format!("\n\n{SUMMARY_CUT_SHORT}"));
+            self.sink.emit(Event::Notice {
+                message: "The summary reached its length limit and was cut short; it was kept, with a note saying so."
+                    .into(),
+            });
         }
-        self.history = vec![Message::from_betty(Origin::Summary, text)];
+        let mut pictures = Vec::new();
+        if mid_turn {
+            // The request being worked on: the summary alone may not carry its exact words.
+            let request = Message::user_parts(self.open_request.clone());
+            text.push_str(&format!(
+                "\n\nThe request being worked on when the summary was made, in the user's words:\n\n{}\n\n\
+                 Carry on with it from where the summary leaves off.",
+                request.user_text()
+            ));
+            pictures = self
+                .open_request
+                .iter()
+                .filter(|p| matches!(p, Part::Image(_)))
+                .cloned()
+                .collect();
+        }
+        let kept = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            k = self.hooks.keep_through_compaction() => Some(k),
+        };
+        let Some(kept) = kept else {
+            self.stopped_compacting();
+            return Ok(false);
+        };
+        if let Some(kept) = kept {
+            text.push_str(&format!("\n\n{kept}"));
+        }
+        let mut content = vec![Part::text(text)];
+        content.extend(pictures);
+        self.history = vec![Message::User {
+            content,
+            origin: Some(Origin::Summary),
+        }];
         self.requests.clear();
         self.recount = true;
         self.sent_len = 0;
+        self.turn_start = 0;
+        self.trimmed_to = None;
         if let Some(log) = &mut self.log {
             log.reset("compacted", &self.history);
         }
@@ -810,8 +1262,18 @@ impl Agent {
             after_tokens: after,
             summary: summary.clone(),
         });
-        self.hooks.on_compact(&summary).await;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = self.hooks.on_compact(&summary) => {}
+        }
         Ok(true)
+    }
+
+    fn stopped_compacting(&self) {
+        self.sink.emit(Event::Notice {
+            message: "Compacting was stopped, so the conversation is as it was.".into(),
+        });
     }
 
     /// Answer a call that the person's stop kept from finishing. `announce` sends its `tool_call` event first, for
@@ -830,6 +1292,7 @@ impl Agent {
             ok: false,
             output: note.to_string(),
             ms: 0,
+            wait_ms: 0,
             images: 0,
         });
         self.push_result(call, ToolOutput::err(note));
@@ -871,21 +1334,78 @@ impl Agent {
 }
 
 enum CallOutcome {
-    Finished(ToolOutput),
+    /// The call ended with this output. `ran_ms` is how long the tool itself ran (0 when it never started).
+    Finished { out: ToolOutput, ran_ms: u64 },
     /// The person stopped the turn: before the tool started, or while it ran.
-    Stopped {
-        started: bool,
-    },
+    Stopped { started: bool },
 }
 
-/// Give every call in a reply its own, non-empty id. Ids the server gave are kept as they are, so what goes back to
-/// the server matches what it sent.
-fn fix_call_ids(calls: &mut [ToolCall], turn: u32, step: u32) {
-    let mut seen = HashSet::new();
+/// The share of the context a trimming sweep that starts at `at` trims down to, and how much the prompt must grow
+/// after a sweep before the next. The gap keeps a conversation near the limit from being trimmed (and its cached
+/// prefix broken) on every step.
+fn trim_target(at: f64) -> (f64, f64) {
+    let target = (at - 0.15).max(0.3).min(at);
+    (target, (at - target).max(0.05))
+}
+
+/// Cut long tool results in `messages`, oldest first, down to `keep` characters each, and drop their pictures, until
+/// the prompt (estimated at `tokens` before the cut) is at `target` or under; with no target, cut them all. A result
+/// cut before is cut again from its own text, not with a second note. Returns how many results were cut and how many
+/// characters that saved.
+fn clip_results(messages: &mut [Message], keep: usize, mut tokens: u64, target: Option<u64>) -> (usize, usize) {
+    let mut results = 0;
+    let mut saved = 0;
+    for m in messages {
+        if target.is_some_and(|t| tokens <= t) {
+            break;
+        }
+        let Message::Tool { output, images, .. } = m else {
+            continue;
+        };
+        let before = output.chars().count();
+        let long = before > keep + TRIMMED_NOTE.len();
+        if !long && images.is_empty() {
+            continue;
+        }
+        let mut cut = 0;
+        if long {
+            let body = output
+                .strip_prefix(TRIMMED_NOTE)
+                .map_or(output.as_str(), |b| b.trim_start());
+            let short = format!("{TRIMMED_NOTE}\n{}", clip_middle(body, keep));
+            cut += before.saturating_sub(short.chars().count());
+            *output = short;
+        }
+        cut += images.len() * IMAGE_CHARS;
+        images.clear();
+        results += 1;
+        saved += cut;
+        tokens = tokens.saturating_sub(cut as u64 / 4);
+    }
+    (results, saved)
+}
+
+/// Give every call in a reply its own, non-empty id, different from every call id already in the conversation.
+/// Ids the server gave are kept as they are when they are new, so what goes back to the server matches what it
+/// sent. Made-up ids are checked too: after a rewind and a resume, turn numbers can come round again.
+fn fix_call_ids(calls: &mut [ToolCall], history: &[Message], turn: u32, step: u32) {
+    let mut seen: HashSet<String> = history
+        .iter()
+        .flat_map(|m| match m {
+            Message::Assistant { calls, .. } => calls.iter().map(|c| c.id.clone()).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
     for (i, call) in calls.iter_mut().enumerate() {
         if call.id.is_empty() || !seen.insert(call.id.clone()) {
-            call.id = format!("call_{turn}_{step}_{i}");
-            seen.insert(call.id.clone());
+            let mut id = format!("call_{turn}_{step}_{i}");
+            let mut n = 1;
+            while seen.contains(&id) {
+                id = format!("call_{turn}_{step}_{i}_{n}");
+                n += 1;
+            }
+            seen.insert(id.clone());
+            call.id = id;
         }
     }
 }

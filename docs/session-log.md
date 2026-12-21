@@ -4,8 +4,9 @@
 unless it is told otherwise: `--log-dir DIR` puts the logs somewhere else and `--no-log` keeps none. `betty script`
 writes one only when given `--log-dir DIR`. Betty writes the log as the session goes: one JSON object per line, in a
 file named after the session, such as `20261220-035650.jsonl`. The log is how a session can be read back,
-carried on later and measured afterwards, and because it is written line by line, a crash loses at most the line
-being written.
+carried on later and measured afterwards. Each record is written in one go, so a crash loses at most the line
+being written, and a log carried on after such a torn line starts its new records on a fresh line rather than running
+on from the torn one.
 
 Each line is one record with a `t` field (seconds since the log was opened) and one of these:
 
@@ -17,11 +18,14 @@ Each line is one record with a `t` field (seconds since the log was opened) and 
   the Responses API's encrypted reasoning), kept exactly as it came. Betty never reads it; see
   `decisions/0004-what-the-server-asks-back.md`.
 - **`event`**: a `step` event (one model call's costs) or a `turn_end` event. Streaming events aren't logged, because
-  the messages already hold the text.
+  the messages already hold the text. A `step` with `n` 0 is a model call outside the turn's own steps: writing the
+  summary when the conversation is compacted, or a question asked to the side (`Agent::ask_aside`), which adds nothing
+  else to the log.
 - **`rewind`** (format 2): the conversation was cut back to its first `keep` messages, when the person went back to an
   earlier request (`/rewind`, `/undo`).
-- **`reset`** (format 2): the conversation was replaced by exactly the `messages` given, with `why` it happened
-  (`compacted`, when it was replaced by a summary).
+- **`reset`** (format 2): the conversation was replaced by exactly the `messages` given, with `why` it happened:
+  `compacted` (replaced by a summary), `trimmed` (old tool output shortened to make room, so a carried-on session sees
+  the same shortened output) or `repaired` (see below).
 
 A user message can carry an `origin` field when the person didn't write it: `hook` for a message a hook sent the
 model back to work with, `summary` for the summary that replaced a compacted conversation. Servers see these as
@@ -30,7 +34,7 @@ ordinary user messages; Betty keeps the difference so that a rewind goes back to
 An example, shortened:
 
 ```json
-{"t":0,"session":{"format":1,"id":"20261220-035650","cwd":"/home/you/project","model":"script","started":"20261220-035650"}}
+{"t":0,"session":{"format":2,"id":"20261220-035650","cwd":"/home/you/project","model":"script","started":"20261220-035650"}}
 {"t":0.001,"message":{"role":"user","content":[{"type":"text","text":"Fix the typo in hello.py."}]}}
 {"t":0.002,"event":{"type":"step","n":1,"usage":{"prompt_tokens":1180,"cached_tokens":0,"completion_tokens":22,"first_token_s":0.4,"total_s":1.1},"stop":"tool_use","calls_from_text":false,"max_tokens":65536}}
 {"t":0.002,"message":{"role":"assistant","thinking":"I should look first.","calls":[{"id":"script_0","name":"read_file","args":{"path":"hello.py"},"raw":"{\"path\": \"hello.py\"}"}]}}
@@ -42,6 +46,12 @@ An example, shortened:
 it goes, and skipping (and counting) any line it can't read, such as one cut short by a crash.
 `betty ask --resume last` carries on the newest session started in the current folder (`--resume ID` or
 `--resume path/to/log.jsonl` picks another), adding to the same log.
+
+A session that stopped while a tool call ran (Betty closed or killed partway through a turn) leaves a call with no
+result, which every model server refuses. When such a conversation is carried on (`Agent::restore`), each call
+without a result is given one that says `[the session ended before this finished]`, a result that answers no call is
+left out, a `notice` says how many calls were affected, and a `reset` with `why` `repaired` is written to the log, so
+the log and the conversation stay the same length and a later rewind cuts in the right place.
 
 The record of how files were before the tools changed them, which lets `/rewind` put files back, is kept in memory
 for the session and isn't in the log yet, so a rewind after resuming puts back only the files changed since.

@@ -4,8 +4,9 @@ This page describes the code as it stands, for someone about to change it. `SPEC
 
 ## The packages
 
-Betty is a Cargo workspace of five packages. Later milestones add more beside them, so that the core never grows a
-dependency on any of them.
+Betty is a Cargo workspace of ten packages: the five below, and the five milestone 4 added beside them
+(`betty-checks`, `betty-memory`, `betty-web`, `betty-page`, `betty-vm`, described after them). The core never grows
+a dependency on any of them.
 
 **`betty-core`** holds the agent loop and everything the loop needs to know about: the conversation, model replies,
 tools, approvals, events, the session log and the prompt. It talks to no network and starts no process. Everything
@@ -25,6 +26,14 @@ which is an approver); the sandbox and its helper; hooks run as commands; and th
 
 **`betty-mcp`** holds the MCP client (each tool from an MCP server becomes a Betty tool) and the MCP server (Betty's
 tools for other programs). See `mcp.md`.
+
+**`betty-checks`** is a set of hooks: the syntax checks after each edit and the finish check (`checks.md`).
+**`betty-memory`** holds the notebook (a tool, and a hook that keeps it through compaction) and lasting memory
+(`memory.md`). **`betty-web`** holds `web_search` and `web_get` (`web.md`). **`betty-page`** holds the page tools and
+the headless browser behind them, talking the DevTools protocol over pipes (`pages.md`). **`betty-vm`** holds the
+throwaway VMs: QEMU, a QMP client, SSH and a writer for cloud-init's seed disc (`vms.md`). The python and serial tools
+are in `betty-tools` (they share its sandbox), and server care is in `betty-models` (`server.rs`), because it holds
+requests the client is making.
 
 **`betty`** is the command. It works with a model on the current folder (`betty ask`, in `session.rs`, with the
 person's side in `front.rs`), serves Betty's tools over MCP (`betty mcp`), checks the sandbox (`betty sandbox`), runs
@@ -63,8 +72,9 @@ checks (`conformance`) run fixed requests through the same client against a live
 2. It starts the reader of standard input and picks the person's side: the terminal, JSON lines for an app, or nobody
    (run from a script, where approvals are refused and questions go unanswered).
 3. It builds the toolbox (`betty_tools::toolbox`): the sandbox, the mode, the file record, the background jobs, the
-   todo list and the tools that share them, in a fixed order. Then it connects to the MCP servers and adds their
-   tools after Betty's own.
+   todo list and the tools that share them, in a fixed order. Then milestone 4's tools and hooks
+   (`crates/betty/src/abilities.rs`), each only where it can work here, and the lasting notes' indexes at the end of
+   the system prompt. Then it connects to the MCP servers and adds their tools after Betty's own.
 4. It builds the permission policy from the mode, the rules and the whole tool list, and checks that the sandbox
    works, so the first notice can say how commands will run.
 5. It builds the agent with the tools, the policy as its approver, the hooks, the limits (with trimming and
@@ -80,10 +90,16 @@ tools add (`notice`, `mode_changed`, `approval_request`, `question`, `plan_ready
 
 1. sends a `ready` event the first time (which model, which tools, how big the opening prompt is), then
    `turn_start`, and adds the user's words (and any pictures) to the conversation;
-2. makes room if the conversation has grown past the limits: first it trims old tool output, all in one sweep so the
-   server's cache breaks once rather than on every call; then, if that isn't enough, it compacts, asking the model for
-   a summary at the end of the conversation the server has already read (so the server reads only the request for
-   the summary), and replacing the conversation with that summary and the request being worked on;
+2. makes room if the conversation has grown past the limits: first it trims old tool output, oldest first, in one
+   sweep down to well under the trimming level, so the server's cache breaks once and the next sweep waits until the
+   conversation has grown again; then, if that isn't enough, it compacts, asking the model for a summary at the end of
+   the conversation the server has already read (with the same turn start as the last request, so the server reads
+   only the request for the summary), and replacing the conversation with that summary and the request being worked
+   on, word for word and with its pictures. When even that conversation is too big to leave room for a summary, a
+   shortened copy is sent instead. Compaction happens at most twice in a turn by itself, and stops being tried when a
+   summary can't bring the prompt under the limit. As a last resort, when the prompt leaves no room for a reply or
+   compaction can't help, the latest results are trimmed too. Every trim and compaction is written to the session
+   log;
 3. works out how long a reply to ask for: up to the configured limit, or less when the context window is nearly
    full, so a long reply stops cleanly at a known point instead of running off the end of the context;
 4. sends the conversation to the model, passing streamed text and thinking straight on as events, while watching the
@@ -92,16 +108,25 @@ tools add (`notice`, `mode_changed`, `approval_request`, `question`, `plan_ready
 6. if the reply called no tools, asks the hooks whether the model is really finished (a `finish` hook can send it back
    to work, a few times at most), and otherwise ends the turn (`done`, or `length` if the reply hit the limit);
 7. otherwise runs each tool call in order. A call whose arguments didn't parse, or that names a tool that doesn't
-   exist, gets an error result explaining what went wrong. Next the `before_tool` hooks can block it. A call to a tool
-   that changes things then waits for the approver (in `betty ask`, the permission policy, which may ask the person).
-   Each running tool is told the turn and the call's id, held to a time limit, and has its output cut in the middle if
-   it is too long; the `after_tool` hooks can add a note to it;
+   exist, gets an error result explaining what went wrong. The same call made a third time in one request gets a
+   note suggesting another approach, and a fifth time isn't run. Next the `before_tool` hooks can block it. A call to
+   a tool that changes things then waits for the approver (in `betty ask`, the permission policy, which may ask the
+   person). Each running tool is told the turn and the call's id, held to a time limit, and has its output cut in the
+   middle if it is too long, or longer than half the room left in the context; the `after_tool` hooks can add a short
+   note to it;
 8. adds every result (with any pictures) to the conversation and goes back to step 2, up to a set number of model
    calls.
 
 However the turn ends (finished, stopped by the person, a failed model call, or the step limit), the conversation is
 left valid: every tool call has exactly one result straight after the reply that made it. A server would refuse the
-next request otherwise.
+next request otherwise. That needs the turn to be stopped through its `Cancel` switch: a turn whose future is dropped
+stops wherever it was. A conversation carried on from a log that stopped partway through a turn (Betty killed while a
+tool ran) is repaired when it is restored: each call without a result gets one saying the session ended first.
+
+`Agent::ask_aside` makes one model call to the side of the conversation: the conversation as it stands, a question
+marked as Betty's own, and the same tools (so the server's cached prefix matches), returning the answer's text. It
+changes neither the conversation nor the log, apart from a `step` event with `n` 0 for its cost. A front end can use
+it to ask, for example, whether a goal has been met.
 
 ## The interfaces
 
@@ -137,7 +162,6 @@ These come from the lab's measurements with Nyquist and Claude Code (see `SPEC.m
 
 ## What is deliberately not here yet
 
-Shannon's tools (checks after each edit, goals, the notebook, lasting memory, page tools, web search, VMs, a Python
-session, serial ports, server care) are milestone 4. Shannon v2 is milestone 5. Subagents on other machines, finding
-machines on the network and `betty bench` are milestone 6. ACP for editors isn't started. The record of file contents
-that lets a rewind put files back is kept in memory, so it doesn't outlast the process.
+Shannon v2 is milestone 5. Subagents on other machines, finding machines on the network and `betty bench` are
+milestone 6. ACP for editors isn't started. The record of file contents that lets a rewind put files back is kept in
+memory, so it doesn't outlast the process.

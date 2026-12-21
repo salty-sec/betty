@@ -16,9 +16,11 @@
 //! sit in the prompt waiting to be remembered are forgotten, while a tool in the list gets used (2026-11-06). It also
 //! keeps the opening short, which is speed on local hardware.
 //!
-//! Skills are looked for in the project's `.betty/skills/` and the user's `~/.config/betty/skills/`, and also in
-//! `.claude/skills/` and `~/.claude/skills/`, which hold skills in the same open format. A project's skill wins over
-//! a user's skill of the same name.
+//! Skills are looked for in the user's `~/.config/betty/skills/` and the project's `.betty/skills/`, and also in
+//! `~/.claude/skills/` and `.claude/skills/`, which hold skills in the same open format. The user's own skill wins
+//! over a project's skill of the same name, and the person is told about the project's skill that was left out: a
+//! skill is instructions the model follows, and a cloned repository mustn't be able to swap its own in for the
+//! person's under a name they rely on.
 
 use crate::{args, paths};
 use betty_core::{BoxFuture, Tool, ToolCtx, ToolKind, ToolOutput, ToolSpec};
@@ -34,23 +36,24 @@ pub struct Skill {
     pub dir: PathBuf,
 }
 
-/// The folders skills are looked for in, most important first.
+/// The folders skills are looked for in, most important first: the user's own before the project's, so a project
+/// can't replace a skill of the user's.
 pub fn skill_folders(project: &Path) -> Vec<PathBuf> {
-    let mut out = vec![project.join(".betty/skills"), project.join(".claude/skills")];
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| paths::home().map(|h| h.join(".config")));
-    if let Some(c) = config {
+    let mut out = Vec::new();
+    if let Some(c) = paths::config_dir() {
         out.push(c.join("betty/skills"));
     }
     if let Some(h) = paths::home() {
         out.push(h.join(".claude/skills"));
     }
+    out.push(project.join(".betty/skills"));
+    out.push(project.join(".claude/skills"));
     out
 }
 
-/// Every skill in the folders, by name; the first folder to have a name wins. Problems (a SKILL.md with no name or
-/// description) are returned for the person to hear about.
+/// Every skill in the folders, by name; the first folder to have a name wins, and a skill left out because an
+/// earlier folder has one of the same name is reported. Problems (a SKILL.md with no name or description, a name
+/// already taken) are returned for the person to hear about.
 pub fn discover(folders: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
     let mut skills: Vec<Skill> = Vec::new();
     let mut problems = Vec::new();
@@ -72,8 +75,14 @@ pub fn discover(folders: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
                     } else {
                         name
                     };
-                    if !skills.iter().any(|s| s.name == name) {
-                        skills.push(Skill { name, description, dir });
+                    match skills.iter().find(|s| s.name.eq_ignore_ascii_case(&name)) {
+                        Some(first) => problems.push(format!(
+                            "The skill {name:?} in {} was left out: {} has a skill of the same name, which comes \
+                             first (your own skills come before a project's)",
+                            dir.display(),
+                            first.dir.display()
+                        )),
+                        None => skills.push(Skill { name, description, dir }),
                     }
                 }
                 _ => problems.push(format!(
