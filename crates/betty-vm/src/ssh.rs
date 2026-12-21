@@ -111,7 +111,7 @@ pub async fn run(target: &Target, command: &str, timeout: Duration, stdin: Optio
     cmd.process_group(0);
     match stdin {
         Some(path) => {
-            let file = std::fs::File::open(path).map_err(|e| format!("{} couldn't be opened: {e}", path.display()))?;
+            let file = std::fs::File::open(path).map_err(|e| format!("the file to send couldn't be opened: {e}"))?;
             cmd.stdin(Stdio::from(file));
         }
         None => {
@@ -229,8 +229,9 @@ pub async fn ready(target: &Target) -> bool {
     }
 }
 
-/// Copy a file out of the VM to `local` (written whole, then moved into place), refusing files larger than `max`
-/// bytes.
+/// Copy a file out of the VM to `local`, refusing files larger than `max` bytes. The file is written whole into a new
+/// temporary file beside `local`, then linked into place in a way that fails rather than replace anything that
+/// appeared at `local` meanwhile.
 pub async fn get(target: &Target, remote: &str, local: &Path, max: u64, timeout: Duration) -> Result<u64, String> {
     let q = quote(remote);
     // Check first that it is a regular file and not too big, so a device or an endless file isn't read for ever.
@@ -264,7 +265,7 @@ pub async fn get(target: &Target, remote: &str, local: &Path, max: u64, timeout:
         ".{}.vm-part",
         local.file_name().and_then(|n| n.to_str()).unwrap_or("file")
     ));
-    let file = std::fs::File::create(&tmp).map_err(|e| format!("{} couldn't be written: {e}", tmp.display()))?;
+    let file = new_file(&tmp)?;
     let mut cmd = tokio::process::Command::new("ssh");
     cmd.args(target.args(15))
         .arg(format!("exec head -c {max} -- {q}"))
@@ -302,17 +303,82 @@ pub async fn get(target: &Target, remote: &str, local: &Path, max: u64, timeout:
             "only {len} of {remote}'s {size} bytes arrived (the file may have changed while it was copied); try again"
         ));
     }
-    std::fs::rename(&tmp, local).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{} couldn't be written: {e}", local.display())
-    })?;
+    let placed = place_new(&tmp, local);
+    let _ = std::fs::remove_file(&tmp);
+    placed?;
     Ok(len)
+}
+
+/// Make the temporary file a copy is written to, as a new file: never through a symbolic link planted at its name
+/// (which would truncate the link's target, anywhere on the computer), and never a file someone else opened first.
+/// A leftover from an earlier copy that broke off is removed first; removing a link removes only the link.
+fn new_file(tmp: &Path) -> Result<std::fs::File, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(tmp)
+        && !meta.is_dir()
+    {
+        let _ = std::fs::remove_file(tmp);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // create_new already refuses a link at the name; this says so twice, in case a system doesn't.
+        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    options.open(tmp).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "the temporary file for the copy was in the way and couldn't be removed; try again".to_string()
+        } else {
+            format!("the temporary file for the copy couldn't be made: {e}")
+        }
+    })
+}
+
+/// Put the finished copy at `local` without replacing anything: a hard link to the temporary file fails if anything
+/// at all (a file, a link, a folder) appeared at `local` since it was checked, where a rename would replace it. On a
+/// file system without hard links, the copy is written into a new file made at `local` instead, which fails the same
+/// way. The temporary file is left for the caller to remove.
+fn place_new(tmp: &Path, local: &Path) -> Result<(), String> {
+    let taken = || "a file appeared at the destination while copying, and copying never replaces a file".to_string();
+    match std::fs::hard_link(tmp, local) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(taken()),
+        Err(_) => {
+            let mut from = std::fs::File::open(tmp).map_err(|e| format!("the copy couldn't be read back: {e}"))?;
+            let mut to = new_file_at(local).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    taken()
+                } else {
+                    format!("the file couldn't be written: {e}")
+                }
+            })?;
+            if let Err(e) = std::io::copy(&mut from, &mut to) {
+                drop(to);
+                let _ = std::fs::remove_file(local);
+                return Err(format!("the file couldn't be written: {e}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Open a new file at `path` for writing, failing if anything is there already (a link included).
+fn new_file_at(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    options.open(path)
 }
 
 /// Copy the file `local` into the VM at `remote`, making its folder if need be, and check that all of it arrived.
 pub async fn put(target: &Target, local: &Path, remote: &str, timeout: Duration) -> Result<u64, String> {
     let size = std::fs::metadata(local)
-        .map_err(|e| format!("{} couldn't be read: {e}", local.display()))?
+        .map_err(|e| format!("the file couldn't be read: {e}"))?
         .len();
     let q = quote(remote);
     let ran = run(
@@ -431,5 +497,61 @@ mod tests {
             assert!(a.contains(want), "{want} missing from {a}");
         }
         assert!(a.ends_with("user@127.0.0.1"));
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vm-ssh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_file_never_follows_a_planted_link() {
+        let dir = temp("link");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let tmp = dir.join(".out.vm-part");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let mut file = new_file(&tmp).unwrap();
+        std::io::Write::write_all(&mut file, b"from the vm").unwrap();
+        drop(file);
+        // The link was removed and a plain file made in its place; what it pointed at is untouched.
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!std::fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "from the vm");
+        // A stale plain file from an earlier copy is replaced too.
+        drop(new_file(&tmp).unwrap());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn placing_the_copy_never_replaces_anything() {
+        let dir = temp("place");
+        let tmp = dir.join(".a.vm-part");
+        std::fs::write(&tmp, "copied").unwrap();
+        // Something appeared at the destination: a file, or a link to a file elsewhere.
+        let file = dir.join("a");
+        std::fs::write(&file, "theirs").unwrap();
+        assert!(place_new(&tmp, &file).unwrap_err().contains("never replaces"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let link = dir.join("b");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(place_new(&tmp, &link).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        let dangling = dir.join("c");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
+        assert!(place_new(&tmp, &dangling).is_err());
+        assert!(!dir.join("nowhere").exists());
+        // A free name gets the copy.
+        place_new(&tmp, &dir.join("d")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("d")).unwrap(), "copied");
+        assert!(new_file_at(&dir.join("d")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

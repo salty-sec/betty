@@ -35,14 +35,18 @@ async fn session(pages: &Pages) -> Result<(MutexGuard<'_, Option<Session>>, Opti
     Ok((guard, note))
 }
 
-/// Open `url` in the tab when one is given; otherwise make sure a page is open. Returns the log position to report
-/// problems from, and a note when the page was slow to load.
+/// Open `url` in the tab when one is given; otherwise make sure a page is open. Either way, check that the page the
+/// tab shows is one it may show ([`check_page`]). Returns the log position to report problems from, and a note when the
+/// page was slow to load.
 async fn open(pages: &Pages, s: &mut Session, url: Option<&str>) -> Result<(u64, Option<String>), String> {
     match url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(url) => {
             let address = rules::resolve(url, &pages.project)?;
             let mark = s.tab.mark();
+            // What the page may reach follows from where it is; set before the load, which is judged by it too.
+            s.tab.policy.set_scope(rules::Scope::of(&address));
             let in_time = s.tab.navigate(address.as_str(), pages.config.load_timeout).await?;
+            check_page(pages, s).await?;
             let slow = (!in_time).then(|| {
                 format!(
                     "The page was still loading after {} seconds; this is what it showed then.",
@@ -55,9 +59,22 @@ async fn open(pages: &Pages, s: &mut Session, url: Option<&str>) -> Result<(u64,
             if !has_page(&s.tab) {
                 return Err("No page is open yet. Give url: a file in the project or a local address.".into());
             }
+            check_page(pages, s).await?;
             Ok((s.reported, None))
         }
     }
+}
+
+/// Check that the page the tab shows is still one it may show ([`Tab::check_page`]). When it isn't, the tab has
+/// been emptied: forget the page for permission rules too, and count what it logged as reported, so none of it comes
+/// out with the next call.
+async fn check_page(pages: &Pages, s: &mut Session) -> Result<(), String> {
+    let checked = s.tab.check_page().await;
+    if checked.is_err() {
+        pages.set_current(String::new());
+        s.reported = s.tab.mark();
+    }
+    checked
 }
 
 fn has_page(tab: &Tab) -> bool {
@@ -122,6 +139,7 @@ pub(crate) fn problem_lines(entries: &[Entry], empty: &str) -> String {
             Kind::Exception => "uncaught",
             Kind::Failed => "failed request",
             Kind::Blocked => "blocked (not local)",
+            Kind::OffSite => "blocked (not this page's own files or server)",
             Kind::Dialog => "dialog",
         };
         out.push_str(&format!("\n- {kind}: {}", e.text));
@@ -196,6 +214,8 @@ impl LookAtPageTool {
                 .screenshot(full_page, pages.config.max_picture_height, true)
                 .await?;
         }
+        // The page may have moved itself while waiting; the picture is only returned if it is still allowed.
+        check_page(pages, s).await?;
         let mut text = heading(pages, s, &[restarted.map(String::from), slow]).await;
         text.push_str(&format!("\nPicture: {}x{}", shot.width, shot.height));
         if shot.taller {
@@ -263,6 +283,7 @@ impl ReadPageTool {
         let s = guard.as_mut().ok_or("The browser isn't running.")?;
         let (mark, slow) = open(pages, s, url_arg(args)).await?;
         let result = s.tab.eval(snapshot::READ_SCRIPT).await?;
+        check_page(pages, s).await?;
         // Leave room in the tool's output for the heading and the problems.
         let max = pages
             .config
@@ -344,9 +365,11 @@ async fn before(s: &Session) -> Before {
     }
 }
 
-/// Wait for what an action set off, then say what changed: the address, the title, the text, new problems.
-async fn what_changed(pages: &Pages, s: &mut Session, was: Before) -> String {
+/// Wait for what an action set off, then say what changed: the address, the title, the text, new problems. An error
+/// when the action took the page somewhere it may not be ([`check_page`]).
+async fn what_changed(pages: &Pages, s: &mut Session, was: Before) -> Result<String, String> {
     let in_time = s.tab.after_action(was.counts, pages.config.load_timeout).await;
+    check_page(pages, s).await?;
     let url = s.tab.snapshot(|st| st.url.clone());
     let title = s.tab.eval("document.title").await.unwrap_or(Value::Null);
     let digest = s.tab.eval(TEXT_DIGEST).await.unwrap_or(Value::Null);
@@ -382,7 +405,7 @@ async fn what_changed(pages: &Pages, s: &mut Session, was: Before) -> String {
     if !found.is_empty() {
         out.push(found);
     }
-    out.join("\n")
+    Ok(out.join("\n"))
 }
 
 /// `click`: click an element.
@@ -410,7 +433,7 @@ impl ClickTool {
             text.push('\n');
         }
         text.push_str(&format!("Clicked {}.\n", found.label));
-        text.push_str(&what_changed(pages, s, was).await);
+        text.push_str(&what_changed(pages, s, was).await?);
         Ok(ToolOutput::ok(text))
     }
 }
@@ -469,6 +492,7 @@ impl TypeTool {
         if !has_page(&s.tab) {
             return Err("No page is open yet. Open one with read_page first.".into());
         }
+        check_page(pages, s).await?;
         let found = act::find(&s.tab, &target).await?;
         let was = before(s).await;
         act::type_text(&s.tab, &found, &text).await?;
@@ -487,7 +511,7 @@ impl TypeTool {
             out.push_str("\nPressed Enter.");
         }
         out.push('\n');
-        out.push_str(&what_changed(pages, s, was).await);
+        out.push_str(&what_changed(pages, s, was).await?);
         Ok(ToolOutput::ok(out))
     }
 }

@@ -67,7 +67,7 @@ async fn a_vm_from_start_to_finish() {
         ..VmConfig::default()
     }));
     let t = tools(vms.clone());
-    let (vm, run, net) = (&t[0], &t[1], &t[2]);
+    let (vm, get, run, net) = (&t[0], &t[1], &t[2], &t[3]);
     let ctx = ctx(&project);
     let name = "realtest";
     let _ = vms.delete(name).await;
@@ -155,8 +155,8 @@ async fn a_vm_from_start_to_finish() {
     .await;
     assert!(!out.is_error, "{}", out.text);
     let out = call(
-        vm,
-        json!({"action": "get", "name": name, "vm_path": "out.txt", "path": "got/out.txt"}),
+        get,
+        json!({"name": name, "vm_path": "out.txt", "path": "got/out.txt"}),
         &ctx,
     )
     .await;
@@ -165,13 +165,16 @@ async fn a_vm_from_start_to_finish() {
         std::fs::read_to_string(project.join("got/out.txt")).unwrap(),
         "HELLO FROM THE HOST\n"
     );
+    let out = call(get, json!({"name": name, "vm_path": "out.txt", "path": "in.txt"}), &ctx).await;
+    assert!(out.is_error && out.text.contains("already exists"), "{}", out.text);
     let out = call(
-        vm,
-        json!({"action": "get", "name": name, "vm_path": "out.txt", "path": "in.txt"}),
+        get,
+        json!({"name": name, "vm_path": "out.txt", "path": ".git/hooks/pre-commit"}),
         &ctx,
     )
     .await;
-    assert!(out.is_error && out.text.contains("already exists"), "{}", out.text);
+    assert!(out.is_error && out.text.contains("never copied into"), "{}", out.text);
+    assert!(!project.join(".git").exists());
     let out = call(
         vm,
         json!({"action": "put", "name": name, "path": "/etc/hostname", "vm_path": "x"}),

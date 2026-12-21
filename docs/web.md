@@ -155,11 +155,11 @@ read as UTF-8 when it is valid UTF-8 and as Windows-1252 otherwise, which is wha
 Every label browsers know works (Latin-1, Windows-1251, Shift JIS, GBK, UTF-16 and the rest). Bytes that don't decode
 become `�` rather than failing the call.
 
-**Redirects** are followed, up to five, as long as they stay on the same site: the same host (or the same host with or
-without `www.`) and the same port, from http to https or staying on one of them. A redirect to another site, or from
-https down to plain http, is not followed: the model is told where it leads and calls again with that address, so the
-person's rules, which are written per address, judge the new address before anything is fetched from it. A redirect to
-anything other than http or https is refused.
+**Redirects** are followed, up to five, as long as they stay on the same host and port, from http to https or staying
+on one of them. A redirect to another host (`example.com` to `www.example.com` included, since a rule may allow one
+and not the other), or from https down to plain http, is not followed: the model is told where it leads and calls
+again with that address, so the person's rules, which are written per address, judge the new address before anything
+is fetched from it. A redirect to anything other than http or https is refused.
 
 ## Rules
 
@@ -179,8 +179,18 @@ A rule with no pattern (`web_search` above) covers every call to that tool. Reme
 
 - Requests go through the proxy set in the environment (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), except requests to
   this machine and the local network, which go straight there: `localhost` and names under it, `*.local`, the
-  loopback, private (10/8, 172.16/12, 192.168/16) and link-local IPv4 ranges, and the IPv6 loopback, unique-local and
+  loopback, private (10/8, 172.16/12, 192.168/16), link-local (169.254/16), shared (100.64/10, used by carrier-grade
+  NAT and Tailscale), 0/8 and broadcast IPv4 addresses, and the IPv6 loopback, unspecified, unique-local and
   link-local ranges. A proxy can't reach those, and a SearXNG on your own network is the common case.
+- An address is local only by what it says. A public name that leads to a local address (a DNS answer of
+  `127.0.0.1`, the cloud metadata service at `169.254.169.254`, or a LAN address, which is how DNS rebinding reaches
+  internal services) is refused before anything is sent: `web_get` looks every name up first, at each redirect too,
+  and refuses it when any address it leads to is local. The connection then goes through a resolver that refuses
+  local addresses the same way, so a different answer when it connects can't get past the first look. Only the
+  proxy's own name may lead to a local address. When a name can't be looked up here (an environment where only the
+  proxy resolves names), the request goes to the proxy, which decides. To read a local server, give its local address
+  (`http://localhost:8080/`, `http://192.168.1.20/`), which the person's rules then judge as written. The SearXNG
+  address is the person's own setting and isn't held to this check.
 - TLS is rustls with the Mozilla root certificates built in; no OpenSSL and no system libraries are needed.
 - The User-Agent is `betty-web/<version>`: honest, so a site can tell what is asking. Some sites turn away anything
   that isn't a browser; the tool doesn't pretend to be one.

@@ -15,6 +15,13 @@
 //! bit and no flow control, and locked with `flock` so that two programs that respect the lock don't talk over each
 //! other. Everything is done with the system's own termios calls through the `nix` crate: there is no C library to
 //! install. Linux only for now; elsewhere the tool says it isn't supported.
+//!
+//! Only real serial devices are opened: the path is resolved (so a `/dev/serial/by-id` link leads to its device) and
+//! must name a character device directly in `/dev` that the kernel lists as serial hardware (it has
+//! `/sys/class/tty/<name>/device`) or that has a serial port's name (`ttyUSB0`, `ttyACM0`, `rfcomm0` and the like).
+//! This is checked before anything is opened, because opening the wrong device has effects of its own: `/dev/tty` or
+//! a `/dev/pts` terminal would put the person's own terminal in raw mode and read their keystrokes, and opening
+//! `/dev/watchdog` starts a watchdog that reboots the machine.
 
 use crate::args;
 use betty_core::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
@@ -47,6 +54,9 @@ pub struct Serial {
     session: String,
     /// Open ports, by their real path (a `/dev/serial/by-id` link and the device it leads to are the same port).
     ports: Mutex<BTreeMap<PathBuf, Arc<Port>>>,
+    /// Whether terminals that aren't serial hardware may be opened too (tests only; see
+    /// [`Serial::allowing_any_terminal`]).
+    any_terminal: bool,
 }
 
 /// An open port.
@@ -66,7 +76,17 @@ impl Serial {
             log_dir: log_dir.unwrap_or_else(default_log_dir),
             session: file_stamp(SystemTime::now()),
             ports: Mutex::new(BTreeMap::new()),
+            any_terminal: false,
         }
+    }
+
+    /// Also open terminals that aren't serial hardware, such as the far end of a pseudo-terminal. This exists for
+    /// tests, which stand a pseudo-terminal in for a port; nothing a person runs should use it, because it lets the
+    /// tool open their own terminal.
+    #[doc(hidden)]
+    pub fn allowing_any_terminal(mut self) -> Self {
+        self.any_terminal = true;
+        self
     }
 
     /// The folder the logs are written in.
@@ -87,8 +107,12 @@ impl Serial {
     }
 
     /// Open `name` at `baud`, or change the speed of a port already open. Returns the port and what was done.
+    ///
+    /// The speed and the device are both checked before an open port is touched, so a bad speed or path leaves a
+    /// port that is already open as it was.
     fn open(&self, name: &str, baud: u32) -> Result<(Arc<Port>, String), String> {
-        let key = real_path(name);
+        imp::check_speed(baud)?;
+        let key = imp::serial_device(name, self.any_terminal)?;
         if let Some(port) = self.get(&key) {
             if port.baud == baud {
                 return Ok((port, format!("{name} is already open at {baud} baud.")));
@@ -96,22 +120,15 @@ impl Serial {
             self.ports.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
             port.note(&format!("closed to reopen at {baud} baud"));
         }
-        let device = imp::Device::open(name, baud)?;
-        std::fs::create_dir_all(&self.log_dir).map_err(|e| {
-            format!(
-                "Opened {name}, but couldn't create the log folder {}: {e}. Nothing was sent.",
-                self.log_dir.display()
-            )
-        })?;
-        let log_path = self
-            .log_dir
-            .join(format!("{}-{}.log", port_file_name(name), self.session));
-        let log = Log::open(&log_path).map_err(|e| {
-            format!(
-                "Opened {name}, but couldn't write its log {}: {e}. Nothing was sent.",
-                log_path.display()
-            )
-        })?;
+        // The resolved path is opened, not the name given, so a link changed after the check can't redirect the open.
+        let device = imp::Device::open(&key, name, baud)?;
+        // The log's folder isn't named to the model (its path names the program); the docs say where it is.
+        std::fs::create_dir_all(&self.log_dir)
+            .map_err(|e| format!("Opened {name}, but couldn't create the serial log folder: {e}. Nothing was sent."))?;
+        let log_file = format!("{}-{}.log", port_file_name(name), self.session);
+        let log_path = self.log_dir.join(&log_file);
+        let log = Log::open(&log_path)
+            .map_err(|e| format!("Opened {name}, but couldn't write its log {log_file}: {e}. Nothing was sent."))?;
         let port = Arc::new(Port {
             name: name.to_string(),
             baud,
@@ -126,8 +143,8 @@ impl Serial {
         Ok((
             port,
             format!(
-                "Opened {name} at {baud} baud, 8N1, no flow control. Every byte is logged to {}.",
-                log_path.display()
+                "Opened {name} at {baud} baud, 8N1, no flow control. Every byte is logged to {log_file} in the \
+                 serial log folder."
             ),
         ))
     }
@@ -404,7 +421,12 @@ impl Tool for SerialTool {
     fn changes_things(&self) -> bool {
         true
     }
+    /// The port, which is what rules match (`serial(/dev/ttyUSB0)`); for the list action, which opens nothing, the
+    /// word `list`, so that a rule `serial(list)` can allow listing alone.
     fn subject(&self, args: &Value) -> Option<String> {
+        if args::opt_text(args, "action").is_some_and(|a| a.trim().eq_ignore_ascii_case("list")) {
+            return Some("list".into());
+        }
         args::opt_text(args, "port").map(port_path)
     }
     fn call<'a>(&'a self, args: &'a Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
@@ -567,8 +589,11 @@ mod imp {
     use std::{
         fs::File,
         io::{Read, Write},
-        os::{fd::AsFd, unix::fs::OpenOptionsExt},
-        path::Path,
+        os::{
+            fd::AsFd,
+            unix::fs::{FileTypeExt, OpenOptionsExt},
+        },
+        path::{Path, PathBuf},
         time::{Duration, Instant},
     };
 
@@ -614,19 +639,89 @@ mod imp {
         })
     }
 
+    /// The speed for `baud`, or why it can't be used.
+    pub fn check_speed(baud: u32) -> Result<BaudRate, String> {
+        speed(baud).ok_or_else(|| {
+            format!(
+                "{baud} baud isn't a standard speed. Use one of 9600, 19200, 38400, 57600, 115200, 230400, 460800, \
+                 921600, 1000000, 1500000 or 2000000 (or a slower standard one)."
+            )
+        })
+    }
+
+    /// Names of serial ports, each followed by a number: USB adapters, USB modems and boards, the Raspberry Pi's and
+    /// the PC's UARTs, Exar and WCH adapters, Bluetooth serial and a USB gadget's serial port.
+    const SERIAL_NAMES: [&str; 8] = [
+        "ttyUSB",
+        "ttyACM",
+        "ttyAMA",
+        "ttyS",
+        "ttyXRUSB",
+        "ttyCH343USB",
+        "rfcomm",
+        "ttyGS",
+    ];
+
+    /// Whether a device directly in `/dev`, by its name, is a serial port: never the controlling terminal, a console,
+    /// a virtual console or the pseudo-terminal master; otherwise a serial port's name, or a terminal the kernel lists
+    /// with hardware behind it (`/sys/class/tty/<name>/device`), which pseudo-terminals and consoles don't have.
+    pub(super) fn is_serial_name(name: &str) -> bool {
+        let digits_after = |prefix: &str| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        };
+        if name.is_empty()
+            || name.contains('/')
+            || ["tty", "console", "ptmx", "ttyprintk"].contains(&name)
+            || digits_after("tty")
+        {
+            return false;
+        }
+        SERIAL_NAMES.iter().any(|p| digits_after(p)) || Path::new(&format!("/sys/class/tty/{name}/device")).exists()
+    }
+
+    /// The real path of the port `name`, once it is known to be a serial device (or, with `any_terminal`, any
+    /// character device), without opening it.
+    pub fn serial_device(name: &str, any_terminal: bool) -> Result<PathBuf, String> {
+        let path = std::fs::canonicalize(name).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("There is no {name}. The list action shows the ports there are."),
+            std::io::ErrorKind::PermissionDenied => format!("Not allowed to open {name}. {GROUP_HINT}"),
+            _ => format!("Couldn't find {name}: {e}."),
+        })?;
+        let not_serial = || {
+            format!(
+                "{name} isn't a serial port. Only serial devices such as /dev/ttyUSB0 or /dev/ttyACM0 are opened, \
+                 never a terminal, a console or another kind of device; the list action shows the ports there are."
+            )
+        };
+        let is_char_device = std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_char_device());
+        if !is_char_device {
+            return Err(not_serial());
+        }
+        if any_terminal {
+            return Ok(path);
+        }
+        let short = path
+            .strip_prefix("/dev")
+            .ok()
+            .and_then(|p| p.to_str())
+            .unwrap_or_default();
+        if is_serial_name(short) {
+            Ok(path)
+        } else {
+            Err(not_serial())
+        }
+    }
+
     impl Device {
-        pub fn open(name: &str, baud: u32) -> Result<Device, String> {
-            let Some(rate) = speed(baud) else {
-                return Err(format!(
-                    "{baud} baud isn't a standard speed. Use one of 9600, 19200, 38400, 57600, 115200, 230400, \
-                     460800, 921600, 1000000, 1500000 or 2000000 (or a slower standard one)."
-                ));
-            };
+        /// Open the device at `path` (already checked by [`serial_device`]), calling it `name` in messages.
+        pub fn open(path: &Path, name: &str, baud: u32) -> Result<Device, String> {
+            let rate = check_speed(baud)?;
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .custom_flags((OFlag::O_NOCTTY | OFlag::O_NONBLOCK).bits())
-                .open(name)
+                .open(path)
                 .map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => {
                         format!("There is no {name}. The list action shows the ports there are.")
@@ -824,14 +919,25 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use std::time::Duration;
+    use std::{
+        path::{Path, PathBuf},
+        time::Duration,
+    };
 
     const NOT_HERE: &str = "Serial ports are only supported on Linux so far.";
 
     pub struct Device;
 
+    pub fn check_speed(_baud: u32) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+
+    pub fn serial_device(_name: &str, _any_terminal: bool) -> Result<PathBuf, String> {
+        Err(NOT_HERE.into())
+    }
+
     impl Device {
-        pub fn open(_name: &str, _baud: u32) -> Result<Device, String> {
+        pub fn open(_path: &Path, _name: &str, _baud: u32) -> Result<Device, String> {
             Err(NOT_HERE.into())
         }
         pub fn write_all(&self, _bytes: &[u8], _limit: Duration) -> Result<usize, (usize, String)> {
@@ -880,6 +986,54 @@ mod tests {
         // 2026-12-20 is day 20807 since the epoch.
         assert_eq!(civil(20_807), (2026, 12, 20));
         assert_eq!(civil(11_016), (2000, 2, 29));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_serial_devices_count() {
+        for name in [
+            "ttyUSB0",
+            "ttyACM12",
+            "ttyAMA0",
+            "ttyS3",
+            "ttyXRUSB0",
+            "ttyCH343USB1",
+            "rfcomm0",
+            "ttyGS0",
+        ] {
+            assert!(imp::is_serial_name(name), "{name}");
+        }
+        for name in [
+            "tty",
+            "tty0",
+            "tty7",
+            "console",
+            "ptmx",
+            "ttyprintk",
+            "pts/3",
+            "watchdog",
+            "watchdog0",
+            "null",
+            "",
+            "ttyUSB",
+            "ttyUSBx",
+        ] {
+            assert!(!imp::is_serial_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn listing_has_its_own_subject() {
+        let tool = SerialTool(Arc::new(Serial::new(Some(std::env::temp_dir()))));
+        assert_eq!(tool.subject(&json!({"action": "list"})).as_deref(), Some("list"));
+        assert_eq!(
+            tool.subject(&json!({"action": " List ", "port": "ttyUSB0"})).as_deref(),
+            Some("list")
+        );
+        assert_eq!(
+            tool.subject(&json!({"action": "open", "port": "ttyUSB0"})).as_deref(),
+            Some("/dev/ttyUSB0")
+        );
     }
 
     #[test]

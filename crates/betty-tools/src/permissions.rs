@@ -799,6 +799,14 @@ fn is_protected(project: &Path, path: &Path) -> bool {
     if has_named(within_real) || has_named(within) {
         return true;
     }
+    // The project's model profiles: in a trusted project, a profile there can name a server command to run.
+    let first_is_profiles =
+        |p: &Path| matches!(p.components().next(), Some(Component::Normal(n)) if n.eq_ignore_ascii_case("profiles"));
+    if (real.starts_with(&real_project) && first_is_profiles(within_real))
+        || (path.starts_with(project) && first_is_profiles(within))
+    {
+        return true;
+    }
     let config_dirs = settings::user_settings_path()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .into_iter()
@@ -853,6 +861,21 @@ fn describe(call: &ToolCall, kind: ToolKind, subject: Option<&str>) -> (String, 
             (format!("run Python ({} lines)", lines.len()), Some(shown))
         }
         (ToolKind::Execute, _) => (format!("run: {}", subject.unwrap_or("")), None),
+        (ToolKind::Network, "vm_internet") => {
+            let on = args::opt_bool(args, "on").unwrap_or(false);
+            let name = args::opt_text(args, "name").unwrap_or("");
+            if on {
+                (
+                    format!("switch the internet on for the VM {name}"),
+                    Some(
+                        "  The VM can then reach the internet, and services on this computer and its local network."
+                            .into(),
+                    ),
+                )
+            } else {
+                (format!("switch the internet off for the VM {name}"), None)
+            }
+        }
         (ToolKind::Edit, "edit") => {
             let old = args::opt_text(args, "old_text").unwrap_or("");
             let new = args::opt_text(args, "new_text").unwrap_or("");

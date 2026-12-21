@@ -166,7 +166,7 @@ impl Abilities {
             }
         };
 
-        let vm_names = ["vm", "vm_run", "vm_internet"];
+        let vm_names = ["vm", "vm_get", "vm_run", "vm_internet"];
         let vms = if vm_names.iter().all(|n| disabled(n)) {
             None
         } else if installed(qemu_program()) && installed("qemu-img") && installed("ssh") {

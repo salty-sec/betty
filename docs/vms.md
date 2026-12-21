@@ -11,12 +11,12 @@ official cloud image, which is downloaded once (about 600 MB) and checked agains
 
 ## The tools
 
-There are three. Their descriptions are kept short, because the model reads them before every answer.
+There are four. Their descriptions are kept short, because the model reads them before every answer.
 
-**`vm`** does everything to a VM except run commands in it. Arguments: `action` (one of the actions below), `name`
+**`vm`** does everything to a VM except run commands in it and copy files out of it. Arguments: `action` (one of the actions below), `name`
 (lower-case letters, digits and hyphens, at most 32 characters, like `build-1`), and what the action needs:
-`snapshot`, `path` (a file in the project), `vm_path` (a path in the VM; relative paths start in the VM user's home
-folder), `memory` (megabytes) and `cpus`.
+`snapshot`, `path` (a file in the project) and `vm_path` (a path in the VM; relative paths start in the VM user's home
+folder) for `put`, `memory` (megabytes) and `cpus`.
 
 | Action | What it does |
 |---|---|
@@ -29,11 +29,19 @@ folder), `memory` (megabytes) and `cpus`.
 | `revert` | Goes back to a snapshot. A running VM reverted to a full snapshot carries on from that moment. A running VM reverted to a disk-only snapshot is switched off, reverted and started again. A stopped VM's disk is reverted, and it boots afresh when started. |
 | `screen` | Returns a picture (PNG) of the VM's screen, for a model that can see. Useful when a VM doesn't answer SSH: the console usually says why. |
 | `put` | Copies a file from the project into the VM (`path` to `vm_path`), making the folders it needs, and checks that every byte arrived. |
-| `get` | Copies a file out of the VM into the project (`vm_path` to `path`). It only ever makes a new file: it refuses to replace one that exists. |
+
+**`vm_get`** copies a file out of a running VM into the project. Arguments: `name`, `vm_path` (the file in the VM) and
+`path` (the new file in the project). It only ever makes a new file: it refuses to replace one that exists, and the
+copy is written to a new temporary file beside the destination and then linked into place in a way that fails,
+rather than replace anything, if something appeared there meanwhile. Neither step follows a symbolic link, so a link
+planted at either name can't redirect the write. It also never writes into a folder that holds settings or code that
+runs later: anything under a `.git`, `.betty` or `.claude` folder, or in the project's `profiles/` folder (where model
+profiles are read from in a trusted project, and a profile's `[server]` table names a command to run). A file made
+inside the VM must not be able to plant a git hook, a setting or a server command.
 
 Files are copied one at a time, up to 2 GB each; a folder can be packed with `tar` first. Copies only go to and from
-inside the project folder (symbolic links are followed, so a link pointing out of the project doesn't count as
-inside).
+inside the project folder (symbolic links are followed, dangling ones included, so a link pointing out of the
+project, or into one of the folders above, doesn't count as inside).
 
 **`vm_run`** runs a bash command in a running VM and returns its output (standard output and standard error together,
 in the order they were written) and its exit code. Arguments: `name`, `command`, and `timeout` in seconds (300 by
@@ -50,16 +58,24 @@ starts with its internet off, including after a restart, so it is only ever on w
 
 `vm` and `vm_run` are of the *isolated* kind: what they do happens inside a machine that can't reach your system or
 your network, so they run without asking in every permission mode, plan mode included, the same way a command inside
-the sandbox does. Two things touch the project, and both are limited: `put` only reads a project file, and `get`
-only creates new files, never replacing one. `vm_internet` is of the *network* kind, so turning a VM's internet on
-asks first in the default mode, like any other tool that reaches out. Permission rules can name them as usual: the
-rule subject of `vm_run` is the command, of `vm` the action and the VM's name (and the path for `put` and `get`), and
-of `vm_internet` the name and `on` or `off`, so `vm_internet(*on)` matches turning any VM's internet on.
+the sandbox does. The one way they touch the project is `put`, which only reads a project file and sends it into the
+VM, as `read` reads one. It can't see your permission rules, so a deny rule on `read` (such as `read(.env)`) doesn't
+stop `put`; deny `vm(put*)` as well to keep a file out of VMs.
+
+`vm_get` writes to the project, so it is of the *edit* kind, with the destination as its subject: it is judged
+exactly as `write` to that path would be. It asks first in the default mode, goes ahead in the accept-edits mode for
+a path inside the project, is refused in plan mode, and rules name it by path (`vm_get(out/*)`). Besides that, it
+refuses the folders listed above whatever the mode.
+
+`vm_internet` is of the *network* kind, so turning a VM's internet on asks first in the default mode, like any other
+tool that reaches out. Permission rules can name the tools as usual: the rule subject of `vm_run` is the command, of
+`vm` the action and the VM's name (and the path for `put`), of `vm_get` the project path, and of `vm_internet` the
+name and `on` or `off`, so `vm_internet(*on)` matches turning any VM's internet on.
 
 ## How a VM is cut off
 
 - **Its own disk.** A VM's disk is a thin copy-on-write layer over the base image, which is kept read-only and never
-  written. Nothing of yours is shared with the VM: no folders are mounted, and files only cross with `put` and `get`.
+  written. Nothing of yours is shared with the VM: no folders are mounted, and files only cross with `put` and `vm_get`.
 - **SSH only, and only from this machine.** The VM has two network cards, both using QEMU's user-mode networking
   (which needs no root and changes nothing in your network setup). The first is in QEMU's restricted mode: the VM
   can't reach anything through it, and its one use is a single port on your machine's loopback address
@@ -78,7 +94,9 @@ of `vm_internet` the name and `on` or `off`, so `vm_internet(*on)` matches turni
 
 ## Where VMs are kept, and how long they run
 
-Everything is under `$XDG_DATA_HOME/betty/vms` (usually `~/.local/share/betty/vms`), a folder only you can open:
+Everything is under `$XDG_DATA_HOME/betty/vms` (usually `~/.local/share/betty/vms`), a folder only you can open. Its
+path is written as `<VM folder>` in what the tools tell the model, since the model has no use for it and text the
+tools return never names Betty:
 
 ```text
 vms/
@@ -171,7 +189,14 @@ The base image is downloaded through the proxy in `HTTPS_PROXY`, if one is set, 
   writing to it is stopped.
 - **Stopping the person's turn** stops waiting for a command, and the SSH connection is closed; the command itself
   carries on in the VM until its own time limit.
-- **With the internet on, the VM shares your machine's network** the way any program on it would (it can reach your
-  local network too). Turn it off again when the download or install is done.
+- **With the internet on, the VM can reach services on this computer, not only the internet.** QEMU's user-mode
+  network passes the VM's connections to its gateway address (`10.0.3.2`) to this computer's own loopback address,
+  so a VM with its internet on can reach every program listening on `127.0.0.1`: a model server, a notebook server,
+  a development server, Docker's TCP socket if it is switched on. QEMU has no option to turn that off on its own
+  (`restrict=on` cuts off the internet too), and a rule inside the VM wouldn't hold, since the VM's user can change
+  it. It also shares your machine's network the way any program on it would, so it can reach your local network.
+  `vm_internet` tells the model this when it turns the internet on. So: approve turning it on only for a download or
+  an install, turn it off again straight after, and don't leave a local service that runs code (a notebook server
+  without a token, say) listening while it is on.
 - **No pictures without a screen**: `screen` shows the VM's text console, which is the login prompt unless something
   is wrong; Ubuntu's cloud image has no desktop.

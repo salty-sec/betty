@@ -236,3 +236,133 @@ async fn a_local_server_can_be_used() {
     assert!(out.is_error && out.text.contains("Start the server"), "{}", out.text);
     pages.shutdown().await;
 }
+
+/// A server on this computer that only counts the requests it gets, standing in for a service a page must not
+/// reach (a model server, a notebook server).
+async fn counter() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+    (port, hits)
+}
+
+/// A server on this computer that answers every request with `page`.
+async fn serve_page(page: String) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let page = page.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_moves_itself_out_of_the_project_shows_nothing_from_there() {
+    let Some(browser) = browser_or_skip() else { return };
+    let dir = project("leave");
+    // A file beside the project, which no page in it may show.
+    let secret = dir.with_extension("secret.txt");
+    std::fs::write(&secret, "the secret words").unwrap();
+    let target = url::Url::from_file_path(&secret).unwrap();
+    std::fs::write(
+        dir.join("leave.html"),
+        format!("<!doctype html><title>Leaving</title><script>location.replace('{target}')</script>"),
+    )
+    .unwrap();
+    let mut config = PageConfig::new(&dir);
+    config.browser = Some(browser);
+    config.sandbox = Some(false);
+    // Even with outside requests allowed.
+    config.allow_external = true;
+    let pages = Arc::new(Pages::new(config));
+    for tool in ["read_page", "look_at_page"] {
+        let out = call(&pages, tool, json!({"url": "leave.html"})).await;
+        assert!(!out.text.contains("the secret words"), "{}", out.text);
+        // Either the request check refused the move (the browser shows its error page) or the page check caught it.
+        assert!(
+            (out.is_error && out.text.contains("may not show")) || out.text.contains("blocked"),
+            "{}",
+            out.text
+        );
+        let again = call(&pages, "read_page", json!({})).await;
+        assert!(!again.text.contains("the secret words"), "{}", again.text);
+    }
+    let _ = std::fs::remove_file(&secret);
+    pages.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_never_reach_other_local_servers() {
+    use std::sync::atomic::Ordering;
+    let Some(browser) = browser_or_skip() else { return };
+    let dir = project("ports");
+    let (other, hits) = counter().await;
+    let reach = format!(
+        "<img src=\"http://127.0.0.1:{other}/ping.png\">\
+         <script>fetch('http://localhost:{other}/api/generate', {{method: 'POST', body: 'x', mode: 'no-cors'}})\
+         .catch(() => {{}});</script>"
+    );
+    std::fs::write(
+        dir.join("reach.html"),
+        format!("<!doctype html><title>Reach</title>{reach}"),
+    )
+    .unwrap();
+    let pages = pages(&dir, browser);
+
+    // A page opened as a file reaches no local port, whether looked at or checked after an edit.
+    let out = call(&pages, "look_at_page", json!({"url": "reach.html"})).await;
+    assert!(
+        out.text.contains("blocked (not this page's own files or server)"),
+        "{}",
+        out.text
+    );
+    let problems = pages.page_errors(&dir.join("reach.html")).await.unwrap();
+    assert!(
+        problems.iter().any(|p| p.contains("not this page's own")),
+        "{problems:?}"
+    );
+
+    // A page served on one port reaches that port only.
+    let port = serve_page(format!("<!doctype html><title>Served</title>{reach}")).await;
+    let out = call(&pages, "read_page", json!({"url": format!("http://localhost:{port}/")})).await;
+    assert!(out.text.contains("\"Served\""), "{}", out.text);
+    assert!(
+        out.text.contains("blocked (not this page's own files or server)"),
+        "{}",
+        out.text
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a page reached another local server");
+    pages.shutdown().await;
+}

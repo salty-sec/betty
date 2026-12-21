@@ -35,7 +35,9 @@ impl WebSearchTool {
         let base = base.strip_suffix("/search").unwrap_or(base).to_string();
         WebSearchTool {
             base,
-            http: Http::new(config),
+            // The address is the person's own setting, often a name on their own network, so it isn't held to the
+            // check that a public name doesn't lead somewhere local.
+            http: Http::for_configured_server(config),
         }
     }
 

@@ -6,7 +6,8 @@
 //!   TypeScript, C and C++, Rust, Java, shell, JSON) and any syntax errors are added to what the model is shown, so
 //!   it fixes them straight away instead of three steps later. A web page is loaded by a page checker, when one is
 //!   given, and its console errors and failed loads are reported the same way. See [`syntax`] for how each language
-//!   is checked; none of them runs the project's code.
+//!   is checked; none of those runs the project's code. Loading a page does run its scripts, in the page checker's
+//!   browser and under its rules for what a page may load.
 //! - **When the model finishes**, if it changed the project's files since the project's own check (its tests: `cargo
 //!   test`, `npm test`, and so on) last ran and passed, it is sent back to run it and fix what fails.
 //!
@@ -276,30 +277,45 @@ fn truthy(v: &serde_json::Value) -> bool {
 /// doesn't: making the model run a long test suite after fixing a typo in the readme wastes the person's time. (A
 /// project whose tests read its prose, such as Rust doctests pulled in from the readme, is the rare exception; the
 /// model still runs the check after any code change.)
+///
+/// Prose is a file with a prose extension (`.md`, `.rst` and the like), or a file whose name, before its first dot,
+/// is exactly one of the usual prose names (`README`, `LICENSE`, `TODO`, `LICENSE-MIT` and the like) with no
+/// extension or `.txt`. Comparing whole names matters: `todo.rs`, `notes.py`, `changes.ts` and `readme_gen.py` are
+/// code, and a file with any other extension always counts.
 fn counts_as_change(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     if matches!(ext.as_deref(), Some("md" | "markdown" | "rst" | "adoc" | "org")) {
         return false;
+    }
+    // `.txt` isn't prose as such (CMakeLists.txt, requirements.txt), so only the names below are.
+    if !matches!(ext.as_deref(), None | Some("txt")) {
+        return true;
     }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_uppercase();
-    // `.txt` isn't prose as such (CMakeLists.txt, requirements.txt), so only these names are.
-    ![
+    let stem = name.split('.').next().unwrap_or("");
+    let prose = [
         "README",
         "LICENSE",
         "LICENCE",
         "COPYING",
         "AUTHORS",
+        "CONTRIBUTORS",
+        "CONTRIBUTING",
         "CHANGELOG",
         "CHANGES",
+        "NEWS",
         "NOTES",
         "TODO",
-    ]
-    .iter()
-    .any(|p| name.starts_with(p))
+    ];
+    // Licences often come in several files named after the licence: LICENSE-MIT, LICENSE-APACHE.
+    let licence_variant = ["LICENSE-", "LICENCE-", "COPYING-"]
+        .iter()
+        .any(|p| stem.strip_prefix(p).is_some_and(|rest| !rest.is_empty()));
+    !(prose.contains(&stem) || licence_variant)
 }
 
 /// The note the model reads when a file has syntax errors.
@@ -433,6 +449,23 @@ mod tests {
         assert!(counts_as_change(Path::new("requirements.txt")));
         assert!(!counts_as_change(Path::new("docs/guide.rst")));
         assert!(!counts_as_change(Path::new("NOTES.txt")));
+        assert!(!counts_as_change(Path::new("TODO")));
+        assert!(!counts_as_change(Path::new("LICENSE-MIT")));
+        assert!(!counts_as_change(Path::new("docs/CHANGELOG")));
+        // Code whose name starts like a prose name is still code.
+        for code in [
+            "src/todo.rs",
+            "notes.py",
+            "changes.ts",
+            "authors.js",
+            "license_check.go",
+            "readme_gen.py",
+            "README.py",
+            "LICENSE.rs",
+            "todo_list",
+        ] {
+            assert!(counts_as_change(Path::new(code)), "{code}");
+        }
     }
 
     #[tokio::test]

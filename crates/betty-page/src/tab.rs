@@ -55,6 +55,9 @@ pub(crate) enum Kind {
     Failed,
     /// A request refused because it would have left the computer.
     Blocked,
+    /// A request refused because it would have left the page's own place on this computer: a file outside the
+    /// project, a local port from a page opened as a file, another local port from a served page.
+    OffSite,
     /// A dialog the page opened (`alert`, `confirm`, `prompt`).
     Dialog,
 }
@@ -128,6 +131,33 @@ impl State {
 pub(crate) struct Policy {
     pub project: PathBuf,
     pub allow_external: bool,
+    /// The place the tab was last asked to open ([`rules::Scope`]), shared with the tab's event handler, so each
+    /// request is judged against the page it comes from. Set before every load the tools start.
+    pub scope: Arc<Mutex<Option<rules::Scope>>>,
+}
+
+impl Policy {
+    pub(crate) fn new(project: PathBuf, allow_external: bool) -> Policy {
+        Policy {
+            project,
+            allow_external,
+            scope: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn scope(&self) -> Option<rules::Scope> {
+        match self.scope.lock() {
+            Ok(s) => *s,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn set_scope(&self, scope: Option<rules::Scope>) {
+        match self.scope.lock() {
+            Ok(mut s) => *s = scope,
+            Err(poisoned) => *poisoned.into_inner() = scope,
+        }
+    }
 }
 
 pub(crate) struct Tab {
@@ -187,15 +217,14 @@ impl Tab {
         };
         let s = Some(tab.session.as_str());
         let c = &tab.conn;
-        if !tab.policy.allow_external {
-            // Every request stops for a check before it goes out (see handle_events).
-            c.call(
-                s,
-                "Fetch.enable",
-                json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
-            )
-            .await?;
-        }
+        // Every request stops for a check before it goes out (see handle_events), outside requests allowed or not:
+        // files outside the project and other local ports are refused either way.
+        c.call(
+            s,
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+        )
+        .await?;
         for method in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
             c.call(s, method, json!({})).await?;
         }
@@ -301,6 +330,50 @@ impl Tab {
         }
         self.settle(Duration::from_secs(3)).await;
         Ok(in_time)
+    }
+
+    /// The address of the page the tab shows now, asked of the browser itself, so a page that has only just moved
+    /// is caught before its event has been handled. None when the browser didn't say.
+    pub(crate) async fn current_url(&self) -> Option<String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await.ok()?;
+        let frame = &tree["frameTree"]["frame"];
+        let mut url = frame["url"].as_str()?.to_string();
+        if let Some(fragment) = frame["urlFragment"].as_str() {
+            url.push_str(fragment);
+        }
+        Some(url)
+    }
+
+    /// Check that the page the tab shows is one it may show (a file in the project, or the local server it was
+    /// opened on; [`rules::page_allowed`]). A page can move itself, by script or a link, and the browser may load a
+    /// file without letting the request check see it, so this runs after every load and action, before anything
+    /// from the page is reported. When the page is somewhere it may not be, the tab is sent to an empty page and the
+    /// error says where the page went, and nothing from it is returned.
+    pub(crate) async fn check_page(&self) -> Result<(), String> {
+        let seen = self.snapshot(|s| s.url.clone());
+        let now = self.current_url().await;
+        let scope = self.policy.scope();
+        let project = &self.policy.project;
+        let allowed = |url: &str| rules::page_allowed(url, project, self.policy.allow_external, scope);
+        let Some(bad) = [Some(seen), now].into_iter().flatten().find(|u| !allowed(u)) else {
+            return Ok(());
+        };
+        let _ = self
+            .conn
+            .call_for(
+                Some(&self.session),
+                "Page.navigate",
+                json!({"url": "about:blank"}),
+                Duration::from_secs(5),
+            )
+            .await;
+        self.wait_until(Duration::from_secs(2), |s| s.url == "about:blank")
+            .await;
+        Err(format!(
+            "The page went to {}, which the page tools may not show (only files in the project, or the local server \
+             the page was opened from), so it was closed and nothing from it is reported. Open the page again with url.",
+            rules::display_url(&bad, project)
+        ))
     }
 
     /// The tab's navigation counts now, to compare with after an action.
@@ -508,10 +581,12 @@ pub(crate) fn apply(s: &mut State, event: &Event, policy: &Policy) -> Option<(&'
         "Fetch.requestPaused" => {
             let id = p["requestId"].clone();
             let url = p["request"]["url"].as_str().unwrap_or_default();
-            if rules::request_allowed(url, &policy.project, policy.allow_external) {
-                return Some(("Fetch.continueRequest", json!({"requestId": id})));
-            }
-            s.push(Kind::Blocked, rules::display_url(url, &policy.project));
+            let kind = match rules::judge(url, &policy.project, policy.allow_external, policy.scope()) {
+                rules::Verdict::Allow => return Some(("Fetch.continueRequest", json!({"requestId": id}))),
+                rules::Verdict::NotLocal => Kind::Blocked,
+                rules::Verdict::OffSite => Kind::OffSite,
+            };
+            s.push(kind, rules::display_url(url, &policy.project));
             return Some((
                 "Fetch.failRequest",
                 json!({"requestId": id, "errorReason": "BlockedByClient"}),
@@ -736,10 +811,47 @@ mod tests {
     use super::*;
 
     fn policy() -> Policy {
-        Policy {
-            project: PathBuf::from("/home/me/site"),
-            allow_external: false,
-        }
+        Policy::new(PathBuf::from("/home/me/site"), false)
+    }
+
+    fn paused(s: &mut State, p: &Policy, url: &str) -> &'static str {
+        let event = ev(
+            "Fetch.requestPaused",
+            json!({"requestId": "r", "request": {"url": url}}),
+        );
+        apply(s, &event, p).unwrap().0
+    }
+
+    #[test]
+    fn requests_are_kept_to_the_page_s_own_place() {
+        let mut s = State::default();
+        let p = policy();
+        p.set_scope(Some(rules::Scope::File));
+        assert_eq!(
+            paused(&mut s, &p, "http://localhost:11434/api/generate"),
+            "Fetch.failRequest"
+        );
+        assert_eq!(s.log.back().unwrap().kind, Kind::OffSite);
+        assert_eq!(
+            paused(&mut s, &p, "file:///home/me/.ssh/id_ed25519"),
+            "Fetch.failRequest"
+        );
+        assert_eq!(s.log.back().unwrap().kind, Kind::OffSite);
+        // Outside requests allowed: still no local port for a file page.
+        let open = Policy::new(PathBuf::from("/home/me/site"), true);
+        open.set_scope(Some(rules::Scope::File));
+        assert_eq!(paused(&mut s, &open, "http://127.0.0.1:8888/"), "Fetch.failRequest");
+        assert_eq!(
+            paused(&mut s, &open, "https://cdn.example.com/x.js"),
+            "Fetch.continueRequest"
+        );
+        // A served page reaches its own port only.
+        p.set_scope(Some(rules::Scope::Server { port: 3000 }));
+        assert_eq!(paused(&mut s, &p, "http://localhost:3000/api"), "Fetch.continueRequest");
+        assert_eq!(paused(&mut s, &p, "http://localhost:8888/api"), "Fetch.failRequest");
+        assert_eq!(s.log.back().unwrap().text, "http://localhost:8888/api");
+        assert_eq!(paused(&mut s, &p, "https://example.com/"), "Fetch.failRequest");
+        assert_eq!(s.log.back().unwrap().kind, Kind::Blocked);
     }
 
     fn ev(method: &str, params: Value) -> Event {

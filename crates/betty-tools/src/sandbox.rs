@@ -213,6 +213,9 @@ impl Sandbox {
                 c
             }
         };
+        for name in secret_variables() {
+            cmd.env_remove(name);
+        }
         cmd.current_dir(cwd);
         cmd
     }
@@ -312,6 +315,36 @@ system setting for you to choose, such as `sudo sysctl kernel.apparmor_restrict_
 const NAMESPACE_HINT: &str = "On Ubuntu 24.04 and later, AppArmor stops programs from making these namespaces unless \
 a profile allows it; allowing it is a system setting for you to choose: an AppArmor profile for the betty program \
 that allows `userns`, or `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`";
+
+/// Variables named by [`hide_variables`]: the model server's key, which commands have no use for.
+static HIDDEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keep these variables out of every command's environment (and so out of anything a command could print into the
+/// conversation and the session log): the session calls it with the model profile's key variable.
+pub fn hide_variables(names: &[String]) {
+    if let Ok(mut h) = HIDDEN.lock() {
+        for n in names.iter().filter(|n| !n.is_empty()) {
+            if !h.contains(n) {
+                h.push(n.clone());
+            }
+        }
+    }
+}
+
+/// The variables taken out of every command's environment: those [`hide_variables`] named, and any whose name ends
+/// in `_API_KEY`, the usual name for a model service's key.
+fn secret_variables() -> Vec<String> {
+    let mut names: Vec<String> = HIDDEN.lock().map(|h| h.clone()).unwrap_or_default();
+    for (k, _) in std::env::vars_os() {
+        if let Some(k) = k.to_str()
+            && k.ends_with("_API_KEY")
+            && !names.iter().any(|n| n == k)
+        {
+            names.push(k.to_string());
+        }
+    }
+    names
+}
 
 /// The variables that tell a program where the person's session bus, display, ssh-agent and gpg-agent are. They are
 /// taken out of a sandboxed command's environment, as their sockets are hidden from it.

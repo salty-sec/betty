@@ -106,8 +106,18 @@ command port, a USB-to-serial adapter. Arguments:
   only when `wait_ms` is given. At most 60,000.
 - `max_bytes`: the most bytes one read returns, 16,384 by default and at most 1 MB.
 
-It changes things, so it asks first unless the person's rules allow it. A rule can name the tool (`serial`) or one port
-(`serial(/dev/ttyUSB0)`); the port is what rules match.
+It changes things, so it asks first unless the person's rules allow it, even for `list`. A rule can name the tool
+(`serial`) or one port (`serial(/dev/ttyUSB0)`); the port, as given, is what rules match. For `list`, which opens
+nothing, rules match the word `list` instead, so `serial(list)` allows listing ports without allowing anything else.
+
+Only real serial devices are opened. Before anything is opened, the port's path is resolved (so a name under
+`/dev/serial/by-id/` leads to its device), and it must be a character device directly in `/dev` that the kernel lists
+as serial hardware (it has `/sys/class/tty/<name>/device`) or that has a serial port's name: `ttyUSB*`, `ttyACM*`,
+`ttyAMA*`, `ttyS*`, `ttyXRUSB*`, `ttyCH343USB*`, `rfcomm*` or `ttyGS*`, each followed by a number. The controlling
+terminal (`/dev/tty`), the consoles (`/dev/console`, `/dev/tty1` and so on), pseudo-terminals (`/dev/pts/*`,
+`/dev/ptmx`) and every other device are refused. This matters because opening the wrong device does something by
+itself: opening the person's own terminal would put it in raw mode and read their keystrokes, and opening
+`/dev/watchdog` starts a watchdog that reboots the machine when nobody feeds it.
 
 What each action does:
 
@@ -117,8 +127,9 @@ What each action does:
   are marked, with how to fix it. It also lists the ports open in this session.
 - **`open`** opens a port and sets it up: raw mode (no echo, no line editing, no translation of line ends), the speed
   given, 8 data bits, no parity, one stop bit, no flow control. The port stays open, between calls, until it is closed
-  or the session ends. Opening a port that is already open at another speed reopens it at the new one. The result says
-  where the log is.
+  or the session ends. Opening a port that is already open at another speed reopens it at the new one; a speed that
+  isn't a standard one is refused first, leaving the open port as it was. The result names the log file (its folder
+  is described under The log below).
 - **`send`** writes the data, opening the port first if it isn't open yet. With `wait_ms`, it then reads the reply, so
   one call can send a command and see the answer.
 - **`read`** returns what arrives: it waits up to `wait_ms` for the first bytes, then keeps reading until nothing has

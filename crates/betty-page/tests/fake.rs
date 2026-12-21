@@ -20,6 +20,8 @@ struct Setup {
     pages: Arc<Pages>,
     project: PathBuf,
     notes: PathBuf,
+    /// Every method the stand-in was sent, one per line.
+    calls: PathBuf,
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -38,6 +40,10 @@ fn temp_dir(name: &str) -> PathBuf {
 /// A project with a page in it, the stand-in browser, and the page tools set up to use it. None (with a note) when
 /// python3 isn't installed.
 fn setup(name: &str) -> Option<Setup> {
+    setup_with(name, false)
+}
+
+fn setup_with(name: &str, allow_external: bool) -> Option<Setup> {
     if std::process::Command::new("python3").arg("--version").output().is_err() {
         eprintln!("skipped: python3 isn't installed, so the stand-in browser can't run");
         return None;
@@ -48,6 +54,11 @@ fn setup(name: &str) -> Option<Setup> {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("index.html"), "<button>Save</button>").unwrap();
     std::fs::write(project.join("broken.html"), "<script src=missing.js></script>").unwrap();
+    std::fs::write(
+        project.join("leave.html"),
+        "<script>location = 'file:///etc/hostname'</script>",
+    )
+    .unwrap();
     let browser = dir.join("fake-browser");
     std::fs::write(&browser, FAKE).unwrap();
     std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -55,11 +66,13 @@ fn setup(name: &str) -> Option<Setup> {
     let mut config = PageConfig::new(&project);
     config.browser = Some(browser);
     config.load_timeout = Duration::from_secs(5);
+    config.allow_external = allow_external;
     // The stand-in writes its notes beside itself, in this test's own folder.
     Some(Setup {
         pages: Arc::new(Pages::new(config)),
         project,
         notes,
+        calls: dir.join("calls.txt"),
     })
 }
 
@@ -211,5 +224,34 @@ async fn tools_need_an_open_page_or_a_url() {
     assert!(out.is_error && out.text.contains("No page is open"), "{}", out.text);
     let out = call(&s.pages, 3, json!({"ref": 1, "text": "x"})).await;
     assert!(out.is_error && out.text.contains("No page is open"), "{}", out.text);
+    s.pages.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_page_that_moves_itself_out_of_the_project_is_closed_unseen() {
+    // Outside requests allowed: request checks still run, and the page still may not leave the project.
+    let Some(s) = setup_with("leave", true) else { return };
+    for tool in [0, 1] {
+        let out = call(&s.pages, tool, json!({"url": "leave.html"})).await;
+        assert!(out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains("/etc/hostname") && out.text.contains("may not show"),
+            "{}",
+            out.text
+        );
+        assert!(out.images.is_empty());
+        assert_eq!(s.pages.current_page(), "");
+        // The tab was emptied, so there is no page to look at again.
+        let out = call(&s.pages, 1, json!({})).await;
+        assert!(out.is_error && out.text.contains("No page is open"), "{}", out.text);
+    }
+    let problems = s.pages.page_errors(&s.project.join("leave.html")).await.unwrap();
+    assert!(problems.iter().any(|p| p.contains("moved itself")), "{problems:?}");
+    // A page that stays put is fine.
+    let out = call(&s.pages, 1, json!({"url": "index.html"})).await;
+    assert!(!out.is_error, "{}", out.text);
+    let calls = std::fs::read_to_string(&s.calls).unwrap();
+    assert!(calls.contains("Fetch.enable"), "{calls}");
+    assert!(calls.contains("Page.navigate"), "{calls}");
     s.pages.shutdown().await;
 }

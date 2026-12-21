@@ -363,11 +363,18 @@ mod serial_with_a_pty {
         tool.call(&args, &ToolCtx::default()).await
     }
 
+    /// A serial tool that also opens pseudo-terminals, which stand in for ports here.
+    fn pty_tool(log_dir: &Path) -> SerialTool {
+        SerialTool(Arc::new(
+            Serial::new(Some(log_dir.to_path_buf())).allowing_any_terminal(),
+        ))
+    }
+
     #[tokio::test]
     async fn serial_opens_sends_reads_and_logs() {
         let d = Dir::new("serial");
         let mut dev = pty();
-        let tool = SerialTool(Arc::new(Serial::new(Some(d.path().to_path_buf()))));
+        let tool = pty_tool(d.path());
 
         let out = serial(&tool, json!({"action": "list"})).await;
         assert!(!out.is_error, "{}", out.text);
@@ -375,9 +382,16 @@ mod serial_with_a_pty {
         let out = serial(&tool, json!({"action": "open", "port": dev.path, "baud": 9600})).await;
         assert!(!out.is_error, "{}", out.text);
         assert!(out.text.contains("9600 baud"), "{}", out.text);
-        assert!(out.text.contains(&d.path().display().to_string()), "{}", out.text);
+        // The log is named by its file alone: its folder's path isn't shown to the model.
+        assert!(out.text.contains("logged to pts_"), "{}", out.text);
+        assert!(!out.text.contains(&d.path().display().to_string()), "{}", out.text);
         let again = serial(&tool, json!({"action": "open", "port": dev.path, "baud": 9600})).await;
         assert!(again.text.contains("already open"), "{}", again.text);
+        // Asking for a speed that doesn't exist leaves the open port as it was.
+        let bad = serial(&tool, json!({"action": "open", "port": dev.path, "baud": 12345})).await;
+        assert!(bad.is_error && bad.text.contains("standard speed"), "{}", bad.text);
+        let again = serial(&tool, json!({"action": "open", "port": dev.path, "baud": 9600})).await;
+        assert!(again.text.contains("already open at 9600"), "{}", again.text);
 
         // Sending: text with a line ending; the port is raw, so the bytes arrive exactly as sent.
         let out = serial(
@@ -471,7 +485,7 @@ mod serial_with_a_pty {
     async fn serial_refuses_what_it_should() {
         let d = Dir::new("serial-errors");
         let dev = pty();
-        let tool = SerialTool(Arc::new(Serial::new(Some(d.path().to_path_buf()))));
+        let tool = pty_tool(d.path());
         let out = serial(&tool, json!({"action": "open", "port": "/dev/ttyUSB-not-there"})).await;
         assert!(out.is_error && out.text.contains("There is no"), "{}", out.text);
         let out = serial(&tool, json!({"action": "open", "port": dev.path, "baud": 12345})).await;
@@ -494,12 +508,47 @@ mod serial_with_a_pty {
         // A second session can't open a port this one has open (the lock).
         let first = serial(&tool, json!({"action": "open", "port": dev.path})).await;
         assert!(!first.is_error, "{}", first.text);
-        let other = SerialTool(Arc::new(Serial::new(Some(d.path().to_path_buf()))));
+        let other = pty_tool(d.path());
         let out = serial(&other, json!({"action": "open", "port": dev.path})).await;
         assert!(out.is_error && out.text.contains("in use"), "{}", out.text);
         // Once the first session ends, it can.
         tool.0.close_all();
         let out = serial(&other, json!({"action": "open", "port": dev.path})).await;
         assert!(!out.is_error, "{}", out.text);
+    }
+
+    /// Without the tests' allowance, only serial hardware is opened: never a pseudo-terminal, the person's own
+    /// terminal, the console or a device that isn't a terminal, and the refusal comes before anything is opened.
+    #[tokio::test]
+    async fn serial_opens_only_serial_devices() {
+        let d = Dir::new("serial-only");
+        let mut dev = pty();
+        let tool = SerialTool(Arc::new(Serial::new(Some(d.path().to_path_buf()))));
+        for port in [
+            dev.path.as_str(),
+            "/dev/tty",
+            "/dev/console",
+            "/dev/ptmx",
+            "/dev/null",
+            "/dev/zero",
+        ] {
+            if !Path::new(port).exists() {
+                continue;
+            }
+            for action in ["open", "read", "send"] {
+                let out = serial(&tool, json!({"action": action, "port": port, "data": "x"})).await;
+                assert!(
+                    out.is_error && out.text.contains("isn't a serial port"),
+                    "{port}: {}",
+                    out.text
+                );
+            }
+        }
+        // Nothing reached the pseudo-terminal, and no log was started.
+        assert!(dev.received(1).is_empty());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+        // Its far end, opened, would have been put in raw mode; it is still a cooked terminal.
+        let tio = nix::sys::termios::tcgetattr(dev._slave.as_fd()).unwrap();
+        assert!(tio.local_flags.contains(nix::sys::termios::LocalFlags::ICANON));
     }
 }

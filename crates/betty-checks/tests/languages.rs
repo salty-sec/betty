@@ -171,6 +171,20 @@ async fn c_and_cpp() {
         FileCheck::Skipped(why) => assert_eq!(why, "the header not_here.h wasn't found"),
         other => panic!("expected the check to be skipped, got {other:?}"),
     }
+    // A file outside the project, included by path, isn't quoted back: the compiler's complaints about it are left
+    // out, so its text never reaches the model.
+    let outside = std::env::temp_dir().join(format!("checks-it-outside-{}", std::process::id()));
+    std::fs::write(&outside, "aws_secret_access_key = hunter2\n").unwrap();
+    p.write(
+        "src/peek.c",
+        &format!("#include \"{}\"\nint main(void) {{ return 0; }}\n", outside.display()),
+    );
+    let peek = p.check("src/peek.c").await;
+    let _ = std::fs::remove_file(&outside);
+    assert!(!format!("{peek:?}").contains("hunter2"), "{peek:?}");
+    if let FileCheck::Errors(errs) = &peek {
+        assert!(errs.iter().all(|e| e.starts_with("src/peek.c:")), "{errs:?}");
+    }
     p.write(
         "a.cpp",
         "#include <vector>\nnamespace n { template <class T> T id(T x) { return x; } }\nint main() {}\n",

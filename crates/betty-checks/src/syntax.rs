@@ -549,6 +549,10 @@ async fn c_family(path: &Path, cpp: bool, s: &Settings<'_>) -> FileCheck {
             return FileCheck::Errors(parsed.errors);
         }
         let Some(header) = parsed.missing_header else {
+            if parsed.outside > 0 {
+                // What it complained about is outside the project, and isn't shown.
+                return FileCheck::Skipped(format!("{program} reported errors only in files outside the project"));
+            }
             if parsed.dropped > 0 {
                 // Every complaint was about names or types, none about the text.
                 return FileCheck::Clean;
@@ -574,6 +578,8 @@ struct COutput {
     errors: Vec<String>,
     /// How many errors were dropped as not being about the text (see [`C_NOT_SYNTAX`]).
     dropped: usize,
+    /// How many errors were in files outside the project, and left out.
+    outside: usize,
     missing_header: Option<String>,
 }
 
@@ -616,6 +622,10 @@ const C_NOT_SYNTAX: &[&str] = &[
 /// Read gcc's or clang's complaints. Errors in the text are kept; warnings and notes aren't (they come with `-w` off
 /// only anyway), nor are the errors listed in [`C_NOT_SYNTAX`]. A header that can't be found stops the compiler; it
 /// is reported separately, since it says nothing about the file's syntax.
+///
+/// Errors in files outside the project are left out too. A compiler quotes the text it complains about, so an
+/// `#include` of a file outside the project (`#include "/home/me/.aws/credentials"`) would otherwise put pieces of
+/// that file in front of the model, which only ever sees the project's files without asking.
 fn parse_c_output(stderr: &str, project: &Path) -> COutput {
     static LINE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(.+?):(\d+):(\d+): (fatal error|error): (.*)$").unwrap());
@@ -624,10 +634,22 @@ fn parse_c_output(stderr: &str, project: &Path) -> COutput {
     let mut out = COutput {
         errors: Vec::new(),
         dropped: 0,
+        outside: 0,
         missing_header: None,
     };
+    let real_project = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     for l in stderr.lines() {
         let Some(c) = LINE.captures(l) else { continue };
+        let file = Path::new(&c[1]);
+        let file = if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            project.join(file)
+        };
+        if !inside_project(&real_project, &file) {
+            out.outside += 1;
+            continue;
+        }
         let message = &c[5];
         if &c[4] == "fatal error"
             && let Some(m) = GCC_MISSING
@@ -642,12 +664,6 @@ fn parse_c_output(stderr: &str, project: &Path) -> COutput {
             continue;
         }
         if out.errors.len() < MAX_ERRORS {
-            let file = Path::new(&c[1]);
-            let file = if file.is_absolute() {
-                file.to_path_buf()
-            } else {
-                project.join(file)
-            };
             out.errors.push(diag(
                 &shown_path(project, &file),
                 c[2].parse().unwrap_or(0),
@@ -657,6 +673,12 @@ fn parse_c_output(stderr: &str, project: &Path) -> COutput {
         }
     }
     out
+}
+
+/// Whether `file` is inside the project (`real_project`, with links resolved). The file is resolved too, so neither a
+/// link nor `..` can lead out; a file that doesn't exist (or can't be resolved) isn't inside.
+fn inside_project(real_project: &Path, file: &Path) -> bool {
+    std::fs::canonicalize(file).is_ok_and(|f| f.starts_with(real_project))
 }
 
 /// Look for a header in the project (the way git sees it, ignored files skipped) and return the folder to add with
@@ -1215,14 +1237,19 @@ mod tests {
 
     #[test]
     fn c_output_is_read() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path();
+        for f in ["a.c", "b.c", "b.cpp"] {
+            std::fs::write(project.join(f), "").unwrap();
+        }
         let stderr = "b.c: In function 'main':\nb.c:2:28: error: expected ',' or ';' before 'return'\nb.c:3:14: \
                       warning: implicit declaration\nb.c:3:37: note: each undeclared identifier\n";
-        let out = parse_c_output(stderr, Path::new("/nonexistent-project"));
+        let out = parse_c_output(stderr, project);
         assert_eq!(out.errors.len(), 1);
         let lookups = "a.c:3:10: error: 'VERSION' undeclared (first use in this function)\na.c:4:1: error: unknown type \
                        name 'gen_t'\na.c:5:2: error: #error \"set CONFIG\"\nb.cpp:2:3: error: 'foo' was not declared \
                        in this scope\nb.cpp:3:3: error: use of undeclared identifier 'bar'\n";
-        assert!(parse_c_output(lookups, Path::new("/")).errors.is_empty());
+        assert!(parse_c_output(lookups, project).errors.is_empty());
         assert!(
             out.errors[0].ends_with("b.c:2:28: expected ',' or ';' before 'return'"),
             "{:?}",
@@ -1230,12 +1257,33 @@ mod tests {
         );
         let gcc = parse_c_output(
             "a.c:1:10: fatal error: sub/missing.h: No such file or directory\n",
-            Path::new("/"),
+            project,
         );
         assert_eq!(gcc.missing_header.as_deref(), Some("sub/missing.h"));
         assert!(gcc.errors.is_empty());
-        let clang = parse_c_output("a.c:1:10: fatal error: 'missing.h' file not found\n", Path::new("/"));
+        let clang = parse_c_output("a.c:1:10: fatal error: 'missing.h' file not found\n", project);
         assert_eq!(clang.missing_header.as_deref(), Some("missing.h"));
+    }
+
+    #[test]
+    fn c_errors_outside_the_project_are_left_out() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.c"), "").unwrap();
+        let secret = dir.path().join("credentials");
+        std::fs::write(&secret, "").unwrap();
+        let stderr = format!(
+            "In file included from a.c:1:\n{0}:1:1: error: unknown type name 'aws_secret_access_key'\n{0}:1:22: error: \
+             expected '=', ',', ';', 'asm' or '__attribute__' before 'hunter2'\nproject/../credentials:1:1: error: \
+             expected ';' before 'hunter2'\na.c:3:1: error: expected ';' before '}}' token\n",
+            secret.display()
+        );
+        let out = parse_c_output(&stderr, &project);
+        assert_eq!(out.outside, 3);
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert!(out.errors[0].starts_with("a.c:3:1:"), "{:?}", out.errors);
+        assert!(!out.errors.iter().any(|e| e.contains("hunter2")));
     }
 
     #[test]

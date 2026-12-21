@@ -87,20 +87,46 @@ allow = ["click(http://localhost:5173/*)", "type(http://localhost:5173/*)", "cli
 
 ## What a page may do
 
-A page opened by these tools may only load what is local: files inside the project, addresses on this computer, and
-the browser's own `data:` and `blob:` addresses. Everything else is refused before it leaves the browser, so a page
-can't pull in a script or font from a CDN, send data to a server elsewhere, or navigate to the internet; each refusal
-is listed in the report as `blocked (not local)`. This holds for links the model clicks, too. It is done three ways,
-each catching what the one before might miss:
+A page opened by these tools runs its own scripts, as it would for a person, and `look_at_page`, `read_page` and the
+check after an edit open pages without asking. So what a page may reach is limited twice over: it may not leave the
+computer, and on the computer it is kept to its own place.
+
+**Nothing leaves the computer.** A page may only load what is local: files inside the project, addresses on this
+computer, and the browser's own `data:` and `blob:` addresses. Everything else is refused before it leaves the
+browser, so a page can't pull in a script or font from a CDN, send data to a server elsewhere, or navigate to the
+internet; each refusal is listed in the report as `blocked (not local)`. This holds for links the model clicks, too.
+
+**A page keeps to its own place.** This computer runs other services on local ports, such as a model server, a
+notebook server or another project's development server, and many of them trust whatever reaches them from the
+computer itself. A page mustn't be able to post to them just because the model looked at it. So:
+
+- a page opened as a file may load only files inside the project, and nothing on any local port (not even with
+  `allow_external`, which is about the internet);
+- a page opened from a local server (`http://localhost:5173/`) may reach only the server on that same port, by any of
+  the computer's own names (`localhost`, `127.0.0.1`, `[::1]`), including its WebSocket for live reloading; another
+  port is refused unless `allow_external` is set;
+- `click` and `type` act on the page that is open, so the same rules hold for whatever they set off.
+
+Each such refusal is listed as `blocked (not this page's own files or server)`.
+
+These are enforced in layers, each catching what the one before might miss:
 
 1. Every request the tab makes stops for a check (the DevTools protocol's request interception) and is let through or
-   refused by the same rules as the addresses the model gives.
-2. The browser is told to send anything not local to a proxy on `127.0.0.1:9`, where nothing listens, which catches
-   requests the interception doesn't see (WebSockets, workers).
-3. Names other than `localhost` don't resolve, so not even a DNS lookup leaves the computer.
+   refused by the rules above. This is on whatever the settings say, since files outside the project and other local
+   ports are refused either way.
+2. After every load and every action, and before anything from the page is reported, the address the tab shows is
+   checked against the same rules. A page can move itself (by script, or a link) in ways the request check may not
+   see: the browser loads files without always asking it, for one. If the page is somewhere it may not be (a file
+   outside the project, say, which a page in the project could otherwise open and have its text read back), the tab
+   is sent to an empty page, the tool reports an error naming where the page went, and nothing from it is returned.
+3. When outside requests aren't allowed, the browser is told to send anything not local to a proxy on
+   `127.0.0.1:9`, where nothing listens, which catches requests the interception doesn't see (WebSockets, workers).
+4. Names other than `localhost` don't resolve, so not even a DNS lookup leaves the computer.
 
 When a page needs something from outside (a CDN script during development, say), the person can allow it with
-`[pages] allow_external = true`. Then pages load whatever they ask for, as in a normal browser.
+`[pages] allow_external = true`. Then pages load what they ask for from the internet, as in a normal browser, and a
+served page may reach other local ports too; a page opened as a file still reaches no local port, and no page may
+show a file outside the project.
 
 Dialogs are answered so the page doesn't stop: `alert` and "leave this page?" are accepted; `confirm` and `prompt`
 are dismissed (the cautious answer). Each is listed in the report. Links and `window.open` that would open a new tab
@@ -114,6 +140,11 @@ What the model reads from a page is data, like a file's contents: text on a page
 uncaught exceptions, failed and refused requests). The checks after an edit (`checks.md`) use it for HTML files, so
 the model hears about a broken script straight after saving the page. It uses its own tab, so the page the model has
 open is left as it was.
+
+This check runs the page's own scripts in the browser: that is how it finds them failing. It is the one check after
+an edit that runs project code, and it runs it only inside the browser, under the rules above: the page may load
+files from the project and nothing else on the computer (no local port, whatever `allow_external` says), and if it
+moves itself outside the project, that is reported as a problem and nothing from there is kept.
 
 ## Settings
 
@@ -181,9 +212,13 @@ namespaces, so a downloaded browser can't start its sandbox; the error says so, 
 - **Pages opened as files can't use modules or `fetch()`.** Browsers refuse `<script type="module">` and `fetch()` in
   a page opened from a file. When a page fails that way, the report says to serve the folder instead (for example
   `python3 -m http.server 8000` in the background, then `http://localhost:8000/`).
-- **A file page can show other files.** A page opened from a file may show other files on the computer in a frame or
-  picture (browsers allow that between files), and the picture would show them. Its scripts can't read them, and
-  nothing can be sent off the computer. This is no more than the `read` tool can already see.
+- **A frame can show another file.** The page itself may never be a file outside the project, but a frame or picture
+  in a project page that points at one is refused only if the browser lets the request check see that load, which
+  isn't certain for files. If it isn't refused, a picture of the page could show it. Its scripts can't read it, and
+  nothing can be sent off the computer.
+- **Workers and WebSockets aren't kept to the page's own port.** The request check doesn't see what a worker or a
+  WebSocket asks for, and the proxy only catches addresses off the computer, so these two could still reach another
+  local port.
 - One tab: pop-ups and new tabs open in the same tab, and frames are listed but not read by `read_page`. Closed
   shadow roots can't be read.
 - `click` presses the middle of an element; hover menus, dragging, right clicks and keyboard shortcuts other than

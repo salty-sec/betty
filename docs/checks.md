@@ -31,7 +31,7 @@ are relative to the project.
 | `.py`, `.pyi`, scripts with a `python` `#!` line | `python3` | The `ast` module parses the file. Nothing is imported or run, no bytecode is written, and Python starts isolated (`-I`), so nothing from the project is on its import path. |
 | `.js`, `.mjs`, `.cjs`, scripts with a `node` `#!` line | `node` | `node --check`, which parses and stops. A `.js` file with `import` or `export` statements is read as an ES module, fed on standard input with `--input-type=module` (see below). A `.js` file holding JSX is read with the TypeScript parser. |
 | `.ts`, `.mts`, `.cts`, `.tsx`, `.jsx` | the TypeScript compiler, run by `node` | The compiler's own parser (`ts.createSourceFile`) reads the file and its parse errors are reported. Type errors and imports that don't resolve are not syntax errors, and aren't reported. |
-| `.c`, `.h` | `cc` (or `gcc`, `clang`) | `cc -fsyntax-only` with `-I` for the file's folder and the project's `include/`, `src/` and `inc/` folders. A header that still can't be found is looked for in the project. |
+| `.c`, `.h` | `cc` (or `gcc`, `clang`) | `cc -fsyntax-only` with `-I` for the file's folder and the project's `include/`, `src/` and `inc/` folders. A header that still can't be found is looked for in the project. Errors in files outside the project are left out, since the compiler quotes what it complains about and those files aren't the model's to read. |
 | `.cpp`, `.cc`, `.cxx`, `.hpp` and the like; a `.h` that is C++ | `c++` (or `g++`, `clang++`) | The same, as C++. A `.h` file is read as C++ when it uses C++ syntax, or when its folder has C++ sources and no C ones. |
 | `.rs` | `rustfmt` | The file's text is fed to `rustfmt --edition <edition> --emit stdout` on standard input, so the file is read alone and its `mod` lines aren't followed. The edition comes from the nearest `Cargo.toml` (following `edition.workspace = true`), 2021 when none says. Only parse errors are reported; nothing is written. |
 | `.java` | `javac` | Stopped after parsing (see below). Nothing is written next to the source. |
@@ -43,8 +43,13 @@ Other files are left alone.
 
 ### Nothing the project contains is run
 
-These checks run without anyone approving them, after every edit, so none of them may run the project's code. Each
-one only parses:
+These checks run without anyone approving them, after every edit, so none of them may run the project's code on
+the machine. Every check but one only parses. The exception is the HTML page check: loading a page in a browser runs
+the page's own scripts, as opening it would. They run inside the page tools' browser, under its rules for what a
+page may do (`pages.md`): the page may load only files inside the project, never an address on this computer
+(whatever the settings say), and nothing on the internet unless the person has set `[pages] allow_external = true`;
+if the page moves itself outside the project, that is reported as a problem and nothing from there is kept. The check
+gives up after 20 seconds. The other checks:
 
 - no imports (Python's `ast`, not `import`; Node's `--check`, not running the file);
 - no annotation processors (`javac -proc:none`) and no compiler plugins (no flags are taken from the project's build
@@ -134,9 +139,12 @@ When nothing applies, there is no finish check. You can name the command yoursel
 ### What counts
 
 - **A change** is a successful `write` or `edit` to a file inside the project. A call that failed, a file outside the
-  project, and prose (`.md`, `.rst`, `.adoc`, `.org`, and files named `README`, `LICENSE`, `CHANGELOG`, `NOTES`, `TODO`
-  and the like) don't count: running a long test suite after fixing a typo in the readme would waste your time. (A
-  project whose tests read its prose, such as Rust doctests pulled in from the readme, is the rare exception.)
+  project, and prose don't count: running a long test suite after fixing a typo in the readme would waste your time.
+  Prose is a `.md`, `.markdown`, `.rst`, `.adoc` or `.org` file, or a file named exactly `README`, `LICENSE`,
+  `LICENCE`, `COPYING`, `AUTHORS`, `CONTRIBUTORS`, `CONTRIBUTING`, `CHANGELOG`, `CHANGES`, `NEWS`, `NOTES` or `TODO`
+  (or `LICENSE-MIT` and the like) with no extension or `.txt`. The whole name is compared, so `todo.rs`, `notes.py`
+  and `readme_gen.py` are code and do count; so does any file with an extension other than those. (A project whose
+  tests read its prose, such as Rust doctests pulled in from the readme, is the rare exception.)
   Changes made by commands can't be seen, so they don't count either.
 - **A run** is a `bash` call whose command runs the check: it contains the check as whole words (`cargo test -p
   core` and `cd app && npm test` both run it; so do `npm run test` and `npm t` for `npm test`, and `bash -c 'cargo

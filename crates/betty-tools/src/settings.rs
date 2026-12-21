@@ -244,7 +244,8 @@ pub fn load_from(user_file: Option<&Path>, project_file: &Path, project: &Path) 
         if proj.context != ContextSettings::default() {
             merged.context = proj.context.clone();
         }
-        // Leaving tools out, sizes and switching checks off only make Betty do less, so they are always taken.
+        // Leaving tools out and switching checks off only make Betty do less, so they are always taken; sizes are
+        // taken within bounds.
         merged.tools.disabled.extend(proj.tools.disabled.iter().cloned());
         if proj.checks.syntax.is_some() {
             merged.checks.syntax = proj.checks.syntax;
@@ -261,20 +262,21 @@ pub fn load_from(user_file: Option<&Path>, project_file: &Path, project: &Path) 
             (&mut merged.pages.width, proj.pages.width),
             (&mut merged.pages.height, proj.pages.height),
         ] {
-            if want.is_some() {
-                *have = want;
+            if let Some(w) = want {
+                *have = Some(w.clamp(200, 4096));
             }
         }
-        for (have, want) in [
-            (&mut merged.vms.memory_mb, proj.vms.memory_mb),
-            (&mut merged.vms.cpus, proj.vms.cpus),
-            (&mut merged.vms.disk_gb, proj.vms.disk_gb),
+        // Sizes a project may choose, within bounds, so it can't ask for a VM that takes the whole machine.
+        for (have, want, most) in [
+            (&mut merged.vms.memory_mb, proj.vms.memory_mb, 8192),
+            (&mut merged.vms.cpus, proj.vms.cpus, 4),
+            (&mut merged.vms.disk_gb, proj.vms.disk_gb, 64),
         ] {
-            if want.is_some() {
-                *have = want;
+            if let Some(w) = want {
+                *have = Some(if trusted { w } else { w.min(most) });
             }
         }
-        if proj.vms.keep_running.is_some() {
+        if proj.vms.keep_running == Some(false) || (trusted && proj.vms.keep_running.is_some()) {
             merged.vms.keep_running = proj.vms.keep_running;
         }
         if proj.pages.allow_external == Some(false) {

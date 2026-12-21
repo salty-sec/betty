@@ -4,6 +4,12 @@
 //! Anything on the internet is the web tools' job, so an address there is refused with a message that says so. The
 //! same rule holds for what a page loads by itself: a local page can't pull in a script from a CDN, send data to a
 //! server elsewhere or navigate away to one, unless the person has allowed outside requests in the settings.
+//!
+//! A page is also kept to its own place on this computer ([`Scope`]). Pages are loaded without asking (looking at
+//! one, and the check after an HTML file is edited), and their scripts run; this computer runs other services on
+//! local ports (a model server, a notebook server, another project's development server) that trust whatever reaches
+//! them from the computer itself. So a page opened from a file may load only files in the project, and a page served
+//! from `localhost:PORT` may reach only the server on that port.
 
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
@@ -75,23 +81,83 @@ pub(crate) fn resolve(input: &str, project: &Path) -> Result<Url, String> {
     }
 }
 
+/// Where the page a tab was asked to open lives, which decides what else it may reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// A file in the project: it may load other files in the project, and nothing on a local port.
+    File,
+    /// A page served on this computer: it may reach the server on its own port, and no other local port.
+    Server { port: u16 },
+}
+
+impl Scope {
+    /// The scope of an address the tools open (one [`resolve`] accepted). None for anything else.
+    pub(crate) fn of(url: &Url) -> Option<Scope> {
+        match url.scheme() {
+            "file" => Some(Scope::File),
+            "http" | "https" if is_local_host(url) => url.port_or_known_default().map(|port| Scope::Server { port }),
+            _ => None,
+        }
+    }
+}
+
+/// What a request from a page gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Allow,
+    /// It would leave the computer, and outside requests aren't allowed.
+    NotLocal,
+    /// It stays on the computer but leaves the page's own place: a file outside the project, a local port from a
+    /// page opened as a file, or another local port from a served page.
+    OffSite,
+}
+
 /// May a page that is already open load `address` (a script, a picture, a frame, a form post, a navigation)?
 ///
-/// Local addresses and files inside the project may be loaded, and so may the browser's own `data:`, `blob:` and
-/// `about:` addresses, which never leave the computer. Everything else is refused unless `allow_external` is set.
-pub(crate) fn request_allowed(address: &str, project: &Path, allow_external: bool) -> bool {
+/// The browser's own `data:`, `blob:` and `about:` addresses never leave the computer and may always be loaded.
+/// Files may be loaded only from inside the project, and by a page opened as a file (or before any page is open).
+/// Addresses on this computer may be loaded by a page served on the same port, or by any page before a scope is set;
+/// a page opened as a file never reaches a local port, even with `allow_external` set, since that setting is about
+/// the internet. With `allow_external`, a served page may also reach other local ports and the internet, and a file
+/// page the internet. Everything else is refused.
+pub(crate) fn judge(address: &str, project: &Path, allow_external: bool, scope: Option<Scope>) -> Verdict {
     let Ok(url) = Url::parse(address) else {
-        return false;
+        return Verdict::NotLocal;
+    };
+    let outside = if allow_external {
+        Verdict::Allow
+    } else {
+        Verdict::NotLocal
     };
     match url.scheme() {
-        "data" | "blob" | "about" => true,
-        "http" | "https" | "ws" | "wss" => allow_external || is_local_host(&url),
-        "file" => match url.to_file_path() {
-            Ok(path) => file_allowed(&path, project),
-            Err(()) => false,
+        "data" | "blob" | "about" => Verdict::Allow,
+        "http" | "https" | "ws" | "wss" if is_local_host(&url) => match scope {
+            None => Verdict::Allow,
+            Some(Scope::File) => Verdict::OffSite,
+            Some(Scope::Server { port }) if url.port_or_known_default() == Some(port) => Verdict::Allow,
+            Some(Scope::Server { .. }) if allow_external => Verdict::Allow,
+            Some(Scope::Server { .. }) => Verdict::OffSite,
         },
-        _ => allow_external,
+        "http" | "https" | "ws" | "wss" => outside,
+        "file" => match url.to_file_path() {
+            Ok(path) if file_allowed(&path, project) => match scope {
+                Some(Scope::Server { .. }) => Verdict::OffSite,
+                _ => Verdict::Allow,
+            },
+            _ => Verdict::OffSite,
+        },
+        _ => outside,
     }
+}
+
+/// May the tab show `address` as its page, with `scope` the place it was asked to open? The same rules as for a
+/// request, plus the browser's own error page (shown when a load fails or is refused) and the empty page of a new tab.
+/// Checked after every load and action, because a page can move itself somewhere no request check saw: the browser
+/// may load another file without asking the request check first.
+pub(crate) fn page_allowed(address: &str, project: &Path, allow_external: bool, scope: Option<Scope>) -> bool {
+    address.is_empty()
+        || address.starts_with("chrome-error:")
+        || judge(address, project, allow_external, scope) == Verdict::Allow
 }
 
 /// An `http` or `https` address the browser may open, with `0.0.0.0` (which servers print when they listen on every
@@ -373,25 +439,112 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("secret.html"), proj.join("link.html")).unwrap();
         assert!(resolve("link.html", &proj).unwrap_err().contains("outside the project"));
         let link = Url::from_file_path(proj.join("link.html")).unwrap();
-        assert!(!request_allowed(link.as_str(), &proj, false));
+        assert_eq!(judge(link.as_str(), &proj, false, None), Verdict::OffSite);
     }
 
     #[test]
     fn requests_from_a_page_are_judged() {
         let (dir, proj) = project();
+        let allowed = |address: &str, external: bool| judge(address, &proj, external, None) == Verdict::Allow;
         let inside = Url::from_file_path(proj.join("index.html")).unwrap();
         let outside = Url::from_file_path(dir.join("secret.html")).unwrap();
-        assert!(request_allowed(inside.as_str(), &proj, false));
-        assert!(!request_allowed(outside.as_str(), &proj, false));
+        assert!(allowed(inside.as_str(), false));
+        assert_eq!(judge(outside.as_str(), &proj, true, None), Verdict::OffSite);
         let missing = Url::from_file_path(proj.join("nope.js")).unwrap();
-        assert!(request_allowed(missing.as_str(), &proj, false));
-        assert!(request_allowed("http://localhost:5173/src/main.js", &proj, false));
-        assert!(request_allowed("data:image/png;base64,AAAA", &proj, false));
-        assert!(request_allowed("blob:http://localhost/uuid", &proj, false));
-        assert!(!request_allowed("https://cdn.jsdelivr.net/npm/x.js", &proj, false));
-        assert!(!request_allowed("wss://example.com/socket", &proj, false));
-        assert!(request_allowed("https://cdn.jsdelivr.net/npm/x.js", &proj, true));
-        assert!(!request_allowed("not a url", &proj, true));
+        assert!(allowed(missing.as_str(), false));
+        assert!(allowed("http://localhost:5173/src/main.js", false));
+        assert!(allowed("data:image/png;base64,AAAA", false));
+        assert!(allowed("blob:http://localhost/uuid", false));
+        assert_eq!(
+            judge("https://cdn.jsdelivr.net/npm/x.js", &proj, false, None),
+            Verdict::NotLocal
+        );
+        assert!(!allowed("wss://example.com/socket", false));
+        assert!(allowed("https://cdn.jsdelivr.net/npm/x.js", true));
+        assert!(!allowed("not a url", true));
+    }
+
+    #[test]
+    fn a_file_page_reaches_only_project_files() {
+        let (dir, proj) = project();
+        let index = Url::from_file_path(proj.join("index.html")).unwrap();
+        assert_eq!(Scope::of(&index), Some(Scope::File));
+        let file = Some(Scope::File);
+        let other = Url::from_file_path(proj.join("site/index.html")).unwrap();
+        assert_eq!(judge(other.as_str(), &proj, false, file), Verdict::Allow);
+        let outside = Url::from_file_path(dir.join("secret.html")).unwrap();
+        assert_eq!(judge(outside.as_str(), &proj, false, file), Verdict::OffSite);
+        // No local port at all, outside requests allowed or not: a model server or notebook server trusts the
+        // computer itself.
+        for external in [false, true] {
+            for local in [
+                "http://localhost:11434/api/generate",
+                "http://127.0.0.1:8888/api/kernels",
+                "ws://[::1]:8888/",
+                "http://app.localhost:3000/",
+            ] {
+                assert_eq!(judge(local, &proj, external, file), Verdict::OffSite, "{local}");
+            }
+        }
+        assert_eq!(
+            judge("https://cdn.example.com/x.js", &proj, false, file),
+            Verdict::NotLocal
+        );
+        assert_eq!(judge("https://cdn.example.com/x.js", &proj, true, file), Verdict::Allow);
+        assert_eq!(judge("data:text/plain,x", &proj, false, file), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_served_page_reaches_only_its_own_server() {
+        let (_dir, proj) = project();
+        let page = Url::parse("http://localhost:5173/app").unwrap();
+        let scope = Scope::of(&page);
+        assert_eq!(scope, Some(Scope::Server { port: 5173 }));
+        assert_eq!(
+            Scope::of(&Url::parse("https://localhost/").unwrap()),
+            Some(Scope::Server { port: 443 })
+        );
+        assert_eq!(Scope::of(&Url::parse("https://example.com/").unwrap()), None);
+        for same in [
+            "http://localhost:5173/src/main.js",
+            "ws://localhost:5173/hmr",
+            "http://127.0.0.1:5173/api",
+            "http://[::1]:5173/",
+        ] {
+            assert_eq!(judge(same, &proj, false, scope), Verdict::Allow, "{same}");
+        }
+        for other in [
+            "http://localhost:11434/api/generate",
+            "http://127.0.0.1:8888/",
+            "ws://localhost:5174/",
+        ] {
+            assert_eq!(judge(other, &proj, false, scope), Verdict::OffSite, "{other}");
+            assert_eq!(judge(other, &proj, true, scope), Verdict::Allow, "{other}");
+        }
+        let file = Url::from_file_path(proj.join("index.html")).unwrap();
+        assert_eq!(judge(file.as_str(), &proj, true, scope), Verdict::OffSite);
+        assert_eq!(judge("https://example.com/", &proj, false, scope), Verdict::NotLocal);
+    }
+
+    #[test]
+    fn the_page_shown_is_checked_too() {
+        let (dir, proj) = project();
+        let file = Some(Scope::File);
+        let outside = Url::from_file_path(dir.join("secret.html")).unwrap();
+        assert!(!page_allowed(outside.as_str(), &proj, true, file));
+        assert!(!page_allowed(outside.as_str(), &proj, true, None));
+        assert!(!page_allowed("file:///etc/hostname", &proj, true, None));
+        let inside = Url::from_file_path(proj.join("index.html")).unwrap();
+        assert!(page_allowed(inside.as_str(), &proj, false, file));
+        assert!(page_allowed("about:blank", &proj, false, file));
+        assert!(page_allowed("", &proj, false, file));
+        assert!(page_allowed("chrome-error://chromewebdata/", &proj, false, file));
+        assert!(!page_allowed("http://localhost:8888/tree", &proj, true, file));
+        let served = Some(Scope::Server { port: 3000 });
+        assert!(page_allowed("http://localhost:3000/next", &proj, false, served));
+        assert!(!page_allowed("http://localhost:8888/tree", &proj, false, served));
+        assert!(!page_allowed("https://example.com/", &proj, false, served));
+        assert!(page_allowed("https://example.com/", &proj, true, served));
     }
 
     #[test]

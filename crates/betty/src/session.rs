@@ -28,6 +28,7 @@ use betty_tools::{
     toolbox,
 };
 use serde_json::Value;
+use std::io::Write as _;
 use std::{
     collections::BTreeMap,
     io::IsTerminal,
@@ -152,7 +153,8 @@ impl Session {
                 message: text.to_string(),
             });
         } else {
-            eprintln!("{text}");
+            // A closed terminal (after SIGHUP) mustn't stop the cleanup with a panic, so write errors are ignored.
+            let _ = writeln!(std::io::stderr(), "{text}");
         }
     }
 }
@@ -186,6 +188,8 @@ pub async fn ask(args: AskArgs) -> ExitCode {
     let loaded = settings::load(&cwd);
     let mut notices = loaded.notices.clone();
     let s = &loaded.settings;
+    // The model server's key is Betty's, not the commands': keep it out of their environment.
+    betty_tools::sandbox::hide_variables(&[client.profile().api_key_env.clone()]);
     if let Some(why) = client.profile().server_blocked() {
         notices.push(why);
     }
@@ -460,12 +464,23 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         if let Ok(mut signal) = tokio::signal::unix::signal(kind) {
             let watched = input.current.clone();
             let q = quit.clone();
+            let jobs = toolbox.as_ref().map(|k| k.shell.clone());
             tokio::spawn(async move {
-                if signal.recv().await.is_some() {
-                    if let Ok(c) = watched.lock() {
-                        c.cancel();
+                // The first ends the session cleanly; a second, while that cleanup runs, leaves at once.
+                let mut first = true;
+                while signal.recv().await.is_some() {
+                    if first {
+                        first = false;
+                        if let Ok(c) = watched.lock() {
+                            c.cancel();
+                        }
+                        q.ask();
+                    } else {
+                        if let Some(shell) = &jobs {
+                            shell.jobs.stop_all();
+                        }
+                        std::process::exit(143);
                     }
-                    q.ask();
                 }
             });
         }
@@ -516,7 +531,7 @@ async fn end_session(session: &Session) {
     if let Some(keeper) = session.client.server()
         && let Some(Err(e)) = keeper.shutdown().await
     {
-        eprintln!("betty: couldn't stop the model server: {e}");
+        let _ = writeln!(std::io::stderr(), "betty: couldn't stop the model server: {e}");
     }
 }
 
@@ -586,9 +601,14 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
         let mut parts = request_parts(trimmed, session.agent.cwd(), &session.sink);
         parts.extend(images.into_iter().map(Part::Image));
         let cancel = fresh_cancel(input);
-        last = exit_code(session.agent.turn_with(parts, &cancel).await);
-        if session.goal.is_some() && !cancel.is_cancelled() {
-            last = work_towards_goal(session, input).await;
+        let ended = session.agent.turn_with(parts, &cancel).await;
+        let finished = matches!(ended, Ok(EndReason::Done));
+        last = exit_code(ended);
+        if session.goal.is_some() && finished {
+            let goal_code = work_towards_goal(session, input).await;
+            if goal_code != ExitCode::SUCCESS {
+                last = goal_code;
+            }
         }
     }
     last
@@ -615,8 +635,13 @@ fn goal_question(goal: &str) -> String {
 fn read_verdict(answer: &str) -> (bool, String) {
     let answer = answer.trim();
     let first = answer.lines().next().unwrap_or("").trim().to_uppercase();
-    let first = first.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != ' ');
-    let met = first.starts_with("MET") || first == "YES";
+    let words: Vec<&str> = first
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    // Met only when the first word says so and nothing on the line takes it back ("MET? No", "Met: not yet").
+    let met = matches!(words.first(), Some(&"MET") | Some(&"YES"))
+        && !words.iter().any(|w| matches!(*w, "NOT" | "NO" | "UNMET"));
     let reason = answer.lines().skip(1).collect::<Vec<_>>().join(" ").trim().to_string();
     let reason = if reason.is_empty() { answer.to_string() } else { reason };
     (met, reason)
@@ -636,7 +661,7 @@ async fn work_towards_goal(session: &mut Session, input: &Input) -> ExitCode {
             break;
         }
         let cancel = fresh_cancel(input);
-        let answer = match session.agent.ask_aside(&goal_question(&goal), 400, &cancel).await {
+        let answer = match session.agent.ask_aside(&goal_question(&goal), 2_000, &cancel).await {
             Ok(a) => a,
             Err(_) if cancel.is_cancelled() => {
                 session.say("Stopped while judging the goal. The goal is still set; /goal off clears it.");
@@ -649,6 +674,12 @@ async fn work_towards_goal(session: &mut Session, input: &Input) -> ExitCode {
                 break;
             }
         };
+        if answer.trim().is_empty() {
+            session.say(
+                "The model gave no judgement of the goal (its reply was empty); stopping here. The goal is still set.",
+            );
+            break;
+        }
         let (met, reason) = read_verdict(&answer);
         if met {
             session.say(&format!("Goal met: {reason}"));
@@ -787,10 +818,18 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
             };
             match rest {
                 "" | "status" => session.say(&keeper.status().await.to_string()),
-                "start" => match keeper.ensure_running().await {
-                    Ok(()) => session.say("The model server is answering."),
-                    Err(e) => session.say(&format!("The model server couldn't be started: {e}")),
-                },
+                "start" => {
+                    let cancel = fresh_cancel(input);
+                    let started = tokio::select! {
+                        r = keeper.ensure_running() => Some(r),
+                        _ = cancel.cancelled() => None,
+                    };
+                    match started {
+                        Some(Ok(())) => session.say("The model server is answering."),
+                        Some(Err(e)) => session.say(&format!("The model server couldn't be started: {e}")),
+                        None => session.say("Stopped waiting for the model server."),
+                    }
+                }
                 "stop" => match keeper.stop().await {
                     Ok(msg) => session.say(&msg),
                     Err(e) => session.say(&format!("Couldn't stop the model server: {e}")),
@@ -1225,7 +1264,20 @@ pub async fn sandbox(command: Vec<String>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_join;
+    use super::{read_verdict, shell_join};
+
+    #[test]
+    fn a_goal_is_met_only_when_the_judge_says_so_plainly() {
+        assert!(read_verdict("MET\nAll tests pass.").0);
+        assert!(read_verdict("**MET**\nDone.").0);
+        assert!(read_verdict("Yes\nThe page loads.").0);
+        assert!(!read_verdict("NOT MET\nTests fail.").0);
+        assert!(!read_verdict("Met: no, the tests still fail").0);
+        assert!(!read_verdict("MET? No.").0);
+        assert!(!read_verdict("METHODOLOGY is unclear").0);
+        assert!(!read_verdict("Not met yet").0);
+        assert_eq!(read_verdict("NOT MET\nThe build fails.").1, "The build fails.");
+    }
 
     #[test]
     fn words_are_quoted_for_the_shell_only_when_needed() {

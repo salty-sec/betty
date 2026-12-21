@@ -167,7 +167,7 @@ fn now_secs() -> u64 {
 
 /// Make a folder only this user can open.
 fn private_dir(path: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(path).map_err(|e| format!("the folder {} couldn't be made: {e}", path.display()))?;
+    std::fs::create_dir_all(path).map_err(|e| format!("The folder {} couldn't be made: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -855,6 +855,10 @@ impl Vms {
     }
 
     /// Plug the VM's internet card in or out.
+    ///
+    /// With it plugged in, the VM can reach more than the internet: QEMU's user-mode network hands connections to the
+    /// card's gateway address to this computer's loopback address, where local services listen, and QEMU has no
+    /// option to stop that alone. The answer says so, so the model knows what it has switched on.
     pub async fn internet(&self, name: &str, on: bool) -> Result<String, String> {
         let (files, mut meta) = self.running(name)?;
         let lock = self.lock(name);
@@ -867,8 +871,9 @@ impl Vms {
         Self::save(&files, &meta)?;
         Ok(if on {
             format!(
-                "VM {name} can reach the internet now (it takes a few seconds to get an address). Turn it off again \
-                 when the download or install is done."
+                "VM {name} can reach the internet now (it takes a few seconds to get an address). It can also reach \
+                 services listening on this computer and its local network, so turn it off again as soon as the \
+                 download or install is done."
             )
         } else {
             format!("VM {name} is cut off from the internet.")
@@ -886,52 +891,52 @@ impl Vms {
     pub async fn put(&self, name: &str, local: &Path, remote: &str, timeout: Duration) -> Result<String, String> {
         let (files, meta) = self.running(name)?;
         self.check_inside(local)?;
-        let m = std::fs::metadata(local).map_err(|_| format!("{} doesn't exist.", local.display()))?;
+        let shown = self.show(local);
+        let m = std::fs::metadata(local).map_err(|_| format!("{shown} doesn't exist."))?;
         if !m.is_file() {
             return Err(format!(
-                "{} isn't a file (folders aren't copied; pack one with tar first).",
-                local.display()
+                "{shown} isn't a file (folders aren't copied; pack one with tar first)."
             ));
         }
         if m.len() > MAX_COPY {
-            return Err(format!(
-                "{} is larger than the 2 GB that can be copied.",
-                local.display()
-            ));
+            return Err(format!("{shown} is larger than the 2 GB that can be copied."));
         }
         let target = self.target(&files, &meta)?;
         let size = ssh::put(&target, local, remote, timeout)
             .await
             .map_err(|e| format!("Copying into VM {name} failed: {e}."))?;
-        Ok(format!(
-            "Copied {} ({size} bytes) into VM {name} at {remote}.",
-            self.show(local)
-        ))
+        Ok(format!("Copied {shown} ({size} bytes) into VM {name} at {remote}."))
     }
 
-    /// Copy a file out of a running VM to `local`, a new file inside the project.
+    /// Copy a file out of a running VM to `local`, a new file inside the project and outside the folders that always
+    /// ask ([`check_writable`](Self::check_writable)).
     pub async fn get(&self, name: &str, remote: &str, local: &Path, timeout: Duration) -> Result<String, String> {
         let (files, meta) = self.running(name)?;
-        self.check_inside(local)?;
-        if local.exists() || local.symlink_metadata().is_ok() {
+        self.check_writable(local)?;
+        let shown = self.show(local);
+        if local.symlink_metadata().is_ok() {
             return Err(format!(
-                "{} already exists, and copying out of a VM never replaces a file. Choose a new path.",
-                self.show(local)
+                "{shown} already exists, and copying out of a VM never replaces a file. Choose a new path."
             ));
         }
         if let Some(parent) = local.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{} couldn't be made: {e}", parent.display()))?;
-            // Making the folders mustn't have led outside the project through a link.
-            self.check_inside(local)?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "The folder {} couldn't be made: {e}",
+                    parent
+                        .file_name()
+                        .map_or_else(|| shown.clone(), |n| n.to_string_lossy().into_owned())
+                )
+            })?;
+            // Making the folders mustn't have led outside the project, or into a folder that always asks, through a
+            // link.
+            self.check_writable(local)?;
         }
         let target = self.target(&files, &meta)?;
         let size = ssh::get(&target, remote, local, MAX_COPY, timeout)
             .await
             .map_err(|e| format!("Copying out of VM {name} failed: {e}."))?;
-        Ok(format!(
-            "Copied {remote} from VM {name} to {} ({size} bytes).",
-            self.show(local)
-        ))
+        Ok(format!("Copied {remote} from VM {name} to {shown} ({size} bytes)."))
     }
 
     fn check_inside(&self, path: &Path) -> Result<(), String> {
@@ -945,8 +950,60 @@ impl Vms {
         }
     }
 
+    /// May a file copied out of a VM be written at `path`? It must be inside the project, with every link along the
+    /// way followed (dangling ones too, since writing through one creates its target), and not in a folder whose
+    /// files are settings or code that runs later: `.git` (hooks), `.betty` and `.claude` (settings, skills), or the
+    /// project's `profiles/` folder (model profiles, whose `[server]` table names a command to run). A file written in
+    /// the VM must never be able to plant one of those.
+    fn check_writable(&self, path: &Path) -> Result<(), String> {
+        self.check_inside(path)?;
+        let project = betty_tools::paths::real(&self.cfg.project);
+        let real = betty_tools::paths::real(path);
+        let absolute = |p: &Path| betty_tools::paths::normalize(&std::path::absolute(p).unwrap_or_else(|_| p.into()));
+        let as_written = absolute(path);
+        let written_project = absolute(&self.cfg.project);
+        let protected = [
+            real.strip_prefix(&project).ok(),
+            as_written.strip_prefix(&written_project).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(is_protected);
+        if protected {
+            return Err(format!(
+                "{} is in a folder that holds settings, hooks or model profiles (.git, .betty, .claude or profiles), \
+                 which files from a VM are never copied into. Copy it somewhere else in the project.",
+                self.show(path)
+            ));
+        }
+        Ok(())
+    }
+
     fn show(&self, path: &Path) -> String {
         betty_tools::paths::relative_to(&self.cfg.project, path)
+    }
+
+    /// Text for the model with the folder VMs are kept in written as `<VM folder>`: its path names the program
+    /// (`~/.local/share/betty/vms`), which text a tool returns never does, and the model has no use for it. Error
+    /// messages from QEMU, `qemu-img` and the file system quote paths there freely, so every message passes through
+    /// here on its way out.
+    pub fn tidy(&self, text: String) -> String {
+        let Some(root) = self.root.as_deref() else {
+            return text;
+        };
+        let mut out = text;
+        let mut forms = vec![root.to_string_lossy().into_owned()];
+        if let Ok(canonical) = std::fs::canonicalize(root) {
+            forms.push(canonical.to_string_lossy().into_owned());
+        }
+        // The longer form first, so a path that is a prefix of the other doesn't leave half of it behind.
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        for form in forms {
+            if form.len() > 1 {
+                out = out.replace(&form, "<VM folder>");
+            }
+        }
+        out
     }
 
     /// Shut down the VMs this session started, when the session ends, unless the settings keep them running. They
@@ -979,6 +1036,26 @@ impl Vms {
         }
     }
 }
+
+/// A path inside the project, written from the project's folder, is in a folder that files from a VM may not go
+/// into (see [`Vms::check_writable`]). Names are compared ignoring case, for file systems that do.
+fn is_protected(within: &Path) -> bool {
+    use std::path::Component;
+    let names: Vec<String> = within
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    names
+        .iter()
+        .any(|n| [".git", ".betty", ".claude"].contains(&n.as_str()))
+        || names.first().is_some_and(|n| n == PROFILES)
+}
+
+/// The project folder model profiles are read from in a trusted project (`betty_models::profile::PROJECT_FOLDER`).
+const PROFILES: &str = "profiles";
 
 #[cfg(test)]
 mod tests {
@@ -1081,6 +1158,65 @@ mod tests {
             std::os::unix::fs::symlink(&dir, dir.join("project/escape")).unwrap();
             assert!(vms.check_inside(&dir.join("project/escape/x")).is_err());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn files_from_a_vm_never_go_into_settings_hooks_or_profiles() {
+        let (vms, dir) = temp_vms("protected");
+        let project = dir.join("project");
+        for bad in [
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".betty/settings.toml",
+            ".claude/settings.json",
+            "sub/.git/hooks/x",
+            "sub/.Claude/skills/x/SKILL.md",
+            "profiles/x.toml",
+            "PROFILES/x.toml",
+        ] {
+            let err = vms.check_writable(&project.join(bad)).unwrap_err();
+            assert!(err.contains("never copied into"), "{bad}: {err}");
+            // The message names the path from the project, not the folders above it.
+            assert!(!err.contains(&*dir.to_string_lossy()), "{err}");
+        }
+        for good in [
+            "out.txt",
+            "build/out.tar",
+            "docs/profiles/x.toml",
+            "gitignore",
+            ".github/x.yml",
+        ] {
+            assert!(vms.check_writable(&project.join(good)).is_ok(), "{good}");
+        }
+        #[cfg(unix)]
+        {
+            // A link that leads into a protected folder counts as that folder, dangling or not.
+            std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(project.join(".git/hooks"), project.join("hooks")).unwrap();
+            assert!(vms.check_writable(&project.join("hooks/post-checkout")).is_err());
+            std::os::unix::fs::symlink(project.join(".betty/settings.toml"), project.join("notes.txt")).unwrap();
+            assert!(vms.check_writable(&project.join("notes.txt")).is_err());
+            std::os::unix::fs::symlink(&dir, project.join("up")).unwrap();
+            assert!(vms.check_writable(&project.join("up/x")).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_vm_folder_is_left_out_of_messages() {
+        let (vms, dir) = temp_vms("tidy");
+        let root = vms.root().unwrap().to_path_buf();
+        let text = format!(
+            "qemu-img: Could not open '{}/box1/disk.qcow2': Permission denied",
+            root.display()
+        );
+        let tidy = vms.tidy(text);
+        assert_eq!(
+            tidy,
+            "qemu-img: Could not open '<VM folder>/box1/disk.qcow2': Permission denied"
+        );
+        assert_eq!(vms.tidy("nothing to change".into()), "nothing to change");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

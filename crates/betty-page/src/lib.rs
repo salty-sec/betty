@@ -158,9 +158,13 @@ impl Pages {
             self.config.height,
         )
         .await?;
+        // The page's scripts run, so it is kept to the project's files: no local port, whatever the settings say
+        // about the internet (see rules::Scope).
+        tab.policy.set_scope(Some(rules::Scope::File));
         let result = tab.navigate(url.as_str(), self.config.load_timeout).await;
         // Scripts that run a moment after loading (a timer, a framework starting up) get a short while to fail.
         tab.settle(Duration::from_millis(500)).await;
+        let moved = tab.check_page().await.err();
         let log = tab.snapshot(|s| s.since(0));
         let status = tab.snapshot(|s| s.document_status.clone());
         tab.close().await;
@@ -173,6 +177,7 @@ impl Pages {
                     Kind::Exception => "exception",
                     Kind::Failed => "failed request",
                     Kind::Blocked => "blocked request (not local)",
+                    Kind::OffSite => "blocked request (not this page's own files or server)",
                     Kind::Warning | Kind::Dialog => return None,
                 };
                 Some(format!("{kind}: {}", e.text))
@@ -181,6 +186,9 @@ impl Pages {
         if let Some((code, text)) = status {
             problems.insert(0, format!("the page itself answered {code} {text}").trim().to_string());
         }
+        if moved.is_some() {
+            problems.push("the page moved itself somewhere the page tools may not show (outside the project)".into());
+        }
         if problems.iter().any(|p| p.contains("CORS")) {
             problems.push(tools::FILE_CORS_HINT.trim().to_string());
         }
@@ -188,10 +196,7 @@ impl Pages {
     }
 
     fn policy(&self) -> Policy {
-        Policy {
-            project: self.project.clone(),
-            allow_external: self.config.allow_external,
-        }
+        Policy::new(self.project.clone(), self.config.allow_external)
     }
 
     /// Make sure the browser is running, starting it (again) if it isn't. Returns a note when it had stopped and was

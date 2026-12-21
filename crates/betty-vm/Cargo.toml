@@ -19,9 +19,10 @@ tokio = { workspace = true, features = ["process", "fs", "io-util", "time", "syn
 # Checking the downloaded Ubuntu image against the SHA256SUMS file published beside it.
 sha2 = "0.10"
 
-# Stopping a QEMU left running by an earlier session, found from its pid file, when its control socket doesn't answer.
+# Stopping a QEMU left running by an earlier session, found from its pid file, when its control socket doesn't answer;
+# and O_NOFOLLOW ("fs"), so a file copied out of a VM is never written through a symbolic link planted in the project.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.30", features = ["signal", "process"] }
+nix = { version = "0.30", features = ["signal", "process", "fs"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

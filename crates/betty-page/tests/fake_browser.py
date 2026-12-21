@@ -4,7 +4,11 @@
 It speaks just enough of the DevTools protocol over the pipes a browser started with --remote-debugging-pipe uses:
 commands arrive on file descriptor 3 and answers and events leave on file descriptor 4, each a JSON object followed
 by a NUL byte. It writes its arguments and the id of a helper process it starts (as a real browser starts helpers) to
-notes.json beside itself, so a test can check how it was started and that everything was stopped.
+notes.json beside itself, so a test can check how it was started and that everything was stopped. Every method it
+is sent is added to calls.txt beside it, one line each with the session.
+
+A page whose file is named leave.html moves itself, as a script could, to a file outside any project
+(file:///etc/hostname) as it loads.
 """
 
 import base64
@@ -36,6 +40,10 @@ with open(notes_path + ".part", "w") as f:
     json.dump({"args": sys.argv[1:], "helper": helper.pid, "pid": os.getpid()}, f)
 os.rename(notes_path + ".part", notes_path)
 
+calls_path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "calls.txt")
+# The address each tab (by session) shows, for Page.getFrameTree.
+showing = {}
+
 inp = os.fdopen(3, "rb", buffering=0)
 out = os.fdopen(4, "wb", buffering=0)
 counter = 0
@@ -56,6 +64,8 @@ def answer(message):
     session = message.get("sessionId")
     result = {}
     after = []
+    with open(calls_path, "a") as f:
+        f.write("%s %s\n" % (session, method))
     if method == "Browser.getVersion":
         result = {"product": "Fake/1.0"}
     elif method == "Target.createTarget":
@@ -68,6 +78,10 @@ def answer(message):
         result = {"frameId": "F", "loaderId": "L"}
         after.append(("Page.frameStartedLoading", {"frameId": "F"}))
         after.append(("Page.frameNavigated", {"frame": {"id": "F", "url": url}}))
+        showing[session] = url
+        if url.endswith("/leave.html"):
+            after.append(("Page.frameNavigated", {"frame": {"id": "F", "url": "file:///etc/hostname"}}))
+            showing[session] = "file:///etc/hostname"
         if "broken" in url:
             after.append(("Runtime.consoleAPICalled", {"type": "error", "args": [{"type": "string", "value": "boom"}]}))
             after.append(("Network.requestWillBeSent", {"requestId": "R1", "type": "Script",
@@ -90,6 +104,8 @@ def answer(message):
         else:
             value = None
         result = {"result": {"type": "object", "value": value}}
+    elif method == "Page.getFrameTree":
+        result = {"frameTree": {"frame": {"id": "F", "url": showing.get(session, "about:blank")}}}
     elif method == "Page.getLayoutMetrics":
         result = {"cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 800}, "cssContentSize": {"height": 2000}}
     elif method == "Page.captureScreenshot":

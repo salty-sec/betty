@@ -14,7 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 regex.workspace = true
-tokio = { workspace = true, features = ["time", "rt"] }
+# "net" for looking names up, to refuse a public name that leads to this machine or the local network.
+tokio = { workspace = true, features = ["time", "rt", "net"] }
 # Parsing HTML the way browsers do (html5ever underneath), so broken real-world pages still give a sensible tree to
 # turn into text. Pure Rust, no C libraries.
 scraper = { version = "0.29", default-features = false }
