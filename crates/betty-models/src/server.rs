@@ -376,7 +376,10 @@ impl ServerKeeper {
                         rb = rb.header(k, v);
                     }
                 }
-                matches!(rb.send().await, Ok(resp) if resp.status().is_success())
+                match rb.send().await {
+                    Ok(resp) if resp.status().is_success() => !says_loading(resp).await,
+                    _ => false,
+                }
             }
         };
         if ok {
@@ -1174,6 +1177,32 @@ fn log_tail(path: &Path) -> Option<String> {
     Some(lines[from..].iter().map(|l| format!("  {l}\n")).collect())
 }
 
+/// The most of a health check's answer that's read. A longer one (a long list of models) isn't a word on loading.
+const HEALTH_BODY: usize = 64 * 1024;
+
+/// Whether a health check that was answered with a 2xx says in so many words that the model is still loading. Some
+/// servers listen, and answer, from the moment they start.
+async fn says_loading(mut resp: reqwest::Response) -> bool {
+    let mut body = Vec::new();
+    while let Ok(Some(piece)) = resp.chunk().await {
+        body.extend_from_slice(&piece);
+        if body.len() > HEALTH_BODY {
+            return false;
+        }
+    }
+    still_loading(&body)
+}
+
+/// `"loading": true` or `"status": "loading"` at the top of a JSON answer.
+fn still_loading(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| {
+        v["loading"] == true
+            || v["status"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().starts_with("loading"))
+    })
+}
+
 /// Where to look to see whether the server is ready; see [`ServerConfig::health`].
 fn health_target(health: &str, api: Api, base_url: &str) -> Health {
     let base = base_url.trim().trim_end_matches('/');
@@ -1290,13 +1319,15 @@ mod tests {
 
     /// A stand-in model server: answers `/health` and `/v1/models`, and a fixed chat completion. Its first argument
     /// is the port; its second, seconds to wait before listening (a slow start); its third, seconds to answer
-    /// everything with 503 after it starts listening (a model loading, the way llama.cpp's server does it).
+    /// everything with 503 after it starts listening (a model loading, the way llama.cpp's server does it); its
+    /// fourth, seconds for `/health` to answer 200 and say that it's loading (the way others do it).
     const FAKE: &str = r#"
 import json, sys, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 port = int(sys.argv[1])
 time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 0)
 loading_until = time.time() + (float(sys.argv[3]) if len(sys.argv) > 3 else 0)
+says_loading_until = time.time() + (float(sys.argv[4]) if len(sys.argv) > 4 else 0)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         sys.stderr.write("request %s\n" % self.path)
@@ -1315,7 +1346,9 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.loading():
             return
-        if self.path in ("/health", "/v1/models"):
+        if self.path == "/health" and time.time() < says_loading_until:
+            self.reply(200, {"status": "ok", "loaded": False, "loading": True, "percent": 58})
+        elif self.path in ("/health", "/v1/models"):
             self.reply(200, {"status": "ok", "data": [{"id": "fake"}]})
         else:
             self.reply(404, {"error": "no such page"})
@@ -1839,6 +1872,38 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         assert!(matches!(e, betty_core::ModelError::Unreachable(_)), "{e}");
         assert!(!marker.exists(), "the untrusted start command ran");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_that_says_it_is_loading_is_not_ready() {
+        if !have_python() {
+            return;
+        }
+        let (dir, port) = setup("says-loading");
+        let lines = format!("start = \"exec python3 fake.py {port} 0 0 2\"\nhealth = \"/health\"\n");
+        let (c, _) = client(profile(&dir, port, &lines));
+        let keeper = c.server().unwrap();
+        let started = Instant::now();
+        keeper.ensure_running().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        assert!(keeper.healthy().await);
+        keeper.stop().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_plain_word_counts_as_loading() {
+        assert!(still_loading(br#"{"status": "ok", "loading": true}"#));
+        assert!(still_loading(br#"{"status": "loading model"}"#));
+        for ready in [
+            &br#"{"status": "ok", "loading": false}"#[..],
+            br#"{"status": "ok", "loaded": false}"#,
+            br#"{"data": [{"id": "loading"}]}"#,
+            b"OK",
+            b"",
+        ] {
+            assert!(!still_loading(ready), "{}", String::from_utf8_lossy(ready));
+        }
     }
 
     #[test]

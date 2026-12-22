@@ -152,8 +152,14 @@ pub async fn check(model: ModelArgs, only: Vec<String>, long_tokens: u64, json: 
     }
 }
 
-/// One profile as `betty profiles --json` lists it.
+/// One profile as `betty profiles --json` lists it. `server` says what `betty server` can do for it: null when the
+/// profile has no `[server]` table, or has one from a place whose commands Betty doesn't run.
 fn profile_json(name: &str, p: &Profile, source: &str) -> serde_json::Value {
+    let server = p.server.as_ref().filter(|_| p.server_allowed).map(|s| {
+        let start = !s.start.trim().is_empty();
+        // Without a stop command, Betty can still stop a server it started.
+        serde_json::json!({"start": start, "stop": start || !s.stop.trim().is_empty()})
+    });
     serde_json::json!({
         "name": name,
         "display": if p.name.is_empty() { name } else { p.name.as_str() },
@@ -165,6 +171,7 @@ fn profile_json(name: &str, p: &Profile, source: &str) -> serde_json::Value {
         "vision": p.vision,
         "efforts": p.effort_names(),
         "effort": p.effort_level,
+        "server": server,
         "source": source,
     })
 }
@@ -207,7 +214,11 @@ pub fn profiles(json: bool) -> ExitCode {
                 continue;
             }
             match Profile::from_file(&path) {
-                Ok(p) if json => listed.push(profile_json(&name, &p, &path.display().to_string())),
+                Ok(mut p) if json => {
+                    // Only folders whose `[server]` commands Betty runs are listed (see `Profile::find`).
+                    p.server_allowed = true;
+                    listed.push(profile_json(&name, &p, &path.display().to_string()));
+                }
                 Ok(p) => println!("{name:<20} {:<26} {}  ({})", p.api.label(), p.base_url, path.display()),
                 Err(e) if json => listed.push(
                     serde_json::json!({"name": name, "error": e.to_string(), "source": path.display().to_string()}),
