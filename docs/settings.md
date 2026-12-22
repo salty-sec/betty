@@ -119,7 +119,8 @@ always = false
 [context]
 # Shorten old tool output, all at once, when the prompt fills this share of the model's context (0 turns it off).
 trim_at = 0.65
-# Replace the conversation with a summary when the prompt fills this share of the context (0 turns it off).
+# Replace the conversation with a summary when the prompt fills this share of the context (0 turns it off). Contexts
+# under about 36,000 tokens are compacted earlier than 0.8, to leave room to write the summary in.
 compact_at = 0.8
 
 # Hooks: see skills-and-hooks.md.

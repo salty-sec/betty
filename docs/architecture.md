@@ -95,15 +95,19 @@ tools add (`notice`, `mode_changed`, `approval_request`, `question`, `plan_ready
    conversation has grown again; then, if that isn't enough, it compacts, asking the model for a summary at the end of
    the conversation the server has already read (with the same turn start as the last request, so the server reads
    only the request for the summary), and replacing the conversation with that summary and the request being worked
-   on, word for word and with its pictures. When even that conversation is too big to leave room for a summary, a
-   shortened copy is sent instead. Compaction happens at most twice in a turn by itself, and stops being tried when a
-   summary can't bring the prompt under the limit. As a last resort, when the prompt leaves no room for a reply or
-   compaction can't help, the latest results are trimmed too. Every trim and compaction is written to the session
-   log;
+   on, word for word and with its pictures. A quarter of the context (between 1,024 and 6,144 tokens) is set aside for
+   the summary, since a model that thinks spends its thinking from the same room: a small context is compacted earlier
+   for it, and when the conversation leaves less, a copy with its older results and steps cut is sent instead. A model
+   that spends it all on thinking is asked once more with twice the room. If there is still no summary, the older part
+   of the conversation is left out without one: the requests in it and a list of the calls made stand in for it, and
+   the latest steps stay. Compaction stops being tried when a summary can't bring the prompt under the limit, or after
+   two close together. As a last resort, when the prompt leaves no room for a reply or compaction can't help, the
+   latest results are trimmed too. Every trim and compaction is written to the session log;
 3. works out how long a reply to ask for: up to the configured limit, or less when the context window is nearly
    full, so a long reply stops cleanly at a known point instead of running off the end of the context;
 4. sends the conversation to the model, passing streamed text and thinking straight on as events, while watching the
-   `Cancel` switch;
+   `Cancel` switch. If the server refuses the prompt as bigger than its context (the size is an estimate until the
+   server has counted it, and dense text counts for more), room is made and the request is sent again, twice at most;
 5. records what the call cost (a `step` event, also written to the session log);
 6. if the reply called no tools, asks the hooks whether the model is really finished (a `finish` hook can send it back
    to work, a few times at most), and otherwise ends the turn (`done`, or `length` if the reply hit the limit);

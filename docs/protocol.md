@@ -77,7 +77,8 @@ go-ahead: `id` and `plan` (Markdown). The app answers with a `plan` message.
 characters that saved (`chars_saved`).
 
 **`compacted`**: the conversation was replaced by a summary of it: `before_tokens`, an estimate of `after_tokens`,
-and the `summary` itself.
+and the `summary` itself. When the model wrote no summary, `summary` lists the requests and tool calls of the part that
+was left out, and a `notice` says so.
 
 **`rewound`**: the conversation was cut back to just before one of the person's requests: `request` (counting from 1)
 and `messages_removed`.

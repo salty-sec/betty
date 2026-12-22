@@ -46,8 +46,22 @@ that there is room for the summary; summarise what is there.";
 /// Roughly how many tokens the compaction request and the summary's introduction take.
 const COMPACT_ASK_TOKENS: u64 = 600;
 
-/// The least room, in tokens, that compaction leaves for the summary before it shortens the conversation it sends.
+/// The least and the most room, in tokens, that compaction sets aside for the summary before it shortens the
+/// conversation it sends: a quarter of the context, between these. A model that thinks spends its thinking from the
+/// same room, and one given 1,571 tokens spent them all on thinking and wrote no summary (2026-12-21).
 const SUMMARY_FLOOR: u64 = 1_024;
+const SUMMARY_CEILING: u64 = 6_144;
+
+/// The longest reply asked for when compacting, thinking included.
+const SUMMARY_REPLY_MAX: u64 = 16_384;
+
+/// Added to the compaction request when the first try brought no summary.
+const COMPACT_AGAIN: &str = "The last try at this ran out of room before any of the summary was written. Think only \
+briefly, then write the summary.";
+
+/// What the conversation continues from when its older part was left out without a summary.
+const LEFT_OUT_INTRO: &str = "The earlier part of this conversation was left out to make room, and there is no \
+summary of it. Check the files and the state of the work before relying on memory.";
 
 /// What the summary is introduced with when it replaces the conversation.
 const SUMMARY_INTRO: &str = "This conversation continues from an earlier part that was replaced by a summary to make \
@@ -66,9 +80,13 @@ const OUTPUT_FLOOR: usize = 2_000;
 /// The longest note a hook may add to a tool's result, in characters.
 const HOOK_NOTE_MAX: usize = 2_000;
 
-/// How many times the conversation may be compacted by itself in one turn. A second compaction can be needed in a
-/// long turn on a small context; more than that means each summary is about as big as what it replaced.
+/// How many times in a row the conversation may be compacted by itself with little done in between. A long turn on a
+/// small context can need many compactions; several close together mean each summary is about as big as what it
+/// replaced.
 const MAX_AUTO_COMPACTIONS: u32 = 2;
+
+/// How many model calls after a compaction the next one no longer counts as "in a row".
+const COMPACTION_SPACING: u32 = 5;
 
 /// The limits one agent works within.
 #[derive(Clone, Debug)]
@@ -160,8 +178,15 @@ pub struct Agent {
     /// The turn in which compacting by itself last failed. It isn't tried again in that turn, so a model that can't
     /// write a summary doesn't cost an extra call on every step.
     compact_failed: Option<u32>,
-    /// Automatic compactions in the current turn.
+    /// Automatic compactions in the current turn, counted afresh once [`COMPACTION_SPACING`] model calls have passed
+    /// since the last one.
     compactions: u32,
+    /// Model calls in the current turn since the last automatic compaction.
+    since_compaction: u32,
+    /// How many tokens this server counts for what Betty estimates as one, raised when a prompt that was estimated to
+    /// fit turned out not to. Dense text (hashes, process lists, minified code) runs well under four characters a
+    /// token.
+    density: f64,
     /// Whether the notice that compaction won't be tried again this turn has been sent.
     compact_skip_noticed: bool,
     /// The last compaction left the prompt still past `compact_at` (the system prompt, the tools and the summary
@@ -218,6 +243,8 @@ impl Agent {
             open_request: Vec::new(),
             compact_failed: None,
             compactions: 0,
+            since_compaction: 0,
+            density: 1.0,
             compact_skip_noticed: false,
             compact_futile: false,
             trimmed_to: None,
@@ -518,6 +545,7 @@ impl Agent {
         self.requests.push((self.history.len(), self.turns));
         self.turn_start = self.history.len();
         self.compactions = 0;
+        self.since_compaction = 0;
         self.compact_skip_noticed = false;
         self.repeats.clear();
         self.push(request);
@@ -536,35 +564,52 @@ impl Agent {
                 return Ok(self.end(step - 1, EndReason::Cancelled));
             }
 
-            let max_tokens = self.reply_room();
-            self.sent_len = self.history.len();
-            let sink = self.sink.clone();
-            let on_delta = move |d: Delta| match d {
-                Delta::Text(delta) => sink.emit(Event::Text { delta }),
-                Delta::Thinking(delta) => sink.emit(Event::Thinking { delta }),
-                Delta::ToolProgress { name, chars, path } => sink.emit(Event::ToolProgress { name, chars, path }),
-            };
-            let req = Request {
-                system: &self.system,
-                messages: &self.history,
-                tools: &self.specs,
-                turn_start: self.turn_start,
-                max_tokens: Some(max_tokens),
-            };
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                r = self.model.complete(req, &on_delta) => Some(r),
-            };
-            let mut reply = match result {
-                None => return Ok(self.end(step, EndReason::Cancelled)),
-                Some(Err(e)) => {
-                    self.sink.emit(Event::Error { message: e.to_string() });
-                    self.end(step, EndReason::Error);
-                    return Err(e);
+            let mut refused = 0;
+            let (mut reply, max_tokens) = loop {
+                let max_tokens = self.reply_room();
+                self.sent_len = self.history.len();
+                let sink = self.sink.clone();
+                let on_delta = move |d: Delta| match d {
+                    Delta::Text(delta) => sink.emit(Event::Text { delta }),
+                    Delta::Thinking(delta) => sink.emit(Event::Thinking { delta }),
+                    Delta::ToolProgress { name, chars, path } => sink.emit(Event::ToolProgress { name, chars, path }),
+                };
+                let req = Request {
+                    system: &self.system,
+                    messages: &self.history,
+                    tools: &self.specs,
+                    turn_start: self.turn_start,
+                    max_tokens: Some(max_tokens),
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    r = self.model.complete(req, &on_delta) => Some(r),
+                };
+                match result {
+                    None => return Ok(self.end(step, EndReason::Cancelled)),
+                    // The prompt was bigger than estimated and the server wouldn't take it. Ending the turn would
+                    // leave the work undone, and the next turn would open on the same full context.
+                    Some(Err(e)) if e.context_full() && refused < 2 && self.may_make_room() => {
+                        refused += 1;
+                        if !self.make_room_after_refusal(refused, cancel).await {
+                            if cancel.is_cancelled() {
+                                return Ok(self.end(step, EndReason::Cancelled));
+                            }
+                            self.sink.emit(Event::Error { message: e.to_string() });
+                            self.end(step, EndReason::Error);
+                            return Err(e);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        self.sink.emit(Event::Error { message: e.to_string() });
+                        self.end(step, EndReason::Error);
+                        return Err(e);
+                    }
+                    Some(Ok(reply)) => break (reply, max_tokens),
                 }
-                Some(Ok(reply)) => reply,
             };
+            self.since_compaction += 1;
 
             self.last_prompt_tokens = reply.usage.prompt_tokens;
             self.recount = reply.usage.prompt_tokens == 0;
@@ -945,7 +990,59 @@ impl Agent {
         } else {
             self.last_prompt_tokens
         };
-        base + (added as u64).div_ceil(4)
+        base + (added as f64 * self.density / 4.0).ceil() as u64
+    }
+
+    /// Whether Betty may shorten this conversation by itself: the context's size is known, and trimming or
+    /// compaction is on.
+    fn may_make_room(&self) -> bool {
+        self.limits.context_tokens.is_some_and(|c| c > 0)
+            && (self.limits.trim_at.is_some() || self.limits.compact_at.is_some())
+    }
+
+    /// Make room after the server refused a prompt as too big for its context: the first time by trimming and
+    /// compacting as usual, the second by leaving out the older part of the conversation. Returns whether the
+    /// conversation got shorter.
+    async fn make_room_after_refusal(&mut self, refused: u32, cancel: &Cancel) -> bool {
+        self.sink.emit(Event::Notice {
+            message: "The conversation no longer fits the model's context, so room is being made and the request sent \
+                      again."
+                .into(),
+        });
+        // What was added since the last count is what was estimated too low.
+        self.density = (self.density * 1.25).min(2.0);
+        let before: usize = self.history.iter().map(Message::approx_chars).sum();
+        if refused == 1 {
+            self.trimmed_to = None;
+            let context = self.limits.context_tokens.unwrap_or(0);
+            let half = context / 2;
+            self.trim_sweep(Some(half), true);
+            if self.prompt_estimate() > half
+                && self.limits.compact_at.is_some()
+                && self.compact_failed != Some(self.turns)
+            {
+                let _ = self.compact_inner(cancel, None, true).await;
+                if cancel.is_cancelled() {
+                    return false;
+                }
+            }
+        }
+        if refused > 1 || self.history.iter().map(Message::approx_chars).sum::<usize>() >= before {
+            self.leave_out_older(true).await;
+        }
+        self.history.iter().map(Message::approx_chars).sum::<usize>() < before
+    }
+
+    /// The room to set aside for a summary (thinking and all) in a context of this size.
+    fn summary_room(context: u64) -> u64 {
+        (context / 4).clamp(SUMMARY_FLOOR, SUMMARY_CEILING)
+    }
+
+    /// The share of the context at which the conversation is compacted: `at`, or earlier in a small context, where
+    /// the room left at `at` would be too little to write a summary in.
+    fn compact_share(&self, at: f64, context: u64) -> f64 {
+        let need = COMPACT_ASK_TOKENS + Self::summary_room(context) + u64::from(self.limits.reply_margin);
+        at.min(1.0 - need as f64 / context as f64).max(at.min(0.5))
     }
 
     /// Trim old output and compact when the conversation has passed the limits. Returns whether it compacted.
@@ -974,9 +1071,12 @@ impl Agent {
 
         let mut result = Ok(false);
         let mut compaction_stuck = false;
-        if let Some(at) = self.limits.compact_at
+        if let Some(at) = self.limits.compact_at.map(|at| self.compact_share(at, context))
             && share(self.prompt_estimate()) >= at
         {
+            if self.since_compaction >= COMPACTION_SPACING {
+                self.compactions = 0;
+            }
             if self.compact_failed == Some(self.turns) || self.compact_futile {
                 compaction_stuck = true;
             } else if self.compactions >= MAX_AUTO_COMPACTIONS {
@@ -985,8 +1085,8 @@ impl Agent {
                     self.compact_skip_noticed = true;
                     self.sink.emit(Event::Notice {
                         message: format!(
-                            "The conversation has been compacted {MAX_AUTO_COMPACTIONS} times in this request, so it \
-                             won't be compacted again until the next one; old output is trimmed instead."
+                            "The conversation has been compacted {MAX_AUTO_COMPACTIONS} times in a row, so it won't \
+                             be compacted again just yet; old output is trimmed instead."
                         ),
                     });
                 }
@@ -997,6 +1097,7 @@ impl Agent {
                 }
                 if matches!(result, Ok(true)) {
                     self.compactions += 1;
+                    self.since_compaction = 0;
                     let after = self.prompt_estimate();
                     if share(after) >= at {
                         // The system prompt, the tools and the summary alone fill that much: compacting again
@@ -1087,15 +1188,15 @@ impl Agent {
 
     /// The conversation as the compaction request sends it, where the current turn starts in it, its estimated size
     /// in tokens, and whether it had to be shortened. It is the conversation as it stands, so the server reads only
-    /// the request for the summary, unless that would leave less than [`SUMMARY_FLOOR`] tokens for the summary.
-    /// Then a copy is shortened: tool results are cut down, oldest first, and if that isn't enough the oldest
-    /// exchanges are left out.
-    fn compaction_messages(&self, estimate: u64) -> (Vec<Message>, usize, u64, bool) {
+    /// the request for the summary, unless that would leave less than `room` tokens for the summary. Then a copy is
+    /// shortened: tool results are cut down, oldest first, and if that isn't enough the oldest exchanges, or the oldest
+    /// steps of one long turn, are left out.
+    fn compaction_messages(&self, estimate: u64, room: u64) -> (Vec<Message>, usize, u64, bool) {
         let mut messages = self.history.clone();
         let Some(context) = self.limits.context_tokens.filter(|c| *c > 0) else {
             return (messages, self.turn_start, estimate, false);
         };
-        let need = COMPACT_ASK_TOKENS + SUMMARY_FLOOR + u64::from(self.limits.reply_margin);
+        let need = COMPACT_ASK_TOKENS + room + u64::from(self.limits.reply_margin);
         let limit = context.saturating_sub(need);
         if estimate <= limit {
             return (messages, self.turn_start, estimate, false);
@@ -1113,23 +1214,31 @@ impl Agent {
         }
         // Leave out the oldest exchanges, each up to the next user message, so the copy still starts where a
         // conversation can start and every call keeps its result.
-        let mut dropped = 0;
+        let mut turn_start = self.turn_start;
         while tokens > limit {
-            let Some(cut) = messages
-                .iter()
-                .skip(1)
-                .position(|m| matches!(m, Message::User { .. }))
-                .map(|p| p + 1)
-            else {
+            let next =
+                |m: &[Message], from: usize, f: fn(&Message) -> bool| m.iter().skip(from).position(f).map(|p| p + from);
+            let cut = if let Some(cut) = next(&messages, 1, |m| matches!(m, Message::User { .. })) {
+                0..cut
+            } else if let Some(cut) = next(&messages, 2, |m| matches!(m, Message::Assistant { .. })) {
+                // One long turn: its request stays, and its oldest steps (a reply and its results) go.
+                1..cut
+            } else {
                 break;
             };
-            let chars: usize = messages[..cut].iter().map(|m| m.approx_chars_sent(false)).sum();
-            messages.drain(..cut);
-            dropped += cut;
-            tokens = tokens.saturating_sub(chars as u64 / 4);
+            let chars: usize = messages[cut.clone()]
+                .iter()
+                .enumerate()
+                .map(|(k, m)| m.approx_chars_sent(cut.start + k >= turn_start))
+                .sum();
+            if cut.start == 0 {
+                turn_start = turn_start.saturating_sub(cut.end);
+            }
+            messages.drain(cut);
+            tokens = tokens.saturating_sub((chars as f64 * self.density / 4.0) as u64);
             changed = true;
         }
-        (messages, self.turn_start.saturating_sub(dropped), tokens, changed)
+        (messages, turn_start, tokens, changed)
     }
 
     async fn compact_inner(
@@ -1148,14 +1257,87 @@ impl Agent {
                 "\n\nThe user asked that the summary keep this in particular: {focus}"
             ));
         }
-        let (mut messages, turn_start, sent, shortened) = self.compaction_messages(before);
-        if shortened {
-            ask.push_str(&format!("\n\n{COMPACT_SHORTENED}"));
+        let context = self.limits.context_tokens.filter(|c| *c > 0);
+        let mut reply = None;
+        // Two tries: the second, when a model spent all its room thinking or the server found the prompt too big,
+        // sends less of the conversation and so leaves twice the room.
+        for attempt in 1..=2 {
+            let room = context.map_or(0, |c| (Self::summary_room(c) * attempt).min(c / 2));
+            let (messages, turn_start, sent, shortened) = self.compaction_messages(before, room);
+            let mut ask = ask.clone();
+            if shortened {
+                ask.push_str(&format!("\n\n{COMPACT_SHORTENED}"));
+            }
+            if attempt > 1 {
+                ask.push_str(&format!("\n\n{COMPACT_AGAIN}"));
+            }
+            match self.ask_for_summary(cancel, messages, turn_start, sent, ask).await {
+                Asked::Stopped => {
+                    self.stopped_compacting();
+                    return Ok(false);
+                }
+                Asked::Answered(r) if !r.text.trim().is_empty() => {
+                    reply = Some(r);
+                    break;
+                }
+                // Only running out of room is worth a second try; a model that simply wrote nothing would again.
+                Asked::Answered(r) if r.stop != Stop::Length || context.is_none() => break,
+                Asked::Answered(_) => {}
+                Asked::Failed(e) if e.context_full() && context.is_some() => {
+                    self.density = (self.density * 1.25).min(2.0);
+                }
+                Asked::Failed(e) => {
+                    self.sink.emit(Event::Error {
+                        message: format!("Couldn't compact the conversation: {e}"),
+                    });
+                    return Err(e);
+                }
+            }
         }
+        let Some(reply) = reply else {
+            // Asked for by the person, a conversation without a summary is better left as it is: there is room yet.
+            // Needed to carry on, it is shortened without one.
+            if mid_turn && context.is_some() && self.leave_out_older(true).await {
+                self.sink.emit(Event::Notice {
+                    message: "The model wrote no summary, so the older part of the conversation was left out instead, \
+                              with a list of what was done in it."
+                        .into(),
+                });
+                return Ok(true);
+            }
+            self.sink.emit(Event::Error {
+                message: "Couldn't compact the conversation: the model wrote no summary.".into(),
+            });
+            return Ok(false);
+        };
+        let summary = reply.text.trim().to_string();
+        // A summary cut off by the reply limit is still kept: it holds most of what matters, and asking again
+        // would run into the same limit. Both the model and the person are told it is incomplete.
+        let mut text = format!("{SUMMARY_INTRO}\n\n{summary}");
+        if reply.stop == Stop::Length {
+            text.push_str(&format!("\n\n{SUMMARY_CUT_SHORT}"));
+            self.sink.emit(Event::Notice {
+                message: "The summary reached its length limit and was cut short; it was kept, with a note saying so."
+                    .into(),
+            });
+        }
+        self.start_again_from(cancel, before, text, summary, mid_turn, Vec::new())
+            .await
+    }
+
+    /// Ask the model for a summary of `messages`, with `ask` as the request.
+    async fn ask_for_summary(
+        &mut self,
+        cancel: &Cancel,
+        mut messages: Vec<Message>,
+        turn_start: usize,
+        sent: u64,
+        ask: String,
+    ) -> Asked {
         messages.push(Message::from_betty(Origin::Summary, ask));
         let room = self.limits.context_tokens.map_or(8_192, |c| {
             c.saturating_sub(sent + COMPACT_ASK_TOKENS + u64::from(self.limits.reply_margin))
-                .clamp(512, 8_192)
+                .clamp(512, SUMMARY_REPLY_MAX)
         }) as u32;
         let sink = self.sink.clone();
         let on_delta = move |d: Delta| {
@@ -1179,17 +1361,9 @@ impl Agent {
             r = self.model.complete(req, &on_delta) => Some(r),
         };
         let reply = match result {
-            None => {
-                self.stopped_compacting();
-                return Ok(false);
-            }
+            None => return Asked::Stopped,
+            Some(Err(e)) => return Asked::Failed(e),
             Some(Ok(r)) => r,
-            Some(Err(e)) => {
-                self.sink.emit(Event::Error {
-                    message: format!("Couldn't compact the conversation: {e}"),
-                });
-                return Err(e);
-            }
         };
         let step = Event::Step {
             n: 0,
@@ -1200,23 +1374,68 @@ impl Agent {
         };
         self.log_event(&step);
         self.sink.emit(step);
-        let summary = reply.text.trim().to_string();
-        if summary.is_empty() {
-            self.sink.emit(Event::Error {
-                message: "Couldn't compact the conversation: the model wrote no summary.".into(),
-            });
-            return Ok(false);
+        Asked::Answered(reply)
+    }
+
+    /// Leave out the older part of the conversation without the model's help, keeping the latest steps whole where
+    /// they fit in about half the context. What was left out is replaced by the person's requests from it and a list
+    /// of the calls made. Returns whether anything was left out.
+    async fn leave_out_older(&mut self, mid_turn: bool) -> bool {
+        let Some(context) = self.limits.context_tokens.filter(|c| *c > 0) else {
+            return false;
+        };
+        let before = self.prompt_estimate();
+        let budget = (context / 2).saturating_sub(self.opening_tokens() as u64 + COMPACT_ASK_TOKENS);
+        let size =
+            |m: &Message, k: usize| (m.approx_chars_sent(k >= self.turn_start) as f64 * self.density / 4.0) as u64;
+        // The tail starts at a reply, so every result kept still follows its call. The last reply always stays.
+        let mut cut = None;
+        let mut tail = 0;
+        for k in (0..self.history.len()).rev() {
+            tail += size(&self.history[k], k);
+            if matches!(self.history[k], Message::Assistant { .. }) {
+                if cut.is_some() && tail > budget {
+                    break;
+                }
+                cut = Some(k);
+            }
         }
-        // A summary cut off by the reply limit is still kept: it holds most of what matters, and asking again
-        // would run into the same limit. Both the model and the person are told it is incomplete.
-        let mut text = format!("{SUMMARY_INTRO}\n\n{summary}");
-        if reply.stop == Stop::Length {
-            text.push_str(&format!("\n\n{SUMMARY_CUT_SHORT}"));
-            self.sink.emit(Event::Notice {
-                message: "The summary reached its length limit and was cut short; it was kept, with a note saying so."
-                    .into(),
-            });
+        let Some(cut) = cut.filter(|c| *c > 0) else {
+            return false;
+        };
+        let mut kept = self.history[cut..].to_vec();
+        let kept_size: u64 = kept.iter().enumerate().map(|(k, m)| size(m, cut + k)).sum();
+        clip_results(&mut kept, self.limits.trim_keep.max(200), kept_size, Some(budget));
+        // The request being worked on is repeated in full when it is in the part left out, so it isn't listed as well.
+        let in_turn = mid_turn && cut > self.turn_start;
+        let left_out = self.history[..cut].iter().enumerate();
+        let done = what_was_done(
+            left_out
+                .filter(|(k, _)| !in_turn || *k != self.turn_start)
+                .map(|(_, m)| m),
+        );
+        let keeps_turn = self.turn_start.checked_sub(cut).map(|at| at + 1);
+        let text = format!("{LEFT_OUT_INTRO}\n\n{done}");
+        let ok = self
+            .start_again_from(&Cancel::new(), before, text, done, in_turn, kept)
+            .await;
+        if let Some(at) = keeps_turn {
+            self.turn_start = at;
         }
+        matches!(ok, Ok(true))
+    }
+
+    /// Replace the conversation with `text` (a summary, introduced), the request being worked on when this happens
+    /// partway through a turn, what the hooks ask to keep, and then `kept`, the messages that stay as they are.
+    async fn start_again_from(
+        &mut self,
+        cancel: &Cancel,
+        before: u64,
+        mut text: String,
+        summary: String,
+        mid_turn: bool,
+        kept_messages: Vec<Message>,
+    ) -> Result<bool, ModelError> {
         let mut pictures = Vec::new();
         if mid_turn {
             // The request being worked on: the summary alone may not carry its exact words.
@@ -1251,6 +1470,7 @@ impl Agent {
             content,
             origin: Some(Origin::Summary),
         }];
+        self.history.extend(kept_messages);
         self.requests.clear();
         self.recount = true;
         self.sent_len = 0;
@@ -1386,6 +1606,67 @@ fn clip_results(messages: &mut [Message], keep: usize, mut tokens: u64, target: 
         tokens = tokens.saturating_sub(cut as u64 / 4);
     }
     (results, saved)
+}
+
+/// What came of asking for a summary.
+enum Asked {
+    Answered(crate::Reply),
+    Failed(ModelError),
+    Stopped,
+}
+
+/// The requests and tool calls in `messages`, as a short list: what stands in for a part of the conversation that was
+/// left out without a summary.
+fn what_was_done<'a>(messages: impl Iterator<Item = &'a Message>) -> String {
+    const LINES: usize = 40;
+    let mut asked = Vec::new();
+    let mut did: Vec<String> = Vec::new();
+    for m in messages {
+        match m {
+            Message::User { origin, .. } => {
+                let text = m.user_text();
+                let text = text.strip_prefix(LEFT_OUT_INTRO).unwrap_or(&text).trim();
+                let long = if origin.is_some() { 3_000 } else { 1_200 };
+                if !text.is_empty() {
+                    asked.push(clip_middle(text, long));
+                }
+            }
+            Message::Assistant { calls, .. } => {
+                for c in calls {
+                    let about = ["path", "command", "name", "title", "id", "pattern", "url", "to"]
+                        .iter()
+                        .find_map(|k| c.args.get(*k).and_then(|v| v.as_str()))
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("");
+                    let line = format!("- {} {}", c.name, about.chars().take(140).collect::<String>());
+                    let line = line.trim_end().to_string();
+                    if did.last() != Some(&line) {
+                        did.push(line);
+                    }
+                }
+            }
+            Message::Tool { .. } => {}
+        }
+    }
+    let mut out = Vec::new();
+    if !asked.is_empty() {
+        out.push(format!("What was asked in it:\n\n{}", asked.join("\n\n")));
+    }
+    if !did.is_empty() {
+        let skipped = did.len().saturating_sub(LINES);
+        let more = if skipped > 0 {
+            format!("- ({skipped} earlier calls)\n")
+        } else {
+            String::new()
+        };
+        out.push(format!(
+            "The tools called in it, in order:\n\n{more}{}",
+            did[skipped..].join("\n")
+        ));
+    }
+    out.join("\n\n")
 }
 
 /// Give every call in a reply its own, non-empty id, different from every call id already in the conversation.
