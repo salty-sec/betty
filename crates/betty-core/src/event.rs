@@ -40,6 +40,14 @@ pub enum Event {
         cwd: String,
         tools: Vec<String>,
         opening_tokens: usize,
+        /// The server's context window in tokens, when the profile says it (so an app can show how full it is).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<u64>,
+        /// The effort levels the model offers, in the order to show them, and the one in use.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        efforts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// A turn began with the user's words.
     TurnStart { turn: u32, text: String },

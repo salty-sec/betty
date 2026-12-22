@@ -22,6 +22,8 @@ milestone.
 
 `model` is a name for people; it is never shown to the model. `opening_tokens` is a rough count (about four
 characters a token) of what the model reads before anything is said: the system prompt and the tool descriptions.
+When the profile gives them, `context` is the server's context window in tokens (so an app can show how full it is),
+`efforts` lists the model's effort levels in the order to show them, and `effort` is the one in use.
 
 **`turn_start`**: a turn began. `turn` counts from 1; `text` is what the user asked.
 
@@ -75,7 +77,8 @@ go-ahead: `id` and `plan` (Markdown). The app answers with a `plan` message.
 characters that saved (`chars_saved`).
 
 **`compacted`**: the conversation was replaced by a summary of it: `before_tokens`, an estimate of `after_tokens`,
-and the `summary` itself.
+and the `summary` itself. When the model wrote no summary, `summary` lists the requests and tool calls of the part that
+was left out, and a `notice` says so.
 
 **`rewound`**: the conversation was cut back to just before one of the person's requests: `request` (counting from 1)
 and `messages_removed`.

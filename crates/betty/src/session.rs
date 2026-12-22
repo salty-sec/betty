@@ -48,6 +48,10 @@ pub struct AskArgs {
     pub log_dir: Option<PathBuf>,
     pub no_log: bool,
     pub prompt_dir: Option<PathBuf>,
+    /// An app's own lines, added to the end of the system prompt.
+    pub append_prompt: Vec<String>,
+    /// Settings files given on the command line, added to the person's own.
+    pub settings: Vec<PathBuf>,
     pub mode: Option<String>,
     pub full_access: bool,
     pub no_tools: bool,
@@ -185,7 +189,14 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         cwd: cwd.clone(),
         date,
     });
-    let loaded = settings::load(&cwd);
+    for lines in args.append_prompt.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        system.push_str("\n\n");
+        system.push_str(lines);
+    }
+    let mut loaded = settings::load(&cwd);
+    for file in &args.settings {
+        settings::add_given(&mut loaded, file);
+    }
     let mut notices = loaded.notices.clone();
     let s = &loaded.settings;
     // The model server's key is Betty's, not the commands': keep it out of their environment.

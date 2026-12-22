@@ -40,7 +40,9 @@ into the `betty` program, so they work from anywhere):
 | `anthropic` | Anthropic's cloud API | Anthropic Messages | `https://api.anthropic.com/v1` |
 | `openai` | OpenAI's cloud API | Responses | `https://api.openai.com/v1` |
 
-`betty profiles` lists every profile Betty can find and where it found it.
+`betty profiles` lists every profile Betty can find and where it found it. `betty profiles --json` gives the same list
+to another program, such as an app around Betty; its `server` says whether `betty server` can start and stop that
+profile's model server (see [Looking after the server](#looking-after-the-server-server)).
 
 ### Where Betty looks for a profile
 
@@ -250,7 +252,7 @@ The settings, all optional:
 | `start` | none | The command line that starts the server. It runs with `sh -c` in `dir`, so `~`, `$VARIABLES`, `&&` and `.` work. Without one, Betty can't start the server, and the table only says how to wait for it. |
 | `stop` | none | A command line that stops the server. Without one, Betty stops a server it started by sending SIGTERM to the server's process group, then SIGKILL after `stop_grace`. A server Betty didn't start can only be stopped with a `stop` command. |
 | `dir` | your home folder | The folder the commands run in. `~` stands for your home folder. |
-| `health` | see below | How to tell that the server is ready: a path on the server (`/health`), a path under `base_url` (`models`), a full URL, or `tcp`, which only checks that something accepts a connection. Ready means an HTTP 2xx answer. The profile's key goes with the check only when it is on the same server as `base_url`. |
+| `health` | see below | How to tell that the server is ready: a path on the server (`/health`), a path under `base_url` (`models`), a full URL, or `tcp`, which only checks that something accepts a connection. Ready means an HTTP 2xx answer, unless it is JSON that says `"loading": true` or `"status": "loading"`. The profile's key goes with the check only when it is on the same server as `base_url`. |
 | `start_timeout` | 300 | Seconds to wait for the server to become ready after starting it. If it isn't ready by then, Betty stops the server it started, because a server that never became ready is only holding memory. |
 | `auto_start` | false | Start the server at the start of a session, or for the first request, when it isn't answering. Off by default: Betty starts a server only when you ask, unless the profile says otherwise. |
 | `restart` | true | Restart a server Betty started if it exits during a session. |

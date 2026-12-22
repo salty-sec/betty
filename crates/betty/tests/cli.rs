@@ -122,6 +122,37 @@ fn profiles_lists_the_built_in_ones() {
 }
 
 #[test]
+fn profiles_as_json_say_which_servers_can_be_started_and_stopped() {
+    let home = std::env::temp_dir().join(format!("betty-cli-profiles-{}", std::process::id()));
+    let folder = home.join("betty/profiles");
+    std::fs::create_dir_all(&folder).unwrap();
+    let base = "api = \"chat\"\nbase_url = \"http://127.0.0.1:9/v1\"\n";
+    for (name, server) in [
+        ("both", "[server]\nstart = \"exec my-server\"\n"),
+        ("waits", "[server]\nhold = 5\n"),
+        ("plain", ""),
+    ] {
+        std::fs::write(folder.join(format!("{name}.toml")), format!("{base}{server}")).unwrap();
+    }
+    let out = betty()
+        .args(["profiles", "--json"])
+        .env("XDG_CONFIG_HOME", &home)
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&home).ok();
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let server = |name: &str| {
+        let p = list.as_array().unwrap().iter().find(|p| p["name"] == name);
+        p.unwrap_or_else(|| panic!("{name} is missing from {list}"))["server"].clone()
+    };
+    assert_eq!(server("both"), serde_json::json!({"start": true, "stop": true}));
+    assert_eq!(server("waits"), serde_json::json!({"start": false, "stop": false}));
+    assert_eq!(server("plain"), Value::Null);
+    assert_eq!(server("ollama"), Value::Null);
+}
+
+#[test]
 fn ask_says_plainly_when_the_server_cant_be_reached() {
     // Nothing listens on port 9 here, so the connection is refused at once (after Betty's two retries).
     let out = betty()

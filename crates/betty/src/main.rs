@@ -72,6 +72,13 @@ enum Command {
         /// A prompt folder to use instead of the built-in prompt.
         #[arg(long, value_name = "DIR")]
         prompt_dir: Option<PathBuf>,
+        /// Lines to add to the end of the system prompt (an app's own, such as an agent's role). May be repeated.
+        #[arg(long, value_name = "TEXT")]
+        append_prompt: Vec<String>,
+        /// A settings file to add to your own, such as one naming an MCP server for this session only. May be
+        /// repeated. See docs/settings.md.
+        #[arg(long, value_name = "FILE")]
+        settings: Vec<PathBuf>,
     },
     /// Serve Betty's own tools to another program over MCP (standard input and output).
     Mcp {
@@ -100,7 +107,11 @@ enum Command {
         json: bool,
     },
     /// List the model profiles Betty can find, and where it looks for them.
-    Profiles,
+    Profiles {
+        /// Print them as JSON (one object per profile, for apps such as Shannon v2) instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Look after a profile's model server (its `[server]` table): start it and leave it running, stop it, or say
     /// how it is.
     Server {
@@ -187,6 +198,8 @@ async fn run(cli: Cli) -> ExitCode {
             log_dir,
             no_log,
             prompt_dir,
+            append_prompt,
+            settings,
         } => {
             session::ask(session::AskArgs {
                 model,
@@ -195,6 +208,8 @@ async fn run(cli: Cli) -> ExitCode {
                 log_dir,
                 no_log,
                 prompt_dir,
+                append_prompt,
+                settings,
                 mode,
                 full_access,
                 no_tools,
@@ -212,7 +227,7 @@ async fn run(cli: Cli) -> ExitCode {
             long_tokens,
             json,
         } => models::check(model, only, long_tokens, json).await,
-        Command::Profiles => models::profiles(),
+        Command::Profiles { json } => models::profiles(json),
         Command::Server { action, model } => models::server(&action, model).await,
         Command::Prompt { prompt_dir, cwd } => {
             let cwd = cwd.unwrap_or_else(current_dir);

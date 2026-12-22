@@ -111,6 +111,34 @@ pub enum ModelError {
     BadReply(String),
 }
 
+impl ModelError {
+    /// Whether the server refused the request because the prompt is bigger than the model's context. Betty can act on
+    /// that (make room and ask again), where any other refusal is passed on. Servers word it differently: llama.cpp
+    /// "exceeds the available context size", vLLM and OpenAI "maximum context length", Anthropic "prompt is too long".
+    pub fn context_full(&self) -> bool {
+        let ModelError::Server { status, message } = self else {
+            return false;
+        };
+        if !matches!(status, None | Some(400 | 413 | 422 | 500)) {
+            return false;
+        }
+        let m = message.to_lowercase();
+        [
+            "exceeds the available context",
+            "exceed_context_size",
+            "context_length_exceeded",
+            "maximum context length",
+            "prompt is too long",
+            "exceeds the context",
+            "exceeds the model's context",
+            "larger than the context",
+            "longer than the context",
+        ]
+        .iter()
+        .any(|w| m.contains(w))
+    }
+}
+
 impl std::fmt::Display for ModelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
