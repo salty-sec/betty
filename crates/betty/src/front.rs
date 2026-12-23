@@ -144,6 +144,7 @@ impl Input {
             }
             sink.emit(Event::Error {
                 message: format!("a reply was sent for something not being asked about (waiting for {kind} {id}): {v}"),
+                unreachable: false,
             });
         }
     }

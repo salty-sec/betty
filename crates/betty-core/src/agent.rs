@@ -596,13 +596,13 @@ impl Agent {
                             if cancel.is_cancelled() {
                                 return Ok(self.end(step, EndReason::Cancelled));
                             }
-                            self.sink.emit(Event::Error { message: e.to_string() });
+                            self.sink.emit(failed(&e, e.to_string()));
                             self.end(step, EndReason::Error);
                             return Err(e);
                         }
                     }
                     Some(Err(e)) => {
-                        self.sink.emit(Event::Error { message: e.to_string() });
+                        self.sink.emit(failed(&e, e.to_string()));
                         self.end(step, EndReason::Error);
                         return Err(e);
                     }
@@ -1287,9 +1287,8 @@ impl Agent {
                     self.density = (self.density * 1.25).min(2.0);
                 }
                 Asked::Failed(e) => {
-                    self.sink.emit(Event::Error {
-                        message: format!("Couldn't compact the conversation: {e}"),
-                    });
+                    self.sink
+                        .emit(failed(&e, format!("Couldn't compact the conversation: {e}")));
                     return Err(e);
                 }
             }
@@ -1307,6 +1306,7 @@ impl Agent {
             }
             self.sink.emit(Event::Error {
                 message: "Couldn't compact the conversation: the model wrote no summary.".into(),
+                unreachable: false,
             });
             return Ok(false);
         };
@@ -1561,6 +1561,14 @@ enum CallOutcome {
     Finished { out: ToolOutput, ran_ms: u64 },
     /// The person stopped the turn: before the tool started, or while it ran.
     Stopped { started: bool },
+}
+
+/// The event for a model call that failed: what went wrong, and whether the server is out of reach.
+fn failed(e: &ModelError, message: String) -> Event {
+    Event::Error {
+        message,
+        unreachable: e.unreachable(),
+    }
 }
 
 /// The share of the context a trimming sweep that starts at `at` trims down to, and how much the prompt must grow

@@ -1,9 +1,11 @@
-//! Finding a Chromium-family browser to drive.
+//! Finding a browser to drive: one of the Chromium family, or Firefox.
 //!
 //! The order: the path in the settings, the `BETTY_BROWSER` environment variable, the usual program names on `PATH`,
 //! the usual install places on a Mac, and last the browsers Playwright downloads into its cache (which need no root
-//! to install, so they are often the easiest to get).
+//! to install, so they are often the easiest to get). Where both kinds are installed, a Chromium-family browser is
+//! taken, because it can be asked more: it stops for a check before it loads a file, too.
 
+use crate::tab::Engine;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -24,6 +26,10 @@ const NAMES: &[&str] = &[
     "headless_shell",
     "chrome-headless-shell",
     "chrome",
+    "firefox",
+    "firefox-esr",
+    "firefox-developer-edition",
+    "librewolf",
 ];
 
 /// Where browsers usually live on a Mac.
@@ -32,16 +38,17 @@ const MAC_APPS: &[&str] = &[
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Firefox.app/Contents/MacOS/firefox",
 ];
 
 /// What the person is told when there is no browser, with ways to get one. It reaches them through the model, so it
 /// doesn't name the program (the environment variable is in docs/pages.md).
 pub(crate) const INSTALL_HINT: &str = "Install one of these, or set [pages] browser in the settings to a browser's \
      path:\n\
-     - Without root, on any Linux: npx playwright install chromium-headless-shell\n\
-     - Debian: sudo apt install chromium (on Ubuntu, Google Chrome's .deb package works better than the snap)\n\
-     - Fedora: sudo dnf install chromium\n\
-     - Arch: sudo pacman -S chromium";
+     - Firefox, as your system offers it\n\
+     - Chromium: sudo apt install chromium (Debian), sudo dnf install chromium (Fedora), sudo pacman -S chromium \
+     (Arch); on Ubuntu, Google Chrome's .deb package works better than the snap\n\
+     - Without root, on any Linux: npx playwright install chromium-headless-shell";
 
 /// Find a browser: the one given in the settings, then the environment, then the usual places.
 pub fn find_browser(configured: Option<&Path>) -> Result<PathBuf, String> {
@@ -53,7 +60,7 @@ pub fn find_browser(configured: Option<&Path>) -> Result<PathBuf, String> {
     }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     if let Some(found) = on_path(&path_var, NAMES) {
-        return Ok(found);
+        return Ok(inside_snap(found));
     }
     if cfg!(target_os = "macos")
         && let Some(found) = MAC_APPS.iter().map(PathBuf::from).find(|p| is_executable(p))
@@ -66,8 +73,40 @@ pub fn find_browser(configured: Option<&Path>) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "No Chromium-family browser was found for the page tools. {INSTALL_HINT}"
+        "No browser was found for the page tools (they work with Firefox and the Chromium family). {INSTALL_HINT}"
     ))
+}
+
+/// Which kind of browser a program is, by its name.
+pub(crate) fn engine(exe: &Path) -> Engine {
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let firefox = ["firefox", "librewolf", "waterfox", "floorp"];
+    if firefox.iter().any(|f| name.contains(f)) {
+        Engine::Firefox
+    } else {
+        Engine::Chrome
+    }
+}
+
+/// Firefox itself, when `found` is only what starts it from a snap (as on Ubuntu, where `firefox` on the `PATH` leads
+/// to `snap run`). A snap runs in a confinement of its own, which keeps it from the profile folder Betty gives it and
+/// doesn't start inside another sandbox; the program in the snap runs as well without. Other programs are returned as
+/// they are.
+fn inside_snap(found: PathBuf) -> PathBuf {
+    const FIREFOX: &str = "/snap/firefox/current/usr/lib/firefox/firefox";
+    if engine(&found) != Engine::Firefox || !is_executable(Path::new(FIREFOX)) {
+        return found;
+    }
+    let real = std::fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
+    // /snap/bin/firefox is a link to the snap program, and Ubuntu's /usr/bin/firefox a short script that starts it.
+    let starts_snap = found.starts_with("/snap/bin")
+        || real.file_name().is_some_and(|n| n == "snap")
+        || (std::fs::metadata(&real).is_ok_and(|m| m.len() < 8 * 1024)
+            && std::fs::read_to_string(&real).is_ok_and(|text| text.contains("/snap/bin/firefox")));
+    if starts_snap { PathBuf::from(FIREFOX) } else { found }
 }
 
 /// A browser named by the person: a path, or a program name to look up on `PATH`.
@@ -76,10 +115,11 @@ fn check_given(path: &Path, what: &str) -> Result<PathBuf, String> {
         let path_var = std::env::var_os("PATH").unwrap_or_default();
         let name = path.to_string_lossy();
         return on_path(&path_var, &[name.as_ref()])
+            .map(inside_snap)
             .ok_or_else(|| format!("{what}, {}, isn't on PATH.", path.display()));
     }
     if is_executable(path) {
-        Ok(path.to_path_buf())
+        Ok(inside_snap(path.to_path_buf()))
     } else if path.exists() {
         Err(format!("{what}, {}, isn't a program that can be run.", path.display()))
     } else {
@@ -233,6 +273,38 @@ mod tests {
         std::fs::write(a.join("chromium-browser"), "not executable").unwrap();
         let path_var = std::env::join_paths([&a, &b]).unwrap();
         assert_eq!(on_path(&path_var, NAMES).unwrap(), b.join("chromium"));
+    }
+
+    #[test]
+    fn the_kind_of_browser_is_told_by_its_name() {
+        for name in ["firefox", "/usr/lib/firefox-esr/firefox-esr", "/opt/x/LibreWolf"] {
+            assert_eq!(engine(Path::new(name)), Engine::Firefox, "{name}");
+        }
+        for name in [
+            "/usr/bin/chromium",
+            "google-chrome",
+            "/x/headless_shell",
+            "/home/me/firefox/chrome",
+        ] {
+            assert_eq!(engine(Path::new(name)), Engine::Chrome, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_starts_a_snap_is_told_from_firefox_itself() {
+        let dir = temp("snap");
+        make_exe(&dir.join("firefox"));
+        assert_eq!(inside_snap(dir.join("firefox")), dir.join("firefox"));
+        std::fs::write(dir.join("firefox"), "#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n").unwrap();
+        let found = inside_snap(dir.join("firefox"));
+        // Only where that snap is installed.
+        if Path::new("/snap/firefox/current/usr/lib/firefox/firefox").exists() {
+            assert!(found.starts_with("/snap/firefox/current"), "{found:?}");
+        } else {
+            assert_eq!(found, dir.join("firefox"));
+        }
+        assert_eq!(inside_snap(dir.join("chromium")), dir.join("chromium"));
     }
 
     #[cfg(unix)]

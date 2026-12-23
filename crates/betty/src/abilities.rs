@@ -7,11 +7,11 @@
 //! here only makes the opening longer. `docs/settings.md` lists the settings each one reads.
 
 use betty_checks::{Checks, ChecksConfig, Finish, PageErrors};
-use betty_core::{BoxFuture, Event, Hooks, Sink, Tool};
+use betty_core::{BoxFuture, Event, Hooks, Sink, Tool, ToolCall, ToolOutput};
 use betty_memory::{Memory, MemoryTool, Notebook, NotebookTool};
-use betty_page::{PageConfig, Pages, find_browser};
+use betty_page::{Containment, PageConfig, Pages, find_browser};
 use betty_tools::{
-    paths,
+    localnet, paths,
     python::{Python, PythonTool},
     sandbox::Sandbox,
     serial::{Serial, SerialTool},
@@ -21,7 +21,11 @@ use betty_vm::{VmConfig, Vms};
 use betty_web::WebConfig;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 /// What the abilities are made from.
@@ -58,6 +62,123 @@ struct PageCheck(Arc<Pages>);
 impl PageErrors for PageCheck {
     fn errors<'a>(&'a self, file: &'a Path) -> BoxFuture<'a, Result<Vec<String>, String>> {
         Box::pin(self.0.page_errors(file))
+    }
+}
+
+/// The session's sandbox as the page tools know it: what holds their browser, and whose private `localhost` it shares.
+struct PageSandbox(Arc<Sandbox>);
+
+impl Containment for PageSandbox {
+    fn has_localhost(&self) -> bool {
+        self.0.has_localhost()
+    }
+    fn servers_can_be_opened(&self) -> bool {
+        self.0.has_localhost() || !self.0.empties_network()
+    }
+    fn serves(&self, port: u16) -> bool {
+        self.0.serves(port)
+    }
+    fn computer_serves(&self, port: u16) -> bool {
+        localnet::computer_listening(port)
+    }
+    fn browser(&self, program: &Path, read: &[PathBuf], write: &[PathBuf], private: bool) -> Option<Command> {
+        self.0.browser(program, read, write, private)
+    }
+    fn connect(&self, port: u16) -> Option<Command> {
+        self.0.connect(port)
+    }
+}
+
+/// Points a model that starts a browser with a command to the page tools.
+///
+/// Models know how to take a screenshot from a shell and try it, and in the sandbox it fails: a browser needs its own
+/// folder in the home folder, and namespaces a command can't make. The errors say nothing about the way that works, so
+/// a model may go on trying one browser and driver after the other. This says it once the first one fails, and again
+/// if it goes on.
+struct BrowserByHand {
+    /// The page tools are offered in this session.
+    page_tools: bool,
+    said: AtomicU32,
+}
+
+impl BrowserByHand {
+    /// How often to say it in one session.
+    const TIMES: u32 = 3;
+
+    fn new(page_tools: bool) -> Self {
+        BrowserByHand {
+            page_tools,
+            said: AtomicU32::new(0),
+        }
+    }
+
+    /// Whether a command or script starts a browser, or a program that drives one.
+    fn starts_browser(script: &str) -> bool {
+        const PROGRAMS: [&str; 12] = [
+            "firefox",
+            "firefox-esr",
+            "geckodriver",
+            "chromedriver",
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "playwright",
+            "puppeteer",
+            "selenium",
+            "wkhtmltoimage",
+        ];
+        script
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|word| PROGRAMS.contains(&word))
+    }
+
+    /// Whether what it printed looks like it went wrong. Browsers often say so and still end without an error code,
+    /// and so does a command that passes their output on to `head`.
+    fn failed(output: &ToolOutput) -> bool {
+        let text = output.text.to_lowercase();
+        output.is_error
+            || [
+                "error",
+                "fail",
+                "denied",
+                "not permitted",
+                "not found",
+                "no such",
+                "cannot",
+                "can't",
+                "timed out",
+            ]
+            .iter()
+            .any(|w| text.contains(w))
+    }
+}
+
+impl Hooks for BrowserByHand {
+    fn after_tool<'a>(&'a self, call: &'a ToolCall, output: &'a ToolOutput) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let script = match call.name.as_str() {
+                "bash" => &call.args["command"],
+                "python" => &call.args["code"],
+                _ => return None,
+            };
+            if !Self::starts_browser(script.as_str()?) || !Self::failed(output) {
+                return None;
+            }
+            if self.said.fetch_add(1, Ordering::Relaxed) >= Self::TIMES {
+                return None;
+            }
+            Some(if self.page_tools {
+                "[note: a browser doesn't start from a command here. Use look_at_page (a picture of the page and its \
+                 errors), read_page, click and type instead: they bring their own browser, and open the project's \
+                 files and servers you start on localhost]"
+                    .into()
+            } else {
+                "[note: this session has no browser to look at pages with, and one can't be started from a command. \
+                 Finish the work without it, and say in your answer that the page wasn't looked at in a browser]"
+                    .into()
+            })
+        })
     }
 }
 
@@ -151,7 +272,7 @@ impl Abilities {
                     cfg.sandbox = s.pages.sandbox;
                     cfg.width = s.pages.width.unwrap_or(cfg.width);
                     cfg.height = s.pages.height.unwrap_or(cfg.height);
-                    let pages = Arc::new(Pages::new(cfg));
+                    let pages = Arc::new(Pages::contained(cfg, Arc::new(PageSandbox(o.sandbox.clone()))));
                     tools.extend(
                         betty_page::tools(pages.clone())
                             .into_iter()
@@ -165,6 +286,11 @@ impl Abilities {
                 }
             }
         };
+
+        // Only where commands are held back: without the sandbox, a browser may well start.
+        if o.sandbox.wanted() {
+            hooks.push(Arc::new(BrowserByHand::new(pages.is_some())));
+        }
 
         let vm_names = ["vm", "vm_get", "vm_run", "vm_internet"];
         let vms = if vm_names.iter().all(|n| disabled(n)) {
@@ -245,5 +371,38 @@ impl Abilities {
         if let Some(v) = &self.vms {
             v.stop_all().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_browser_started_by_hand_is_pointed_to_the_page_tools() {
+        let bash = |command: &str| ToolCall::new("1", "bash", json!({"command": command}));
+        let failed = ToolOutput::ok("Error: cannot open display\n[exit code 0]");
+        let hook = BrowserByHand::new(true);
+        let shot = bash("timeout 20 firefox --headless --screenshot out.png index.html 2>&1 | head");
+        let note = hook.after_tool(&shot, &failed).await.unwrap();
+        assert!(note.contains("look_at_page"), "{note}");
+        // Not when it worked, not for other commands, and not for ever.
+        assert_eq!(hook.after_tool(&shot, &ToolOutput::ok("saved out.png")).await, None);
+        assert_eq!(hook.after_tool(&bash("cat firefoxes.txt"), &failed).await, None);
+        let script = ToolCall::new("2", "python", json!({"code": "from selenium import webdriver"}));
+        assert!(
+            hook.after_tool(&script, &ToolOutput::err("ModuleNotFoundError"))
+                .await
+                .is_some()
+        );
+        assert!(hook.after_tool(&shot, &failed).await.is_some());
+        assert_eq!(hook.after_tool(&shot, &failed).await, None);
+        // Without the page tools, the advice is to go on without.
+        let note = BrowserByHand::new(false).after_tool(&shot, &failed).await.unwrap();
+        assert!(
+            note.contains("wasn't looked at") && !note.contains("look_at_page"),
+            "{note}"
+        );
     }
 }

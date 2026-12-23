@@ -252,7 +252,8 @@ impl Client {
         }
     }
 
-    /// One model call.
+    /// One model call. When the server goes away partway through its reply and the server keeper brings it back, the
+    /// request is sent again and the reply begins afresh: what `on_delta` was given until then has no place in it.
     pub async fn call(
         &self,
         req: Request<'_>,
@@ -265,12 +266,39 @@ impl Client {
             Api::Responses => "responses",
         };
         let body = self.request_body(&req, opts);
-        let started = Instant::now();
-        let mut resp = match self.send(path, &body).await {
-            Ok(r) => r,
-            Err(e) => return cut_off_call(&e, req.max_tokens, started).ok_or(e),
-        };
-        let mut col = Collector::new(&self.profile, &req, opts.trust_server_stop, started, on_delta);
+        let mut recoveries = 0;
+        loop {
+            let started = Instant::now();
+            let resp = match self.send(path, &body, &mut recoveries).await {
+                Ok(r) => r,
+                Err(e) => return cut_off_call(&e, req.max_tokens, started).ok_or(e),
+            };
+            let broke = match self.read_reply(resp, &req, opts, started, on_delta).await {
+                Err(ModelError::Unreachable(why)) => why,
+                done => return done,
+            };
+            let mut hint = String::new();
+            // A server on its way out may still answer for a moment.
+            if self.server.as_ref().is_some_and(|k| k.config().restart) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            match self.recover(&mut recoveries, false, &mut hint).await {
+                Ok(true) => {}
+                Ok(false) => return Err(with_note(ModelError::Unreachable(broke), &hint)),
+                Err(why) => return Err(ModelError::Unreachable(format!("{broke}. {why}"))),
+            }
+        }
+    }
+
+    async fn read_reply(
+        &self,
+        mut resp: reqwest::Response,
+        req: &Request<'_>,
+        opts: &CallOptions,
+        started: Instant,
+        on_delta: &(dyn Fn(Delta) + Send + Sync),
+    ) -> Result<Reply, ModelError> {
+        let mut col = Collector::new(&self.profile, req, opts.trust_server_stop, started, on_delta);
 
         let is_stream = resp
             .headers()
@@ -331,10 +359,9 @@ impl Client {
 
     /// Send the request, trying again while the server can't be reached or is busy, and, when the server keeper looks
     /// after this server, waiting for it to come back.
-    async fn send(&self, path: &str, body: &Value) -> Result<reqwest::Response, ModelError> {
+    async fn send(&self, path: &str, body: &Value, recoveries: &mut u32) -> Result<reqwest::Response, ModelError> {
         let url = self.url(path);
         let mut attempt = 0;
-        let mut recoveries = 0;
         // What the keeper said the person can do, when it had nothing to wait for; added to the final error.
         let mut hint = String::new();
         loop {
@@ -346,7 +373,7 @@ impl Client {
             let wait = match self.send_once(rb).await {
                 Err(e) => {
                     let back = self
-                        .recover(&mut recoveries, false, &mut hint)
+                        .recover(recoveries, false, &mut hint)
                         .await
                         .map_err(|why| ModelError::Unreachable(format!("{url}: {e}. {why}")))?;
                     if back {
@@ -373,7 +400,7 @@ impl Client {
                         // wait for it to be ready, do that rather than fail.
                         if status == 503 {
                             let back = self
-                                .recover(&mut recoveries, true, &mut hint)
+                                .recover(recoveries, true, &mut hint)
                                 .await
                                 .map_err(|why| with_note(server_error(status, &text), &why))?;
                             if back {
@@ -401,7 +428,7 @@ impl Client {
     /// should be sent again. `Ok(false)` means there was nothing to wait for (no keeper, the server looks fine, or
     /// nobody has started it and Betty may not start it by itself, in which case `hint` says what the person can
     /// do), so the usual retries go on. An error says why the server didn't come back, or that this request has
-    /// already waited [`MAX_RECOVERIES`] times.
+    /// already waited [`MAX_RECOVERIES`] times (`recoveries` counts them, those partway through a reply included).
     async fn recover(&self, recoveries: &mut u32, answered: bool, hint: &mut String) -> Result<bool, String> {
         let Some(keeper) = &self.server else {
             return Ok(false);

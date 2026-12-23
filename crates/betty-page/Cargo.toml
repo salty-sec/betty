@@ -1,6 +1,6 @@
 [package]
 name = "betty-page"
-description = "Betty's page tools: look at, read, click and type on the project's own pages and local servers in a headless Chromium-family browser."
+description = "Betty's page tools: look at, read, click and type on the project's own pages and local servers in a headless browser (Firefox or the Chromium family)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,12 +11,12 @@ publish.workspace = true
 [dependencies]
 betty-core.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "process", "time", "sync", "rt", "macros"] }
 # Parsing and checking the addresses the model asks for (already built for reqwest elsewhere in the workspace).
 url = "2"
 
-# The browser is driven over the DevTools protocol on two pipes (file descriptors 3 and 4 in the browser) rather than
-# a debugging port on localhost, which any local program could connect to. Handing a child extra descriptors needs
+# A Chromium-family browser is driven over two pipes (file descriptors 3 and 4 in the browser) rather than a debugging
+# port on localhost, which any local program could connect to. Handing a child extra descriptors needs
 # code between fork and exec; this small crate from Google does that, so this crate needs no unsafe code of its own.
 # Pinned to 0.3.2, the newest release that uses the same nix (0.30) as the rest of the workspace; later ones pull in
 # a second copy of nix.

@@ -15,9 +15,12 @@
 //!   waits a short while (`hold`) for it to come back, because someone may be restarting it by hand. A request is only
 //!   ever sent again when nothing of its reply had arrived, the same rule the client's retries follow.
 //!
-//! A server Betty started is recorded next to its log (`<log>.pid`: its process id and start time), so that a later
-//! run of Betty (`betty server stop`, or the next session for a server left running) can still find and stop it, and
-//! is sure it is the same process before signalling it.
+//! A server Betty started is recorded next to its log (`<log>.pid`: its process id and start time), so that every
+//! other run of Betty that uses it knows about it too. A later one can find and stop it, sure that it is the same
+//! process before signalling it. A session that saw it running, and now finds its process gone, knows that it crashed
+//! and starts it again. When a person stops it, the record says so instead, and nobody starts it again unasked. A lock
+//! beside it (`<log>.lock`) keeps two runs from starting the same server at the same moment: the second one waits for
+//! the first one's.
 //!
 //! A `[server]` table is a command Betty runs, so it is honoured only in profiles from places the person controls:
 //! their own profiles folder, a project they trust, or a file outside the current project. [`Profile::find`] decides
@@ -28,6 +31,7 @@
 //! session) rather than lost.
 
 use crate::profile::{Api, Profile};
+use betty_core::ServerState;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -39,11 +43,12 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// A function that tells the person what the keeper is doing ("the model server stopped; restarting it").
-pub type Notify = Arc<dyn Fn(String) + Send + Sync>;
+/// A function that hears what the keeper is doing: where the server stands, and that in words for the person ("The
+/// model server stopped; restarting it").
+pub type Notify = Arc<dyn Fn(ServerState, String) + Send + Sync>;
 
 /// A profile's `[server]` table: how to start and stop the model server, and how patient to be with it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -107,6 +112,26 @@ fn default_stop_grace() -> u64 {
     10
 }
 
+/// The table a profile without one could have written: no commands, and the usual patience.
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            start: String::new(),
+            stop: String::new(),
+            dir: String::new(),
+            health: String::new(),
+            start_timeout: default_start_timeout(),
+            auto_start: false,
+            restart: true,
+            keep_running: false,
+            hold: default_hold(),
+            stop_grace: default_stop_grace(),
+            log: String::new(),
+            env: BTreeMap::new(),
+        }
+    }
+}
+
 impl ServerConfig {
     /// Whether the settings make sense together; the error says which doesn't and why.
     pub(crate) fn check(&self) -> Result<(), String> {
@@ -129,6 +154,8 @@ impl ServerConfig {
 /// How often to look at the server while waiting for it, and how often to say that the wait goes on.
 const POLL: Duration = Duration::from_millis(250);
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+/// A server handed to a service this short a time ago is still starting (milliseconds).
+const JUST_NOW_MS: u64 = 60_000;
 /// How long one look at the server may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a `stop` command may run before it is stopped itself.
@@ -157,8 +184,34 @@ struct Proc {
     started: Instant,
     /// How it ended, once it has been reaped.
     exit: Option<std::process::ExitStatus>,
-    /// The record of this process for later runs of Betty (see [`ServerKeeper::record_path`]), removed when it ends.
+    /// It is left running when this session ends: the profile says `keep_running`, or it takes the place of one that
+    /// was to outlive its session.
+    keep: bool,
+    /// The record of this process for other runs of Betty (see [`ServerKeeper::record_path`]).
     record: PathBuf,
+}
+
+/// What the record beside the log says of the server Betty started, in this run or another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Record {
+    /// Nothing: Betty hasn't started it.
+    Nothing,
+    /// It runs, as this process.
+    Running(u32),
+    /// Its process has gone, and nobody asked it to stop. `keep`: it was to outlive the session that started it.
+    Gone { keep: bool },
+    /// Betty's start command handed it to something else (`systemctl start`, `docker start`) at this time (see
+    /// [`now_ms`]). Whether it still runs can only be told by asking it.
+    Handed(u64),
+    /// A person stopped it, at this time.
+    Stopped(u64),
+}
+
+impl Record {
+    /// Betty started the server, and as far as the record goes it should be running.
+    fn started(self) -> bool {
+        matches!(self, Record::Running(_) | Record::Handed(_))
+    }
 }
 
 #[derive(Default)]
@@ -175,6 +228,10 @@ struct State {
     stopping: bool,
     /// The person stopped the server (`stop`), so a request that finds it gone shouldn't wait for it to come back.
     stopped: bool,
+    /// When the server last answered in this session (see [`now_ms`]; 0: never), and whether its record said then that
+    /// Betty had started it. If it has gone since, it crashed, whichever run of Betty started it.
+    seen_at: u64,
+    seen_ours: bool,
 }
 
 /// Looks after the model server for one profile. Made by [`crate::Client::new`] when the profile has an allowed
@@ -192,9 +249,10 @@ pub struct ServerKeeper {
     state: Mutex<State>,
     /// Held while starting, stopping or recovering, so two callers never start two servers.
     op: tokio::sync::Mutex<()>,
-    /// The server has answered at least once during this session, so if it stops answering it has gone away rather
-    /// than never having been started.
-    seen: AtomicBool,
+    /// When this keeper was made (see [`now_ms`]): a server stopped before that was stopped before this session.
+    made: u64,
+    /// The person was told that the server is being started or waited for, so they are told when it is ready.
+    told: AtomicBool,
     notices: RwLock<Option<Notify>>,
 }
 
@@ -224,8 +282,12 @@ pub struct ServerStatus {
     pub running_for: Option<Duration>,
     /// How Betty's server last ended, if it did.
     pub last_exit: Option<String>,
+    /// A person stopped it, and nobody has started it since.
+    pub stopped: bool,
     /// The profile has a start command.
     pub can_start: bool,
+    /// It can be stopped: the profile has a stop command, or Betty started it.
+    pub can_stop: bool,
     /// The server will be left running when Betty exits.
     pub keep_running: bool,
     pub log: PathBuf,
@@ -314,7 +376,8 @@ impl ServerKeeper {
             log,
             state: Mutex::new(State::default()),
             op: tokio::sync::Mutex::new(()),
-            seen: AtomicBool::new(false),
+            made: now_ms(),
+            told: AtomicBool::new(false),
             notices: RwLock::new(None),
         })
     }
@@ -336,18 +399,36 @@ impl ServerKeeper {
         }
     }
 
-    fn notice(&self, message: String) {
+    fn notice(&self, state: ServerState, message: String) {
+        self.told.store(state != ServerState::Ready, Ordering::Relaxed);
         let notify = self.notices.read().ok().and_then(|n| n.clone());
         if let Some(notify) = notify {
-            notify(message);
+            notify(state, message);
         }
     }
 
     /// The server answered a request, so if it later stops answering it has gone away.
     pub(crate) fn mark_seen(&self) {
-        self.seen.store(true, Ordering::Relaxed);
+        let ours = self.record().started();
+        let mut st = self.lock_state();
+        st.seen_at = now_ms();
+        st.seen_ours = ours;
         // Answering again (started by hand, say) ends a stop the person asked for.
-        self.lock_state().stopped = false;
+        st.stopped = false;
+    }
+
+    /// The server answers after a wait the person was told about.
+    fn say_ready(&self, waited: Duration) {
+        if self.told.load(Ordering::Relaxed) {
+            self.notice(
+                ServerState::Ready,
+                if waited >= Duration::from_secs(1) {
+                    format!("The model server is ready (after {}).", human_duration(waited))
+                } else {
+                    "The model server is ready.".into()
+                },
+            );
+        }
     }
 
     /// Whether a server Betty started is running now.
@@ -391,17 +472,23 @@ impl ServerKeeper {
     /// What the server is doing now.
     pub async fn status(&self) -> ServerStatus {
         let answering = self.healthy().await;
+        let record = self.record();
         let mut st = self.lock_state();
         reap(&mut st);
-        let left_running = if st.proc.is_none() { self.left_running() } else { None };
+        let left_running = match record {
+            Record::Running(pid) if st.proc.is_none() => Some(pid),
+            _ => None,
+        };
         ServerStatus {
             answering,
             left_running,
             pid: st.proc.as_ref().map(|p| p.pgid),
             running_for: st.proc.as_ref().map(|p| p.started.elapsed()),
             last_exit: st.last_exit.clone(),
+            stopped: !answering && (st.stopped || matches!(record, Record::Stopped(_))),
             can_start: !self.config.start.trim().is_empty(),
-            keep_running: self.config.keep_running,
+            can_stop: !self.config.stop.trim().is_empty() || st.proc.is_some() || left_running.is_some(),
+            keep_running: st.proc.as_ref().map_or(self.config.keep_running, |p| p.keep),
             log: self.log.clone(),
         }
     }
@@ -430,29 +517,81 @@ impl ServerKeeper {
             st.crashed = false;
             st.proc.is_some()
         };
-        if !ours_alive {
-            if let Some(pid) = self.left_running() {
-                // Started by an earlier `betty server start` and maybe still loading: wait for it rather than start
-                // a second server that would fight it for the port and the memory.
-                self.notice(format!(
-                    "Waiting for the model server started earlier (process {pid}) to be ready."
-                ));
-                return self
-                    .wait_ready(Duration::from_secs(self.config.start_timeout), false)
-                    .await;
-            }
-            if self.config.start.trim().is_empty() {
-                return Err(format!(
-                    "The model server for {} isn't answering, and its profile has no start command, so it has to be \
-                     started by hand.",
-                    self.label
-                ));
-            }
-            self.spawn()?;
+        if ours_alive {
+            return self.wait_ready(self.start_timeout(), false, true).await;
         }
-        self.wait_ready(Duration::from_secs(self.config.start_timeout), true)
-            .await
+        if self.config.start.trim().is_empty() && !matches!(self.record(), Record::Running(_)) {
+            return Err(format!(
+                "The model server for {} isn't answering, and its profile has no start command, so it has to be \
+                 started by hand.",
+                self.label
+            ));
+        }
+        self.start_and_wait(self.config.keep_running).await
     }
+
+    /// Stop the server if it runs, and start it again: for one that is there but doesn't answer any more.
+    pub async fn restart(&self) -> Result<(), String> {
+        if self.started_by_betty() || matches!(self.record(), Record::Running(_)) || self.healthy().await {
+            self.stop_it(false).await?;
+        }
+        self.ensure_running().await
+    }
+
+    fn start_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.start_timeout)
+    }
+
+    /// Start the server and wait until it is ready. When another run of Betty has started it in the meantime (or some
+    /// time ago, and it is still loading), wait for that one: a second server would only fight it for the port and the
+    /// memory. The caller holds `op`.
+    async fn start_and_wait(&self, keep: bool) -> Result<(), String> {
+        let theirs = {
+            let _one_at_a_time = self.lock_starts();
+            let seen_at = self.lock_state().seen_at;
+            match self.record() {
+                Record::Running(_) => true,
+                // Handed over since it last answered here, or (never seen here) a moment ago.
+                Record::Handed(at) if at > seen_at && (seen_at > 0 || now_ms().saturating_sub(at) < JUST_NOW_MS) => {
+                    true
+                }
+                _ => {
+                    self.spawn(keep)?;
+                    false
+                }
+            }
+        };
+        if theirs {
+            self.notice(
+                ServerState::Waiting,
+                "The model server has been started already; waiting for it to be ready.".into(),
+            );
+        }
+        let went = self.wait_ready(self.start_timeout(), theirs, !theirs).await;
+        if went.is_err() && matches!(self.record(), Record::Handed(_)) {
+            // Whatever it was handed to didn't bring it up, so the next try starts it afresh.
+            let _ = std::fs::remove_file(self.record_path());
+        }
+        went
+    }
+
+    /// Hold the lock that keeps two runs of Betty from starting the same server at the same moment. Without it (the
+    /// folder can't be written to, or this isn't Unix) starting goes on as it would with one run.
+    #[cfg(unix)]
+    fn lock_starts(&self) -> Option<nix::fcntl::Flock<std::fs::File>> {
+        let mut path = self.log.clone().into_os_string();
+        path.push(".lock");
+        std::fs::create_dir_all(self.log.parent()?).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .ok()?;
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive).ok()
+    }
+    #[cfg(not(unix))]
+    fn lock_starts(&self) {}
 
     /// Let go of the server Betty started, leaving it running when the keeper is dropped: for `betty server start`,
     /// whose server should outlive the command. Its record stays, so a later `betty server stop` (or `/server stop`
@@ -462,32 +601,64 @@ impl ServerKeeper {
         reap(&mut st);
         // Dropping the child neither kills nor waits for it (it wasn't started with `kill_on_drop`); the runtime
         // reaps it if it exits while Betty still runs.
-        st.proc = None;
+        if let Some(p) = st.proc.take() {
+            write_record(&p.record, p.pgid, true);
+        }
     }
 
     /// Where the record of the server Betty started is kept: next to its log, with `.pid` added. It holds the process
-    /// id and the time the process started (as the kernel counts it), so that a later run of Betty can tell the very
-    /// same process from a new one that happens to have been given the same id.
+    /// id and the time the process started (as the kernel counts it), so that another run of Betty can tell the very
+    /// same process from a new one that happens to have been given the same id; then `session` when the server ends
+    /// with the session that started it. For a server a person stopped, it holds `stopped` and when; for one that the
+    /// start command handed to a service, `handed` and when.
     fn record_path(&self) -> PathBuf {
         let mut p = self.log.clone().into_os_string();
         p.push(".pid");
         PathBuf::from(p)
     }
 
-    /// The server an earlier run of Betty started and left running, when its record names a process that is still
-    /// running, still leads its own process group and started at the recorded time. Only on Linux, where that can be
-    /// checked; elsewhere such a server needs a `stop` command.
-    fn left_running(&self) -> Option<u32> {
-        let text = std::fs::read_to_string(self.record_path()).ok()?;
-        let mut it = text.split_whitespace();
-        let pid: u32 = it.next()?.parse().ok()?;
-        let start: u64 = it.next()?.parse().ok()?;
-        let same = proc_start(pid) == Some(start) && proc_group(pid) == Some(pid) && pid > 1;
-        if !same {
-            // The process has gone; the record is stale.
-            let _ = std::fs::remove_file(self.record_path());
+    /// What the record says now. It names a running server when the process is still there, still leads its own process
+    /// group and started at the recorded time. Only on Linux, where that can be checked; elsewhere a server left
+    /// running needs a `stop` command.
+    fn record(&self) -> Record {
+        let text = std::fs::read_to_string(self.record_path()).unwrap_or_default();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let number = |at: usize| words.get(at).and_then(|w| w.parse::<u64>().ok());
+        match words.first() {
+            Some(&"stopped") => return number(1).map_or(Record::Nothing, Record::Stopped),
+            Some(&"handed") => return number(1).map_or(Record::Nothing, Record::Handed),
+            _ => {}
         }
-        same.then_some(pid)
+        let (Some(pid), Some(start)) = (number(0).and_then(|n| u32::try_from(n).ok()), number(1)) else {
+            return Record::Nothing;
+        };
+        if !cfg!(target_os = "linux") {
+            return Record::Nothing;
+        }
+        if pid > 1 && proc_start(pid) == Some(start) && proc_group(pid) == Some(pid) {
+            Record::Running(pid)
+        } else {
+            Record::Gone {
+                keep: words.get(2) != Some(&"session"),
+            }
+        }
+    }
+
+    /// [`ServerKeeper::record`], looking twice before believing that the process has gone: when a start command hands
+    /// the server to a service and exits, it takes the run of Betty that started it a moment to write that down.
+    async fn settled_record(&self) -> Record {
+        let record = self.record();
+        if !matches!(record, Record::Gone { .. }) {
+            return record;
+        }
+        tokio::time::sleep(POLL * 3).await;
+        self.record()
+    }
+
+    /// Whether a person stopped the server while this session was going, and nobody has started it since.
+    fn stopped_on_purpose(&self) -> bool {
+        let st = self.lock_state();
+        st.stopped || matches!(self.record(), Record::Stopped(at) if at > st.seen_at.max(self.made))
     }
 
     /// Stop a server an earlier run of Betty left running: SIGTERM to its group, SIGKILL after the grace period.
@@ -531,16 +702,30 @@ impl ServerKeeper {
     /// At the end of a session: stop the server if Betty started it and the profile doesn't say `keep_running`.
     /// Returns what happened, or `None` when there was nothing to stop.
     pub async fn shutdown(&self) -> Option<Result<String, String>> {
-        if self.config.keep_running || !self.started_by_betty() {
+        let ends = {
+            let mut st = self.lock_state();
+            reap(&mut st);
+            st.proc.as_ref().is_some_and(|p| !p.keep)
+        };
+        if !ends {
             return None;
         }
-        Some(self.stop().await)
+        // Its record stays: another session that is using this server finds its process gone, and starts it again.
+        Some(self.stop_it(false).await)
     }
 
     /// Stop the server. With a `stop` command, that command is run (whoever started the server). A server Betty
     /// started, in this run or an earlier one, is then asked to stop with SIGTERM to its process group if it is still
     /// running, and killed with SIGKILL after `stop_grace` seconds. Returns a sentence saying what was done.
+    ///
+    /// The record says that a person stopped it, so that no session using it starts it again by itself.
     pub async fn stop(&self) -> Result<String, String> {
+        self.stop_it(true).await
+    }
+
+    /// [`ServerKeeper::stop`]; without `on_purpose`, sessions that use the server take its end for a crash, and start it
+    /// again.
+    async fn stop_it(&self, on_purpose: bool) -> Result<String, String> {
         let _op = self.op.lock().await;
         let ours = {
             let mut st = self.lock_state();
@@ -551,7 +736,10 @@ impl ServerKeeper {
             }
             st.proc.is_some()
         };
-        let earlier = if ours { None } else { self.left_running() };
+        let earlier = match self.record() {
+            Record::Running(pid) if !ours => Some(pid),
+            _ => None,
+        };
         let earlier_start = earlier.and_then(proc_start);
         let has_command = !self.config.stop.trim().is_empty();
         if !ours && earlier.is_none() && !has_command {
@@ -562,9 +750,24 @@ impl ServerKeeper {
         }
         let grace = Duration::from_secs(self.config.stop_grace);
         let mut done = Vec::new();
+        // Said before it is done, so that a session whose request is cut off by this doesn't take it for a crash.
+        let record = self.record_path();
+        let before = std::fs::read(&record);
+        let say_stopped = || {
+            if on_purpose && record.parent().is_some_and(Path::is_dir) {
+                let _ = std::fs::write(&record, format!("stopped {}\n", now_ms()));
+            }
+        };
+        let take_back = || {
+            if let (true, Ok(text)) = (on_purpose, &before) {
+                let _ = std::fs::write(&record, text);
+            }
+        };
+        say_stopped();
         if has_command {
             if let Err(e) = self.run_stop_command().await {
                 self.finish_stop();
+                take_back();
                 return Err(e);
             }
             done.push("ran the profile's stop command".to_string());
@@ -600,22 +803,25 @@ impl ServerKeeper {
             while proc_start(pid) == earlier_start && Instant::now() < deadline {
                 tokio::time::sleep(POLL).await;
             }
-            let r = if proc_start(pid) == earlier_start {
+            if proc_start(pid) == earlier_start {
                 self.stop_left_running(pid, earlier_start, grace)
                     .await
                     .map(|how| done.push(how))
             } else {
                 Ok(())
-            };
-            if r.is_ok() {
-                let _ = std::fs::remove_file(self.record_path());
             }
-            r
         } else {
             Ok(())
         };
         self.finish_stop();
-        self.lock_state().stopped = true;
+        match &outcome {
+            Ok(()) => {
+                // Again, now that it is done: requests it still answered came before this.
+                say_stopped();
+                self.lock_state().stopped |= on_purpose;
+            }
+            Err(_) => take_back(),
+        }
         outcome.map(|()| format!("Stopped the model server ({}).", done.join(", ")))
     }
 
@@ -702,42 +908,77 @@ impl ServerKeeper {
     /// check again; [`Recovery::Nothing`] means there was nothing to wait for, so the client's usual retries go on.
     pub(crate) async fn recover(&self, answered: bool) -> Result<Recovery, String> {
         let _op = self.op.lock().await;
-        let (crashed, ours_alive, last_exit, stopped) = {
+        let (crashed, ours_alive, last_exit, seen, seen_ours) = {
             let mut st = self.lock_state();
             reap(&mut st);
-            (st.crashed, st.proc.is_some(), st.last_exit.clone(), st.stopped)
+            (
+                st.crashed,
+                st.proc.is_some(),
+                st.last_exit.clone(),
+                st.seen_at > 0,
+                st.seen_ours,
+            )
         };
         if !crashed && self.healthy().await {
             // Someone else (another request, or a person) has brought it back already.
             return Ok(Recovery::Back);
         }
-        if stopped && !answered {
+        let was_stopped = || {
             // The person stopped it on purpose; waiting for it, or starting it again unasked, would undo that.
-            return Ok(Recovery::Nothing(format!(
+            Ok(Recovery::Nothing(format!(
                 "The model server was stopped.{}",
                 self.start_hint()
-            )));
+            )))
+        };
+        if !answered && self.stopped_on_purpose() {
+            return was_stopped();
         }
-        let start_timeout = Duration::from_secs(self.config.start_timeout);
-        let can_start = !self.config.start.trim().is_empty();
-        if crashed {
-            let how = last_exit.unwrap_or_else(|| "exited".into());
+        let record = if crashed {
+            // Known first hand.
+            self.record()
+        } else {
+            self.settled_record().await
+        };
+        let gone = match record {
+            _ if ours_alive || !seen_ours => None,
+            Record::Gone { keep } => Some(keep),
+            Record::Handed(_) if !answered => Some(true),
+            _ => None,
+        };
+        if crashed || gone.is_some() {
+            let how = last_exit.filter(|_| crashed).unwrap_or_else(|| {
+                if matches!(record, Record::Handed(_)) {
+                    "it doesn't answer any more".into()
+                } else {
+                    "its process has gone".into()
+                }
+            });
             if !self.config.restart {
                 return Err(format!(
-                    "The model server Betty started {how}, and its profile says not to restart it (restart = false). \
-                     Its log is {}.",
+                    "The model server stopped ({how}), and its profile says not to restart it (restart = false). Its \
+                     log is {}.",
                     self.log.display()
                 ));
             }
-            self.notice(format!("The model server stopped ({how}); restarting it."));
+            self.notice(
+                ServerState::Starting,
+                format!("The model server stopped ({how}); restarting it."),
+            );
             self.lock_state().crashed = false;
-            self.spawn()?;
-            return self.wait_ready(start_timeout, true).await.map(|()| Recovery::Back);
+            let keep = self.config.keep_running || gone == Some(true);
+            return self.start_and_wait(keep).await.map(|()| Recovery::Back);
         }
-        if ours_alive || self.left_running().is_some() {
+        let theirs = !ours_alive && (matches!(record, Record::Running(_)) || (answered && record.started()));
+        if ours_alive || theirs {
             // Betty's server is running but not answering: still loading, or busy with something long.
-            self.notice("The model server isn't ready; waiting for it.".into());
-            return self.wait_ready(start_timeout, false).await.map(|()| Recovery::Back);
+            self.notice(
+                ServerState::Waiting,
+                "The model server isn't ready; waiting for it.".into(),
+            );
+            return self
+                .wait_ready(self.start_timeout(), theirs, false)
+                .await
+                .map(|()| Recovery::Back);
         }
         let hold = Duration::from_secs(self.config.hold);
         if answered {
@@ -746,12 +987,16 @@ impl ServerKeeper {
             if hold.is_zero() {
                 return Ok(Recovery::Nothing(String::new()));
             }
-            self.notice(format!(
-                "The model server isn't ready yet (it may still be loading its model); waiting up to {}.",
-                human_duration(hold)
-            ));
+            self.notice(
+                ServerState::Waiting,
+                format!(
+                    "The model server isn't ready yet (it may still be loading its model); waiting up to {}.",
+                    human_duration(hold)
+                ),
+            );
+            let started = Instant::now();
             if self.wait_healthy(hold).await {
-                self.notice("The model server is ready.".into());
+                self.say_ready(started.elapsed());
                 return Ok(Recovery::Back);
             }
             return Err(format!(
@@ -760,15 +1005,36 @@ impl ServerKeeper {
                 human_duration(hold)
             ));
         }
-        let auto = self.config.auto_start && can_start;
-        if self.seen.load(Ordering::Relaxed) && !hold.is_zero() {
-            self.notice(format!(
-                "The model server stopped answering; waiting up to {} for it to come back.",
-                human_duration(hold)
-            ));
-            if self.wait_healthy(hold).await {
-                self.notice("The model server is back.".into());
-                return Ok(Recovery::Back);
+        let auto = self.config.auto_start && !self.config.start.trim().is_empty();
+        if seen && !hold.is_zero() {
+            self.notice(
+                ServerState::Waiting,
+                format!(
+                    "The model server stopped answering; waiting up to {} for it to come back.",
+                    human_duration(hold)
+                ),
+            );
+            let deadline = Instant::now() + hold;
+            loop {
+                if self.healthy().await {
+                    self.notice(ServerState::Ready, "The model server is back.".into());
+                    return Ok(Recovery::Back);
+                }
+                if self.record() != record && self.record().started() {
+                    // Another run of Betty is starting it (`betty server start`, or an app's Start button). Loading
+                    // may well take longer than `hold`.
+                    return self
+                        .start_and_wait(self.config.keep_running)
+                        .await
+                        .map(|()| Recovery::Back);
+                }
+                if self.stopped_on_purpose() {
+                    return was_stopped();
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(POLL).await;
             }
             if !auto {
                 return Err(format!(
@@ -785,9 +1051,10 @@ impl ServerKeeper {
                 self.start_hint()
             )));
         }
-        self.notice("Starting the model server.".into());
-        self.spawn()?;
-        self.wait_ready(start_timeout, true).await.map(|()| Recovery::Back)
+        self.notice(ServerState::Starting, "Starting the model server.".into());
+        self.start_and_wait(self.config.keep_running)
+            .await
+            .map(|()| Recovery::Back)
     }
 
     fn start_hint(&self) -> String {
@@ -812,21 +1079,28 @@ impl ServerKeeper {
         }
     }
 
-    /// Wait for the server to answer its health check, watching Betty's own process if there is one: if it exits
-    /// meanwhile, fail at once with the end of its log. When the time runs out and `stop_on_timeout` is set, the
+    /// Wait for the server to answer its health check, watching Betty's own process if there is one, or (`theirs`) the
+    /// one another run of Betty started: if it exits meanwhile, fail at once with the end of its log. When the time runs out and `stop_on_timeout` is set, the
     /// process Betty just started is stopped, because a server that never became ready is only holding memory.
-    async fn wait_ready(&self, limit: Duration, stop_on_timeout: bool) -> Result<(), String> {
+    async fn wait_ready(&self, limit: Duration, theirs: bool, stop_on_timeout: bool) -> Result<(), String> {
         let started = Instant::now();
         let mut next_progress = started + PROGRESS_EVERY;
         loop {
             if self.healthy().await {
-                if started.elapsed() > Duration::from_secs(2) {
-                    self.notice(format!(
-                        "The model server is ready (after {}).",
-                        human_duration(started.elapsed())
-                    ));
-                }
+                self.say_ready(started.elapsed());
                 return Ok(());
+            }
+            if theirs {
+                match self.settled_record().await {
+                    Record::Gone { .. } => {
+                        return Err(format!(
+                            "The model server stopped before it was ready.{}",
+                            self.log_tail_note()
+                        ));
+                    }
+                    Record::Stopped(_) => return Err("The model server was stopped before it was ready.".into()),
+                    Record::Running(_) | Record::Handed(_) | Record::Nothing => {}
+                }
             }
             {
                 let mut st = self.lock_state();
@@ -840,7 +1114,10 @@ impl ServerKeeper {
                         // `docker start`) has done its job. Keep waiting for the server, which is now not Betty's
                         // to restart or to stop without a stop command.
                         drop(st);
-                        self.notice("The start command finished; waiting for the server it started to answer.".into());
+                        self.notice(
+                            ServerState::Waiting,
+                            "The start command finished; waiting for the server it started to answer.".into(),
+                        );
                     } else {
                         let how = st.last_exit.clone().unwrap_or_else(|| "exited".into());
                         drop(st);
@@ -877,11 +1154,14 @@ impl ServerKeeper {
                 ));
             }
             if now >= next_progress {
-                self.notice(format!(
-                    "Still waiting for the model server ({} so far, up to {}).",
-                    human_duration(now.duration_since(started)),
-                    human_duration(limit)
-                ));
+                self.notice(
+                    ServerState::Waiting,
+                    format!(
+                        "Still waiting for the model server ({} so far, up to {}).",
+                        human_duration(now.duration_since(started)),
+                        human_duration(limit)
+                    ),
+                );
                 next_progress = now + PROGRESS_EVERY;
             }
             tokio::time::sleep(POLL).await;
@@ -942,8 +1222,8 @@ impl ServerKeeper {
         Ok((Stdio::from(file), Stdio::from(copy)))
     }
 
-    /// Start the server. The caller holds `op`.
-    fn spawn(&self) -> Result<(), String> {
+    /// Start the server; `keep` leaves it running when this session ends. The caller holds `op` and the starting lock.
+    fn spawn(&self, keep: bool) -> Result<(), String> {
         let line = self.config.start.trim();
         if line.is_empty() {
             return Err(format!(
@@ -969,24 +1249,27 @@ impl ServerKeeper {
             return Err("The model server exited the moment it was started.".into());
         };
         let record = self.record_path();
-        if let Some(start) = proc_start(pgid) {
-            let _ = std::fs::write(&record, format!("{pgid} {start}\n"));
-        }
+        write_record(&record, pgid, keep);
         let mut st = self.lock_state();
         st.proc = Some(Proc {
             child,
             pgid,
             started: Instant::now(),
             exit: None,
+            keep,
             record,
         });
         st.crashed = false;
         st.stopping = false;
         st.stopped = false;
-        self.notice(format!(
-            "Started the model server (process {pgid}); its output goes to {}.",
-            self.log.display()
-        ));
+        drop(st);
+        self.notice(
+            ServerState::Starting,
+            format!(
+                "Started the model server (process {pgid}); its output goes to {}.",
+                self.log.display()
+            ),
+        );
         Ok(())
     }
 }
@@ -995,18 +1278,15 @@ impl Drop for ServerKeeper {
     /// A keeper dropped while its server runs (Betty exiting without calling [`ServerKeeper::shutdown`], or in a
     /// hurry) asks the whole group to stop and kills the group's leader, which is usually the server itself, so a
     /// model doesn't stay in memory with nobody to stop it. With `keep_running`, or after
-    /// [`ServerKeeper::release`], the server is left running and its record stays, so a later `stop` can find it.
+    /// [`ServerKeeper::release`], the server is left running, and its record lets a later `stop` find it.
     fn drop(&mut self) {
-        if self.config.keep_running {
-            return;
-        }
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = st.proc.as_mut()
+            && !p.keep
             && !leader_reaped(p)
         {
             kill_group(p.pgid, Signal::Term);
             let _ = p.child.start_kill();
-            let _ = std::fs::remove_file(&p.record);
         }
     }
 }
@@ -1031,7 +1311,10 @@ fn reap(st: &mut State) {
     }
     let how = p.exit.map(describe_exit).unwrap_or_else(|| "exited".into());
     st.last_exit_ok = p.exit.is_some_and(|e| e.success());
-    let _ = std::fs::remove_file(&p.record);
+    if st.last_exit_ok {
+        // It ended well: it has handed the server to a service, say, and nobody should take that for a crash.
+        let _ = std::fs::write(&p.record, format!("handed {}\n", now_ms()));
+    }
     st.proc = None;
     st.last_exit = Some(how);
     if !st.stopping {
@@ -1114,6 +1397,20 @@ fn kill_group(pgid: u32, sig: Signal) {
     {
         let _ = (pgid, sig);
     }
+}
+
+/// Record the server Betty just started (see [`ServerKeeper::record_path`]).
+fn write_record(path: &Path, pid: u32, keep: bool) {
+    if let Some(start) = proc_start(pid) {
+        let _ = std::fs::write(path, format!("{pid} {start}{}\n", if keep { "" } else { " session" }));
+    }
+}
+
+/// Milliseconds since 1970, for telling what happened first across runs of Betty.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The fields of `/proc/<pid>/stat` after the process's name (which is in brackets and may hold spaces), counted
@@ -1320,9 +1617,10 @@ mod tests {
     /// A stand-in model server: answers `/health` and `/v1/models`, and a fixed chat completion. Its first argument
     /// is the port; its second, seconds to wait before listening (a slow start); its third, seconds to answer
     /// everything with 503 after it starts listening (a model loading, the way llama.cpp's server does it); its
-    /// fourth, seconds for `/health` to answer 200 and say that it's loading (the way others do it).
+    /// fourth, seconds for `/health` to answer 200 and say that it's loading (the way others do it). Asked to "crash
+    /// once" or to "crash always", it does, partway through its reply.
     const FAKE: &str = r#"
-import json, sys, time
+import json, os, sys, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 port = int(sys.argv[1])
 time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 0)
@@ -1353,9 +1651,17 @@ class H(BaseHTTPRequestHandler):
         else:
             self.reply(404, {"error": "no such page"})
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.loading():
             return
+        if b"crash always" in body or b"crash once" in body and not os.path.exists("crashed"):
+            open("crashed", "w").close()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices": [{"index": 0, "delta": {"content": "hel"}}]}\n\n')
+            self.wfile.flush()
+            os._exit(1)
         self.reply(200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
                          "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}})
 print("listening on", port, flush=True)
@@ -1404,15 +1710,19 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     fn client(p: Profile) -> (Client, Arc<Mutex<Vec<String>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
-        let c = Client::new(p).unwrap().with_notices(Arc::new(move |m: String| {
-            eprintln!("notice: {m}");
+        let c = Client::new(p).unwrap().with_notices(Arc::new(move |state, m: String| {
+            eprintln!("notice: {state:?} {m}");
             sink.lock().unwrap().push(m);
         }));
         (c, seen)
     }
 
     async fn ask(c: &Client) -> Result<String, betty_core::ModelError> {
-        let messages = vec![Message::user("hi")];
+        ask_it(c, "hi").await
+    }
+
+    async fn ask_it(c: &Client, what: &str) -> Result<String, betty_core::ModelError> {
+        let messages = vec![Message::user(what)];
         let req = Request {
             system: "",
             messages: &messages,
@@ -1617,7 +1927,13 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alive(pid));
         assert!(keeper.status().await.left_running.is_none());
-        assert!(!dir.join("server.log.pid").exists(), "the record should be gone");
+        assert!(
+            std::fs::read_to_string(dir.join("server.log.pid"))
+                .unwrap()
+                .starts_with("stopped "),
+            "the record should say that it was stopped"
+        );
+        assert!(keeper.status().await.stopped);
 
         // A stale record (the process has gone) is never acted on.
         std::fs::write(dir.join("server.log.pid"), format!("{pid} 1\n")).unwrap();
@@ -1657,10 +1973,32 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
                 .any(|n| n.contains("start command finished"))
         );
         assert_eq!(ask(&c).await.unwrap(), "hello");
+
+        // Another session uses it too when it crashes. The start command brings it back, once for both.
+        let (other, _) = client(profile(&dir, port, lines));
+        assert_eq!(ask(&other).await.unwrap(), "hello");
+        let first = std::fs::read_to_string(dir.join("svc.pid")).unwrap();
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-9", &first])
+                .status()
+                .unwrap()
+                .success()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        let (a, b) = tokio::join!(ask(&c), ask(&other));
+        assert_eq!((a.unwrap(), b.unwrap()), ("hello".into(), "hello".into()));
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let log = std::fs::read_to_string(dir.join("server.log")).unwrap();
+        assert_eq!(log.matches("start: python3 service.py").count(), 2, "{log}");
+
         let said = keeper.stop().await.unwrap();
         assert!(said.contains("ran the profile's stop command"), "{said}");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!keeper.healthy().await);
+        // Stopped by a person, it stays that way for the other session.
+        assert!(ask(&other).await.unwrap_err().to_string().contains("was stopped"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1852,6 +2190,245 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         drop(c);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!alive(pid), "the server outlived its keeper");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session that starts the server when it needs it and leaves it running (`betty ask --start-server`).
+    fn starting(dir: &Path, port: u16, server: &str) -> Profile {
+        let mut p = profile(dir, port, server);
+        p.look_after_server(true);
+        p
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_that_need_the_same_server_at_once_start_one() {
+        if !have_python() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let (dir, port) = setup("together");
+        let lines = format!("start = \"echo x >> starts; exec python3 fake.py {port} 1\"\n");
+        let sessions: Vec<_> = (0..4).map(|_| client(starting(&dir, port, &lines))).collect();
+        let answers = futures_join(sessions.iter().map(|(c, _)| ask(c))).await;
+        assert!(answers.iter().all(|a| a.as_deref() == Ok("hello")), "{answers:?}");
+        let starts = || std::fs::read_to_string(dir.join("starts")).unwrap().lines().count();
+        assert_eq!(starts(), 1);
+
+        // It crashes, and all of them want it at once: whoever is first starts it again, for everyone.
+        let pid = sessions
+            .iter()
+            .find_map(|(c, _)| c.server().unwrap().state.lock().unwrap().proc.as_ref().map(|p| p.pgid))
+            .unwrap();
+        kill_group(pid, Signal::Kill);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let answers = futures_join(sessions.iter().map(|(c, _)| ask(c))).await;
+        assert!(answers.iter().all(|a| a.as_deref() == Ok("hello")), "{answers:?}");
+        assert_eq!(starts(), 2);
+        // The sessions end, and the server stays.
+        for (c, _) in &sessions {
+            assert!(c.server().unwrap().shutdown().await.is_none());
+        }
+        drop(sessions);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (c, _) = client(profile(&dir, port, &start_line(port)));
+        assert!(c.server().unwrap().healthy().await);
+        c.server().unwrap().stop().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn futures_join<T>(all: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
+        let mut all: Vec<_> = all.map(Box::pin).collect();
+        let mut done: Vec<Option<T>> = all.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            for (f, d) in all.iter_mut().zip(done.iter_mut()) {
+                if d.is_none()
+                    && let std::task::Poll::Ready(v) = f.as_mut().poll(cx)
+                {
+                    *d = Some(v);
+                }
+            }
+            if done.iter().all(Option::is_some) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        done.into_iter().flatten().collect()
+    }
+
+    /// `betty server start`: start it, wait, let go.
+    async fn left_running(p: Profile) -> u32 {
+        let (first, _) = client(p);
+        let keeper = first.server().unwrap();
+        keeper.ensure_running().await.unwrap();
+        let pid = keeper.status().await.pid.unwrap();
+        keeper.release();
+        pid
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crash_is_noticed_by_a_session_that_did_not_start_the_server() {
+        if !have_python() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let (dir, port) = setup("noticed");
+        let pid = left_running(profile(&dir, port, &start_line(port))).await;
+        let (c, notices) = client(profile(&dir, port, &start_line(port)));
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        kill_group(pid, Signal::Kill);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it waited for `hold` to run out"
+        );
+        let said = notices.lock().unwrap().join("\n");
+        assert!(said.contains("its process has gone); restarting it"), "{said}");
+        assert!(said.contains("is ready"), "{said}");
+        // It was to outlive the session that started it, so this one leaves it running too.
+        assert!(c.server().unwrap().shutdown().await.is_none());
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // A profile that says not to restart it is listened to.
+        let (c, _) = client(profile(&dir, port, &format!("{}restart = false\n", start_line(port))));
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        let pid = c.server().unwrap().status().await.left_running.unwrap();
+        kill_group(pid, Signal::Kill);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let e = ask(&c).await.unwrap_err();
+        assert!(e.unreachable() && e.to_string().contains("restart = false"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_that_a_crash_cut_off_is_asked_for_again() {
+        if !have_python() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let (dir, port) = setup("partway");
+        let (c, notices) = client(starting(&dir, port, &start_line(port)));
+        // The whole reply comes, not the piece from before the crash with it.
+        assert_eq!(ask_it(&c, "crash once").await.unwrap(), "hello");
+        let said = notices.lock().unwrap().join("\n");
+        assert!(said.contains("restarting it"), "{said}");
+        // A request that brings the server down every time isn't sent for ever.
+        let e = ask_it(&c, "crash always").await.unwrap_err();
+        assert!(
+            e.unreachable()
+                && e.to_string()
+                    .contains("the request itself may be what stops the server"),
+            "{e}"
+        );
+        // The next one works.
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        let _ = c.server().unwrap().shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_a_person_stopped_stays_stopped() {
+        if !have_python() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let (dir, port) = setup("purpose");
+        left_running(profile(&dir, port, &start_line(port))).await;
+        // Even a session that starts its server when it needs it.
+        let (c, _) = client(starting(&dir, port, &start_line(port)));
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        // `betty server stop`, from somewhere else.
+        let (other, _) = client(profile(&dir, port, &start_line(port)));
+        other.server().unwrap().stop().await.unwrap();
+        let started = Instant::now();
+        let e = ask(&c).await.unwrap_err();
+        assert!(e.unreachable() && e.to_string().contains("was stopped"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!c.server().unwrap().healthy().await);
+        // A session that begins after that starts it.
+        let (later, _) = client(starting(&dir, port, &start_line(port)));
+        assert_eq!(ask(&later).await.unwrap(), "hello");
+        // And the first one goes on with it.
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        // Starting it afresh isn't stopping it: a session using it waits.
+        let pid = c.server().unwrap().status().await.left_running.unwrap();
+        other.server().unwrap().restart().await.unwrap();
+        assert_ne!(other.server().unwrap().status().await.pid, Some(pid));
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        other.server().unwrap().stop().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_from_somewhere_else_is_waited_for_longer_than_hold() {
+        if !have_python() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let (dir, port) = setup("elsewhere");
+        let (c, _) = client(profile(&dir, port, "hold = 2\n"));
+        let mut first = by_hand(&dir, port);
+        wait_for(&c).await;
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        first.kill().unwrap();
+        first.wait().unwrap();
+        // Someone presses Start a moment later, and the model takes longer to load than `hold`.
+        let (other, _) = client(profile(
+            &dir,
+            port,
+            &format!("start = \"exec python3 fake.py {port} 4\"\n"),
+        ));
+        let started = Instant::now();
+        let (answer, begun) = tokio::join!(ask(&c), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            other.server().unwrap().ensure_running().await
+        });
+        assert_eq!(answer.unwrap(), "hello");
+        begun.unwrap();
+        assert!(started.elapsed() > Duration::from_secs(4));
+        other.server().unwrap().stop().await.unwrap();
+
+        // One that dies while loading isn't waited for until the end of time.
+        let (c, _) = client(profile(&dir, port, "hold = 2\n"));
+        let mut first = by_hand(&dir, port);
+        wait_for(&c).await;
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let (bad, _) = client(profile(&dir, port, "start = \"echo out of memory; sleep 2; exit 1\"\n"));
+        let started = Instant::now();
+        let (answer, begun) = tokio::join!(ask(&c), bad.server().unwrap().ensure_running());
+        assert!(begun.is_err());
+        let e = answer.unwrap_err().to_string();
+        assert!(
+            e.contains("stopped before it was ready") && e.contains("out of memory"),
+            "{e}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_table_a_server_here_is_still_watched() {
+        if !have_python() {
+            return;
+        }
+        let (dir, port) = setup("bare");
+        let text = format!("api = \"chat\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nretries = 0\n");
+        let mut p = Profile::from_toml(&text, "test").unwrap();
+        assert!(Client::new(p.clone()).unwrap().server().is_none());
+        p.look_after_server(true);
+        let (c, _) = client(p);
+        let e = c.server().unwrap().start_if_auto().await.unwrap_err();
+        assert!(e.contains("has to be started by hand"), "{e}");
+        assert!(!c.server().unwrap().status().await.can_start);
+        let mut server = by_hand(&dir, port);
+        wait_for(&c).await;
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        server.kill().unwrap();
+        server.wait().unwrap();
+        // One out on the network has nothing here to look after.
+        let mut p = Profile::from_toml("api = \"chat\"\nbase_url = \"https://api.example.com/v1\"\n", "t").unwrap();
+        p.look_after_server(true);
+        assert!(p.server.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -112,6 +112,14 @@ pub enum ModelError {
 }
 
 impl ModelError {
+    /// Whether the server is out of reach or not ready (HTTP 503), rather than there and unwilling.
+    pub fn unreachable(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Unreachable(_) | ModelError::Server { status: Some(503), .. }
+        )
+    }
+
     /// Whether the server refused the request because the prompt is bigger than the model's context. Betty can act on
     /// that (make room and ask again), where any other refusal is passed on. Servers word it differently: llama.cpp
     /// "exceeds the available context size", vLLM and OpenAI "maximum context length", Anthropic "prompt is too long".

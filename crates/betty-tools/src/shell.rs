@@ -551,12 +551,17 @@ fn sandbox_refusal_note(output: &str, sandbox: &Sandbox) -> String {
         || lower.contains("network is unreachable")
         || lower.contains("could not resolve host")
         || lower.contains("temporary failure in name resolution");
+    let refused = lower.contains("connection refused") || lower.contains("could not connect to server");
     let mut notes = Vec::new();
     if files {
         notes.push("writing outside the project and the temporary folder is refused");
     }
-    if net && !sandbox.policy().network {
-        notes.push("there is no network");
+    if (net || refused) && !sandbox.policy().network {
+        if sandbox.has_localhost() {
+            notes.push("there is no internet, and localhost has only the servers you start here");
+        } else if net {
+            notes.push("there is no network");
+        }
     }
     if notes.is_empty() {
         String::new()

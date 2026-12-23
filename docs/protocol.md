@@ -13,7 +13,7 @@ milestone.
 
 ## The events
 
-**`ready`** comes once, before the first turn.
+**`ready`** comes once, before the first turn. Only `server` events may come earlier, while the model's server starts.
 
 ```json
 {"type":"ready","protocol":1,"session":"20261220-035650","model":"script","cwd":"/home/you/project",
@@ -89,6 +89,24 @@ left out, two tools with the same name (only the first is offered), a carried-on
 were marked as such, a summary that was cut short, a compaction that was stopped or that can't make enough room, or
 the answer to a command such as `/sandbox`.
 
+**`server`**: news of the model's server, when Betty looks after it (the profile's `[server]` table, or
+`--start-server`; see `docs/models.md`). A request waits for a server that is starting or has gone away, rather than
+failing, and these events say how that goes, so an app can show it.
+
+```json
+{"type":"server","state":"starting","message":"The model server stopped (its process has gone); restarting it."}
+{"type":"server","state":"waiting","message":"Still waiting for the model server (15 seconds so far, up to 5 minutes)."}
+{"type":"server","state":"ready","message":"The model server is ready (after 41 seconds)."}
+```
+
+When the server went away partway through a reply, the reply begins again from its first word once the server is ready:
+drop the `text` and `thinking` that came since the last `step`.
+
+`state` is `starting` (Betty is starting it, or starting it again), `waiting` (it is loading, or went away and may come
+back; repeated every 15 seconds or so while the wait goes on), `ready` (it answers again) or `failed` (it couldn't be
+started when the session began; `message` says why, with the end of its log). After `failed` the session goes on, and
+each request tries again. When a request gives up waiting, that is an `error` with `unreachable`, below.
+
 **`step`**: one model call finished.
 
 ```json
@@ -106,7 +124,8 @@ client. `max_tokens` is the reply limit that was asked for.
 last reply hit the limit), `max_steps`, `cancelled` or `error`.
 
 **`error`**: something the person should hear about, in `message`. A failed model call sends an `error` and then a
-`turn_end` with reason `error`.
+`turn_end` with reason `error`. `unreachable` is true when the model's server couldn't be reached or wasn't ready, so
+nothing gets done until it runs again; the same request can be made then.
 
 ## What an app sends
 

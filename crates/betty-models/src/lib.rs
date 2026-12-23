@@ -37,6 +37,7 @@ pub mod pictures;
 pub mod profile;
 pub mod responses;
 pub mod server;
+mod setup;
 pub mod sse;
 pub mod text_calls;
 
@@ -46,3 +47,4 @@ mod progress;
 pub use client::{CallOptions, Client, ToolChoice};
 pub use profile::{Api, Profile, ProfileError, ToolCallMode};
 pub use server::{Notify, ServerConfig, ServerKeeper, ServerStatus};
+pub use setup::set_server_commands;

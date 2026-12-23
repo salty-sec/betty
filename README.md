@@ -25,8 +25,9 @@ Milestone 3 gives Betty Claude Code's features, written as our own code:
 - **Permission modes**: default (asks before changing files), accept edits, plan (look and plan only, until you
   approve the plan) and full access, with allow, ask and deny rules in your settings, and "yes for this session".
 - **A sandbox, on by default**: commands can write only inside the project and the temporary folder, and have no
-  network. Betty builds it with the Linux kernel's own features (Landlock, seccomp, namespaces), checks it works
-  before the first command, and tells you plainly if it can't start. `docs/permissions-and-sandbox.md` explains it.
+  network, only a private `localhost` on which they can try the servers they start. Betty builds it with the Linux
+  kernel's own features (Landlock, seccomp, namespaces), checks it works before the first command, and tells you
+  plainly if it can't start. `docs/permissions-and-sandbox.md` explains it.
 - **Hooks** before and after tool calls, when the model finishes, and after compaction; **skills** in the open Agent
   Skills format; **MCP**, both using MCP servers' tools and offering Betty's own (`betty mcp`). See
   `docs/skills-and-hooks.md` and `docs/mcp.md`.
@@ -50,7 +51,7 @@ prompt stays short:
   byte logged. See `docs/python-and-serial.md`.
 - **The web**: `web_search` through your own SearXNG and `web_get`, a page reader; both ask first. See `docs/web.md`.
 - **Page tools**: `look_at_page`, `read_page`, `click` and `type` on the project's pages and local servers, in a
-  headless Chromium that may not reach other computers. See `docs/pages.md`.
+  headless Firefox or Chromium that may not reach other computers. See `docs/pages.md`.
 - **Throwaway VMs**: Ubuntu under QEMU, with no network until you allow it, snapshots and screenshots, for installs
   and anything risky. See `docs/vms.md`.
 - **Server care**: a profile can say how to start and stop its model server; Betty starts it when asked, restarts it

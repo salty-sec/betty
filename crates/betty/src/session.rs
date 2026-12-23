@@ -9,8 +9,8 @@ use crate::{
     show,
 };
 use betty_core::{
-    Agent, Cancel, EndReason, Event, HookList, Hooks, Image, Limits, NoOneToAsk, Part, Questioner, SessionLog, Sink,
-    Tool, ToolCall, ToolCtx,
+    Agent, Cancel, EndReason, Event, HookList, Hooks, Image, Limits, NoOneToAsk, Part, Questioner, ServerState,
+    SessionLog, Sink, Tool, ToolCall, ToolCtx,
     prompt::{PromptSources, assemble},
     session::load,
     time::utc_now,
@@ -58,6 +58,8 @@ pub struct AskArgs {
     pub no_sandbox: bool,
     pub yes: bool,
     pub resume: Option<String>,
+    /// Start the model's server if it isn't running, and leave it running.
+    pub start_server: bool,
 }
 
 /// Where session logs go when no folder is given: `$XDG_DATA_HOME/betty/sessions`, usually
@@ -164,7 +166,7 @@ impl Session {
 }
 
 pub async fn ask(args: AskArgs) -> ExitCode {
-    let client = match args.model.client() {
+    let client = match args.model.client(args.start_server) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("betty: {e}");
@@ -177,8 +179,8 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         Arc::new(show::Terminal::default())
     };
     let notice_sink = sink.clone();
-    let client = Arc::new(client.with_notices(Arc::new(move |message: String| {
-        notice_sink.emit(Event::Notice { message })
+    let client = Arc::new(client.with_notices(Arc::new(move |state, message: String| {
+        notice_sink.emit(Event::Server { state, message })
     })));
     let context = client.profile().context;
     let max_reply = client.profile().max_reply;
@@ -207,7 +209,10 @@ pub async fn ask(args: AskArgs) -> ExitCode {
     if let Some(keeper) = client.server()
         && let Err(e) = keeper.start_if_auto().await
     {
-        notices.push(format!("The model server couldn't be started: {e}"));
+        sink.emit(Event::Server {
+            state: ServerState::Failed,
+            message: format!("The model server couldn't be started: {e}"),
+        });
     }
 
     // Where this session is saved: the log being carried on, or a new one named by the time. Worked out before the
@@ -288,6 +293,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             }
         }
         policy.network = s.sandbox.network.unwrap_or(false);
+        policy.localhost = s.sandbox.localhost.unwrap_or(true);
         let k = toolbox(ToolboxOptions {
             project: cwd.clone(),
             sandbox: policy,
@@ -594,6 +600,7 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
                 } else {
                     session.sink.emit(Event::Error {
                         message: format!("Betty doesn't understand a message of type {kind:?}"),
+                        unreachable: false,
                     });
                     continue;
                 }
@@ -745,7 +752,7 @@ const HELP: &str = "Commands:
   /session            where this session is saved, and how to carry it on later
   /goal [text|off]    work until the goal is met, judged after each turn (at most 10 turns); show or clear it
   /notebook           the model's working notes for this session
-  /server [start|stop|status]  the model server, for a profile with a [server] table
+  /server [start|stop|restart|status]  the model server, for a profile with a [server] table
   /quit               end the session
 Pictures: put @path/to/picture.png in a request to attach it.";
 
@@ -829,10 +836,10 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
             };
             match rest {
                 "" | "status" => session.say(&keeper.status().await.to_string()),
-                "start" => {
+                "start" | "restart" => {
                     let cancel = fresh_cancel(input);
                     let started = tokio::select! {
-                        r = keeper.ensure_running() => Some(r),
+                        r = async { if rest == "start" { keeper.ensure_running().await } else { keeper.restart().await } } => Some(r),
                         _ = cancel.cancelled() => None,
                     };
                     match started {
@@ -845,7 +852,7 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
                     Ok(msg) => session.say(&msg),
                     Err(e) => session.say(&format!("Couldn't stop the model server: {e}")),
                 },
-                _ => session.say("/server status, /server start or /server stop."),
+                _ => session.say("/server status, /server start, /server restart or /server stop."),
             }
         }
         "effort" => {
@@ -921,7 +928,7 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
                 session.say(&format!(
                     "Sandbox {state}\nCommands may write in: {}\nNetwork: {}",
                     writable.join(", "),
-                    if p.network { "allowed" } else { "none" }
+                    network_words(&k.sandbox)
                 ));
             }
             None => session.say("There are no tools in this session."),
@@ -1103,6 +1110,7 @@ pub async fn serve_mcp(no_sandbox: bool) -> ExitCode {
     let mut policy = SandboxPolicy::for_project(&cwd);
     policy.writable.extend(s.writable());
     policy.network = s.sandbox.network.unwrap_or(false);
+    policy.localhost = s.sandbox.localhost.unwrap_or(true);
     let k = toolbox(ToolboxOptions {
         project: cwd.clone(),
         sandbox: policy,
@@ -1231,6 +1239,17 @@ fn shell_join(words: &[String]) -> String {
         .join(" ")
 }
 
+/// What sandboxed commands may reach over the network, for the person.
+fn network_words(sandbox: &betty_tools::sandbox::Sandbox) -> &'static str {
+    if sandbox.policy().network {
+        "allowed"
+    } else if sandbox.has_localhost() {
+        "none, but a private localhost that only this session's commands and page tools share"
+    } else {
+        "none"
+    }
+}
+
 /// `betty sandbox`: check the sandbox and say what it allows, or run a command inside it.
 pub async fn sandbox(command: Vec<String>) -> ExitCode {
     let cwd = current_dir();
@@ -1239,6 +1258,7 @@ pub async fn sandbox(command: Vec<String>) -> ExitCode {
     let mut policy = SandboxPolicy::for_project(&cwd);
     policy.writable.extend(s.writable());
     policy.network = s.sandbox.network.unwrap_or(false);
+    policy.localhost = s.sandbox.localhost.unwrap_or(true);
     let sb = betty_tools::sandbox::Sandbox::new(policy.clone(), std::env::current_exe().ok(), true);
     let status = sb.start().await;
     let writable: Vec<String> = policy.writable.iter().map(|w| w.display().to_string()).collect();
@@ -1250,7 +1270,7 @@ pub async fn sandbox(command: Vec<String>) -> ExitCode {
     eprintln!(
         "Commands may write in: {}\nNetwork: {}",
         writable.join(", "),
-        if policy.network { "allowed" } else { "none" }
+        network_words(&sb)
     );
     if command.is_empty() {
         return if matches!(status, Status::Ready { .. }) {

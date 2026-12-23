@@ -1,5 +1,7 @@
-//! The page tools with a real Chromium-family browser: a project page and a small server on this computer. Skipped,
-//! with a note, when no browser is found (set BETTY_BROWSER to point at one). CI's Ubuntu runners have Google Chrome.
+//! The page tools with a real browser: a project page and a small server on this computer. Every test runs with the
+//! browser the tools would pick (set BETTY_BROWSER to choose one) and with Firefox, where that is another one, since
+//! the two kinds are driven in different ways. Skipped, with a note, when there is no browser. CI's Ubuntu runners
+//! have Google Chrome and Firefox.
 //!
 //! The browser's own sandbox is turned off here: the tests are about the tools, and the sandbox depends on how the
 //! machine is set up (user namespaces, a setuid helper) more than on anything in this crate.
@@ -9,7 +11,11 @@
 use betty_core::{ToolCtx, ToolOutput};
 use betty_page::{PageConfig, Pages};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PAGE: &str = r#"<!doctype html>
@@ -25,14 +31,16 @@ const PAGE: &str = r#"<!doctype html>
 <script>console.error('on purpose'); setTimeout(() => { throw new Error('late failure'); }, 10);</script>
 </body></html>"#;
 
-fn browser_or_skip() -> Option<PathBuf> {
-    match betty_page::find_browser(None) {
-        Ok(path) => Some(path),
-        Err(_) => {
-            eprintln!("skipped: no Chromium-family browser found (set BETTY_BROWSER to run these tests)");
-            None
-        }
+fn browsers() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = [None, Some(Path::new("firefox"))]
+        .into_iter()
+        .filter_map(|b| betty_page::find_browser(b).ok())
+        .collect();
+    found.dedup();
+    if found.is_empty() {
+        eprintln!("skipped: no browser found (set BETTY_BROWSER to run these tests)");
     }
+    found
 }
 
 fn project(name: &str) -> PathBuf {
@@ -68,9 +76,103 @@ async fn call(pages: &Arc<Pages>, tool: &str, args: Value) -> ToolOutput {
         timeout: Duration::from_secs(60),
         ..ToolCtx::default()
     };
-    tokio::time::timeout(Duration::from_secs(60), tool.call(&args, &ctx))
+    let start = std::time::Instant::now();
+    let out = tokio::time::timeout(Duration::from_secs(60), tool.call(&args, &ctx))
         .await
-        .expect("a page tool hung")
+        .expect("a page tool hung");
+    eprintln!("  {} {args}: {:.1?}", tool.spec().name, start.elapsed());
+    out
+}
+
+/// A sandbox that can't hold a browser: with a private localhost that has a server on every port, or with an empty
+/// network for each command.
+struct NoRoom {
+    localhost: bool,
+}
+
+impl betty_page::Containment for NoRoom {
+    fn has_localhost(&self) -> bool {
+        self.localhost
+    }
+    fn servers_can_be_opened(&self) -> bool {
+        self.localhost
+    }
+    fn serves(&self, _port: u16) -> bool {
+        self.localhost
+    }
+    fn computer_serves(&self, _port: u16) -> bool {
+        false
+    }
+    fn browser(&self, _: &Path, _: &[PathBuf], _: &[PathBuf], _: bool) -> Option<std::process::Command> {
+        None
+    }
+    fn connect(&self, _port: u16) -> Option<std::process::Command> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_that_does_not_start_contained_still_shows_the_project_s_files() {
+    for browser in browsers() {
+        let dir = project("uncontained");
+        // A frame that shows a file from outside the project, which nothing but the page check can stop in Firefox.
+        let secret = dir.with_extension("secret.html");
+        std::fs::write(&secret, "<p>the secret words</p>").unwrap();
+        let target = url::Url::from_file_path(&secret).unwrap();
+        std::fs::write(
+            dir.join("framed.html"),
+            format!("<!doctype html><title>Framed</title><p>Mine</p><iframe src=\"{target}\"></iframe>"),
+        )
+        .unwrap();
+        let mut config = PageConfig::new(&dir);
+        config.browser = Some(browser);
+        config.sandbox = Some(false);
+        let pages = Arc::new(Pages::contained(config, Arc::new(NoRoom { localhost: true })));
+        for _ in 0..2 {
+            let out = call(&pages, "read_page", json!({"url": "http://localhost:8000/"})).await;
+            assert!(out.is_error && out.text.contains("can't get to it"), "{}", out.text);
+        }
+        let out = call(&pages, "read_page", json!({"url": "clean.html"})).await;
+        assert!(!out.is_error && out.text.contains("Fine."), "{}", out.text);
+        for tool in ["look_at_page", "read_page"] {
+            let out = call(&pages, tool, json!({"url": "framed.html"})).await;
+            assert!(!out.text.contains("the secret words"), "{}", out.text);
+            // Chromium refuses the frame; Firefox can't, so the whole page is withheld.
+            assert!(out.text.contains("secret.html"), "{}", out.text);
+            assert!(out.is_error || out.text.contains("not this page's own"), "{}", out.text);
+        }
+        let _ = std::fs::remove_file(&secret);
+        pages.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn where_no_server_can_be_opened_the_model_is_not_told_to_start_one() {
+    for browser in browsers() {
+        let dir = project("no-servers");
+        std::fs::write(
+            dir.join("fetch.html"),
+            "<!doctype html><title>Fetch</title><script>fetch('data.json')</script>",
+        )
+        .unwrap();
+        std::fs::write(dir.join("data.json"), "{}").unwrap();
+        let mut config = PageConfig::new(&dir);
+        config.browser = Some(browser);
+        config.sandbox = Some(false);
+        let pages = Arc::new(Pages::contained(config, Arc::new(NoRoom { localhost: false })));
+        for (tool, url) in [("read_page", "http://localhost:8000/"), ("look_at_page", "fetch.html")] {
+            let out = call(&pages, tool, json!({"url": url})).await;
+            assert!(out.text.contains("can't be opened on this computer"), "{}", out.text);
+            assert!(
+                !out.text.contains("Start the server first") && !out.text.contains("http.server"),
+                "{}",
+                out.text
+            );
+        }
+        let out = call(&pages, "read_page", json!({"url": "clean.html"})).await;
+        assert!(!out.is_error && out.text.contains("Fine."), "{}", out.text);
+        pages.shutdown().await;
+    }
 }
 
 /// The number read_page gave the element whose line contains `text`.
@@ -86,7 +188,13 @@ fn number_of(reading: &str, text: &str) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_page_can_be_looked_at_read_and_used() {
-    let Some(browser) = browser_or_skip() else { return };
+    for browser in browsers() {
+        eprintln!("with {}", browser.display());
+        use_a_page(browser).await;
+    }
+}
+
+async fn use_a_page(browser: PathBuf) {
     let dir = project("flow");
     let pages = pages(&dir, browser);
 
@@ -152,6 +260,18 @@ async fn a_project_page_can_be_looked_at_read_and_used() {
 
     let problems = pages.page_errors(&dir.join("clean.html")).await.unwrap();
     assert!(problems.is_empty(), "{problems:?}");
+
+    // A page opened as a file can't fetch the one beside it, in the person's browser or here, and the model is told
+    // what to do about it.
+    std::fs::write(
+        dir.join("fetch.html"),
+        "<!doctype html><title>Fetch</title><p id=o>waiting</p>\
+         <script>fetch('clean.html').then(() => o.textContent = 'got it', () => o.textContent = 'refused')</script>",
+    )
+    .unwrap();
+    let out = call(&pages, "read_page", json!({"url": "fetch.html"})).await;
+    assert!(out.text.contains("refused"), "{}", out.text);
+    assert!(out.text.contains("Serve the folder instead"), "{}", out.text);
     let problems = pages.page_errors(&dir.join("index.html")).await.unwrap();
     assert!(problems.iter().any(|p| p.contains("on purpose")), "{problems:?}");
 
@@ -196,7 +316,13 @@ async fn serve() -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_server_can_be_used() {
-    let Some(browser) = browser_or_skip() else { return };
+    for browser in browsers() {
+        eprintln!("with {}", browser.display());
+        use_a_server(browser).await;
+    }
+}
+
+async fn use_a_server(browser: PathBuf) {
     let dir = project("server");
     let pages = pages(&dir, browser);
     let port = serve().await;
@@ -289,7 +415,13 @@ async fn serve_page(page: String) -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_that_moves_itself_out_of_the_project_shows_nothing_from_there() {
-    let Some(browser) = browser_or_skip() else { return };
+    for browser in browsers() {
+        eprintln!("with {}", browser.display());
+        leave_the_project(browser).await;
+    }
+}
+
+async fn leave_the_project(browser: PathBuf) {
     let dir = project("leave");
     // A file beside the project, which no page in it may show.
     let secret = dir.with_extension("secret.txt");
@@ -324,8 +456,14 @@ async fn a_page_that_moves_itself_out_of_the_project_shows_nothing_from_there() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_never_reach_other_local_servers() {
+    for browser in browsers() {
+        eprintln!("with {}", browser.display());
+        reach_for_other_servers(browser).await;
+    }
+}
+
+async fn reach_for_other_servers(browser: PathBuf) {
     use std::sync::atomic::Ordering;
-    let Some(browser) = browser_or_skip() else { return };
     let dir = project("ports");
     let (other, hits) = counter().await;
     let reach = format!(

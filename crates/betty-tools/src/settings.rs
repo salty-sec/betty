@@ -139,6 +139,9 @@ pub struct SandboxSettings {
     pub enabled: Option<bool>,
     /// Let sandboxed commands use the network.
     pub network: Option<bool>,
+    /// Give the session's sandboxed commands a private `localhost` of their own, so they can test the servers they
+    /// start (on unless set to false; it is only used while `network` is off).
+    pub localhost: Option<bool>,
     /// More folders sandboxed commands may write in (`~` allowed).
     pub writable: Vec<String>,
 }
@@ -327,6 +330,9 @@ pub fn load_from(user_file: Option<&Path>, project_file: &Path, project: &Path) 
             if proj.sandbox.network.is_some() {
                 merged.sandbox.network = proj.sandbox.network;
             }
+            if proj.sandbox.localhost.is_some() {
+                merged.sandbox.localhost = proj.sandbox.localhost;
+            }
             merged.sandbox.writable.extend(proj.sandbox.writable.iter().cloned());
             if proj.mode.is_some() {
                 merged.mode = proj.mode.clone();
@@ -395,6 +401,7 @@ pub fn load_from(user_file: Option<&Path>, project_file: &Path, project: &Path) 
             }
             if proj.sandbox.enabled == Some(false)
                 || proj.sandbox.network == Some(true)
+                || (proj.sandbox.localhost == Some(true) && user.sandbox.localhost == Some(false))
                 || !proj.sandbox.writable.is_empty()
             {
                 left_out.push("sandbox changes");
@@ -409,6 +416,9 @@ pub fn load_from(user_file: Option<&Path>, project_file: &Path, project: &Path) 
             }
             if proj.sandbox.network == Some(false) {
                 merged.sandbox.network = Some(false);
+            }
+            if proj.sandbox.localhost == Some(false) {
+                merged.sandbox.localhost = Some(false);
             }
         }
         if !left_out.is_empty() {

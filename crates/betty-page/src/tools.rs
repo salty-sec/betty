@@ -15,6 +15,7 @@ use betty_core::{BoxFuture, Image, Tool, ToolCtx, ToolKind, ToolOutput, ToolSpec
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::MutexGuard;
+use url::Url;
 
 /// The longest extra wait a call may ask for.
 const MAX_WAIT_MS: u64 = 10_000;
@@ -28,23 +29,48 @@ const MAX_PROBLEMS: usize = 25;
 pub(crate) const TEXT_DIGEST: &str = "(() => { const t = document.body ? document.body.innerText : ''; let h = 0; \
      for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0; return t.length + ':' + h; })()";
 
-/// The browser, started if need be, locked for one tool call.
-async fn session(pages: &Pages) -> Result<(MutexGuard<'_, Option<Session>>, Option<&'static str>), String> {
-    let mut guard = pages.session.lock().await;
-    let note = pages.ensure(&mut guard).await?;
-    Ok((guard, note))
+/// The browser, locked for one tool call: started if need be, and where the page to open is.
+struct Ready<'a> {
+    guard: MutexGuard<'a, Option<Session>>,
+    /// The address to open, when the call gave one.
+    address: Option<Url>,
+    /// What to tell the model when the browser had stopped.
+    restarted: Option<String>,
 }
 
-/// Open `url` in the tab when one is given; otherwise make sure a page is open. Either way, check that the page the
+async fn session<'a>(pages: &'a Pages, url: Option<&str>) -> Result<Ready<'a>, String> {
+    let address = match url.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(url) => Some(rules::resolve(url, &pages.project)?),
+        None => None,
+    };
+    let mut guard = pages.session.lock().await;
+    let place = match &address {
+        Some(address) => {
+            let running = guard.as_ref().map(|s| s.place);
+            pages.find_place(address, running).await
+        }
+        None => None,
+    };
+    let restarted = pages.ensure(&mut guard, place).await?.map(String::from);
+    if let Some(why) = address.as_ref().and_then(|a| pages.out_of_reach(a)) {
+        return Err(why);
+    }
+    Ok(Ready {
+        guard,
+        address,
+        restarted,
+    })
+}
+
+/// Open `address` in the tab when one is given; otherwise make sure a page is open. Either way, check that the page the
 /// tab shows is one it may show ([`check_page`]). Returns the log position to report problems from, and a note when the
 /// page was slow to load.
-async fn open(pages: &Pages, s: &mut Session, url: Option<&str>) -> Result<(u64, Option<String>), String> {
-    match url.map(str::trim).filter(|u| !u.is_empty()) {
-        Some(url) => {
-            let address = rules::resolve(url, &pages.project)?;
+async fn open(pages: &Pages, s: &mut Session, address: Option<&Url>) -> Result<(u64, Option<String>), String> {
+    match address {
+        Some(address) => {
             let mark = s.tab.mark();
             // What the page may reach follows from where it is; set before the load, which is judged by it too.
-            s.tab.policy.set_scope(rules::Scope::of(&address));
+            s.tab.policy.set_scope(rules::Scope::of(address));
             let in_time = s.tab.navigate(address.as_str(), pages.config.load_timeout).await?;
             check_page(pages, s).await?;
             let slow = (!in_time).then(|| {
@@ -111,12 +137,12 @@ async fn heading(pages: &Pages, s: &Session, notes: &[Option<String>]) -> String
 }
 
 /// The problems logged since `mark`, as lines for the model, and mark them reported.
-fn problems(s: &mut Session, mark: u64, empty: &str) -> String {
+fn problems(pages: &Pages, s: &mut Session, mark: u64, empty: &str) -> String {
     let (entries, url) = s.tab.snapshot(|st| (st.since(mark), st.url.clone()));
     s.reported = s.tab.mark();
     let mut out = problem_lines(&entries, empty);
-    if url.starts_with("file:") && entries.iter().any(|e| e.text.contains("CORS")) {
-        out.push_str(FILE_CORS_HINT);
+    if url.starts_with("file:") && entries.iter().any(|e| needs_a_server(&e.text)) {
+        out.push_str(pages.file_hint());
     }
     out
 }
@@ -126,6 +152,28 @@ fn problems(s: &mut Session, mark: u64, empty: &str) -> String {
 pub(crate) const FILE_CORS_HINT: &str = "\nPages opened as files can't load modules or use fetch(). Serve the folder \
      instead (for example python3 -m http.server 8000, left running in the background) and open \
      http://localhost:8000/.";
+
+/// The same where a server the model starts can't be opened.
+pub(crate) const FILE_NO_SERVER_HINT: &str = "\nPages opened as files can't load modules or use fetch(), and a server \
+     you start can't be opened on this computer. Unless the page can do without them, finish it and say that it \
+     wasn't checked in a browser, and why.";
+
+/// Said instead of "start the server" where that can't help.
+pub(crate) const NO_SERVERS: &str = "A server you start can't be opened on this computer: the system doesn't let the \
+     sandbox give your commands a localhost of their own, so each has an empty network. Open the page as a file \
+     instead (index.html, say). If it only works from a server, finish it and say that it wasn't checked in a browser, \
+     and why.";
+
+/// Whether a problem on a page opened as a file is one of those, in the words of either kind of browser.
+pub(crate) fn needs_a_server(problem: &str) -> bool {
+    [
+        "CORS",
+        "URL scheme \"file\" is not supported",
+        "NetworkError when attempting to fetch",
+    ]
+    .iter()
+    .any(|words| problem.contains(words))
+}
 
 pub(crate) fn problem_lines(entries: &[Entry], empty: &str) -> String {
     if entries.is_empty() {
@@ -190,15 +238,15 @@ impl LookAtPageTool {
 
     async fn look(&self, args: &Value) -> Result<ToolOutput, String> {
         let pages = &*self.pages;
-        let (mut guard, restarted) = session(pages).await?;
-        let s = guard.as_mut().ok_or("The browser isn't running.")?;
+        let mut ready = session(pages, url_arg(args)).await?;
+        let s = ready.guard.as_mut().ok_or("The browser isn't running.")?;
         let width = number(args, "width", 200, 3840).unwrap_or(u64::from(pages.config.width)) as u32;
         let height = number(args, "height", 200, 2400).unwrap_or(u64::from(pages.config.height)) as u32;
         if s.size != (width, height) {
             s.tab.set_size(width, height).await?;
             s.size = (width, height);
         }
-        let (mark, slow) = open(pages, s, url_arg(args)).await?;
+        let (mark, slow) = open(pages, s, ready.address.as_ref()).await?;
         if let Some(ms) = number(args, "wait_ms", 0, MAX_WAIT_MS).filter(|ms| *ms > 0) {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
@@ -216,7 +264,7 @@ impl LookAtPageTool {
         }
         // The page may have moved itself while waiting; the picture is only returned if it is still allowed.
         check_page(pages, s).await?;
-        let mut text = heading(pages, s, &[restarted.map(String::from), slow]).await;
+        let mut text = heading(pages, s, &[ready.restarted, slow]).await;
         text.push_str(&format!("\nPicture: {}x{}", shot.width, shot.height));
         if shot.taller {
             text.push_str(if full_page {
@@ -226,7 +274,12 @@ impl LookAtPageTool {
             });
         }
         text.push('\n');
-        text.push_str(&problems(s, mark, "No console errors, exceptions or failed requests."));
+        text.push_str(&problems(
+            pages,
+            s,
+            mark,
+            "No console errors, exceptions or failed requests.",
+        ));
         Ok(ToolOutput::ok(text).with_image(Image {
             media_type: shot.media_type.to_string(),
             data: shot.data,
@@ -279,9 +332,9 @@ impl ReadPageTool {
 
     async fn read(&self, args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         let pages = &*self.pages;
-        let (mut guard, restarted) = session(pages).await?;
-        let s = guard.as_mut().ok_or("The browser isn't running.")?;
-        let (mark, slow) = open(pages, s, url_arg(args)).await?;
+        let mut ready = session(pages, url_arg(args)).await?;
+        let s = ready.guard.as_mut().ok_or("The browser isn't running.")?;
+        let (mark, slow) = open(pages, s, ready.address.as_ref()).await?;
         let result = s.tab.eval(snapshot::READ_SCRIPT).await?;
         check_page(pages, s).await?;
         // Leave room in the tool's output for the heading and the problems.
@@ -291,7 +344,7 @@ impl ReadPageTool {
             .min(ctx.max_output.saturating_sub(2_000))
             .max(1_000);
         let reading = snapshot::format(&result, max);
-        let mut text = heading(pages, s, &[restarted.map(String::from), slow]).await;
+        let mut text = heading(pages, s, &[ready.restarted, slow]).await;
         text.push_str("\n\n");
         if reading.text.trim().is_empty() {
             text.push_str("(The page shows no text and nothing to click.)\n");
@@ -308,7 +361,7 @@ impl ReadPageTool {
             }
             text.push_str(". A selector reaches anything further down.]\n");
         }
-        let found = problems(s, mark, "");
+        let found = problems(pages, s, mark, "");
         if !found.is_empty() {
             text.push('\n');
             text.push_str(&found);
@@ -401,7 +454,7 @@ async fn what_changed(pages: &Pages, s: &mut Session, was: Before) -> Result<Str
             "The page's text didn't change.".to_string()
         });
     }
-    let found = problems(s, was.mark, "");
+    let found = problems(pages, s, was.mark, "");
     if !found.is_empty() {
         out.push(found);
     }
@@ -421,14 +474,14 @@ impl ClickTool {
     async fn click(&self, args: &Value) -> Result<ToolOutput, String> {
         let target = Target::from_args(args)?;
         let pages = &*self.pages;
-        let (mut guard, restarted) = session(pages).await?;
-        let s = guard.as_mut().ok_or("The browser isn't running.")?;
-        let (_, slow) = open(pages, s, url_arg(args)).await?;
+        let mut ready = session(pages, url_arg(args)).await?;
+        let s = ready.guard.as_mut().ok_or("The browser isn't running.")?;
+        let (_, slow) = open(pages, s, ready.address.as_ref()).await?;
         let found = act::find(&s.tab, &target).await?;
         let was = before(s).await;
         act::click(&s.tab, &found).await?;
         let mut text = String::new();
-        for note in [restarted.map(String::from), slow].into_iter().flatten() {
+        for note in [ready.restarted, slow].into_iter().flatten() {
             text.push_str(&note);
             text.push('\n');
         }
@@ -487,8 +540,8 @@ impl TypeTool {
         };
         let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
         let pages = &*self.pages;
-        let (mut guard, restarted) = session(pages).await?;
-        let s = guard.as_mut().ok_or("The browser isn't running.")?;
+        let mut ready = session(pages, None).await?;
+        let s = ready.guard.as_mut().ok_or("The browser isn't running.")?;
         if !has_page(&s.tab) {
             return Err("No page is open yet. Open one with read_page first.".into());
         }
@@ -497,8 +550,8 @@ impl TypeTool {
         let was = before(s).await;
         act::type_text(&s.tab, &found, &text).await?;
         let mut out = String::new();
-        if let Some(note) = restarted {
-            out.push_str(note);
+        if let Some(note) = ready.restarted {
+            out.push_str(&note);
             out.push('\n');
         }
         out.push_str(&format!(
@@ -507,7 +560,7 @@ impl TypeTool {
             act::value_phrase(&s.tab, &found).await
         ));
         if submit {
-            act::press_enter(&s.tab).await?;
+            s.tab.press_enter().await?;
             out.push_str("\nPressed Enter.");
         }
         out.push('\n');
@@ -619,7 +672,9 @@ mod tests {
         config.browser = Some(dir.join("no-such-browser-here"));
         let pages = Arc::new(Pages::new(config));
         let tools = crate::tools(pages.clone());
-        let out = tools[1].call(&json!({"url": "index.html"}), &ToolCtx::default()).await;
+        let out = tools[1]
+            .call(&json!({"url": "http://localhost:3000"}), &ToolCtx::default())
+            .await;
         assert!(out.is_error);
         assert!(out.text.contains("doesn't exist"), "{}", out.text);
         assert!(!pages.is_running().await);

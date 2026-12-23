@@ -124,14 +124,15 @@ Commands run in a sandbox by default. Inside it, a command sees the whole system
 only inside the project folder and the temporary folder (and any folders added under `writable` in the settings),
 except the `.git`, `.betty` and `.claude` folders in them, which are read-only; it can't reach the person's session
 (the session bus, the display, ssh-agent, gpg-agent) or local services (Docker, Podman, libvirt, snapd); and it has no
-network, unless the settings turn it on.
+network, unless the settings turn it on. What it does have is a `localhost` that only this session's commands and page
+tools share, so the model can start a server and test it (see "A private localhost" below).
 
 On Linux, Betty builds the sandbox itself. It runs each command through its own helper (`betty sandbox-exec`, which
 is how the sandbox starts, not a command for people), which, before the command starts:
 
 1. gives itself **namespaces** of its own, inside a user namespace (which lets an ordinary user make the others),
    where the system allows ordinary users to make one:
-   - a **network** with nothing in it;
+   - a **network** with nothing in it but the session's private `localhost`;
    - its own view of the **mounts**, in which the `.git`, `.betty` and `.claude` folders are made read-only (at the
      top of each writable folder and up to four levels down, such as a vendored repository's `.git`; the folder a
      worktree's or submodule's `.git` file points to, and the main repository's folder behind it; and the person's
@@ -149,14 +150,35 @@ is how the sandbox starts, not a command for people), which, before the command 
    itself, with no special rights. On kernels from 6.7 on, Landlock also stops TCP connections, and from 6.12 on it
    stops the command reaching abstract sockets (which have no file to cover, such as an X server's) or signalling
    processes outside the sandbox;
-4. installs a **seccomp** filter, which refuses network sockets (so there is no network even where a network
-   namespace isn't allowed), typing into a terminal (`TIOCSTI`), and a handful of system calls a project's commands
+4. installs a **seccomp** filter, which refuses network sockets where there is no private `localhost` (so there is no
+   network even where a network namespace isn't allowed), typing into a terminal (`TIOCSTI`), and a handful of system calls a project's commands
    never need and that could be used to get around the sandbox or reach into the kernel: tracing or reading other
    processes, mounting (the old and the new calls), joining or making user namespaces, loading kernel modules,
    keyrings, BPF, `userfaultfd`, and io_uring (which can open sockets without the system call the filter watches).
    On x86-64 it also refuses the x32 numbers of system calls, which the rest of the filter doesn't look at.
 
 These restrictions carry over to everything the command starts, and can't be lifted from inside.
+
+### A private localhost
+
+Much of what a model makes can only be tried by running it: a web app, an API, anything with a server. So the sandboxed
+commands of one session share a `localhost` of their own. A server started by one command answers the next one, and
+the page tools can open its pages. Nothing else is there:
+
+- **It isn't your computer's `localhost`.** A command that connects to `localhost:8080` finds only what this session
+  started there, never your model server, database or notebook. The other way round, the session's servers can't be
+  reached from your own browser. The same port can be in use in both without either noticing.
+- **There is no way out of it.** It has no other network interface, so neither the internet nor your home network can be
+  reached, and a command has no rights to change that.
+- **Each session has its own.** Two agents on one computer don't see each other's servers. It ends with the session,
+  and so does everything that was listening in it.
+
+It is a network namespace that Betty makes when the session starts and that a small helper process keeps open; each
+command joins it as it starts, before it gives up the right to. Where that can't be done, `betty sandbox` says so, and
+commands have no network at all, `localhost` included. Bubblewrap doesn't share it either.
+
+`localhost = false` under `[sandbox]` in the settings goes without it, and `network = true` gives commands the computer's
+own network instead.
 
 The sandbox counts as working only when all of that is in place, apart from the parts newer kernels add (TCP ports,
 abstract sockets and signals, where a network namespace keeps the first two out anyway): the mount and process
