@@ -91,7 +91,7 @@ proprietary agents.
 
 ## The licence of what you send
 
-Betty is under the [MIT licence](LICENSE). By sending a contribution you agree that it is published under that
+Betty is under the [Apache License 2.0](LICENSE). By sending a contribution you agree that it is published under that
 licence, and you confirm that you have the right to do so. You keep the copyright to your own work.
 
 ## Being decent to each other

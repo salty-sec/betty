@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/salty-sec/betty/actions/workflows/ci.yml"><img src="https://github.com/salty-sec/betty/actions/workflows/ci.yml/badge.svg?branch=main" alt="Tests on main"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-dd8449" alt="MIT licence"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache%202.0-dd8449" alt="Apache 2.0 licence"></a>
   <a href="BUILDING.md"><img src="https://img.shields.io/badge/Rust-1.88%2B-dd8449" alt="Rust 1.88 or newer"></a>
   <img src="https://img.shields.io/badge/runs%20on-Linux-5b6b79" alt="Runs on Linux">
 </p>
@@ -195,6 +195,8 @@ wiring.](https://www.scientificamerican.com/blog/voices/betty-shannon-unsung-mat
 
 ## Licence
 
-[MIT](LICENSE). Use Betty for anything, commercial products included. The one condition is that the copyright notice
-and the licence text stay with every copy, and with any substantial part of the code that you use. If you build
-something on Betty, a visible credit with a link to this page is appreciated too.
+Betty is under the [Apache License 2.0](LICENSE). Use it for anything, commercial products included. In return, the
+credit stays with the code: if you pass on Betty, or something made from its code, include the licence and what the
+[NOTICE](NOTICE) file says about where it came from, and mark the files that you changed.
+
+If you build something on Betty, a visible credit with a link to this page is appreciated too.
