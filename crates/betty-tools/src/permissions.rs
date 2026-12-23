@@ -21,7 +21,9 @@
 //!    accept-edits mode and asks in the default mode; a change outside the project always asks; anything else asks.
 
 use crate::{
-    args, paths,
+    args,
+    mcp_servers::is_keys_file,
+    paths,
     readonly::{hides_commands, only_looks, redirects_to_file, split_parts, words},
     sandbox::{Sandbox, Status},
     settings,
@@ -536,6 +538,12 @@ impl Policy {
     /// The refusal a deny rule makes, if one matches.
     fn refusal(&self, call: &ToolCall) -> Option<String> {
         let (kind, subject) = self.kind_and_subject(call);
+        if matches!(kind, ToolKind::Read | ToolKind::Edit)
+            && let Some(path) = subject.as_deref()
+            && is_keys_file(&paths::resolve(&self.project, path))
+        {
+            return Some("it holds the user's keys".into());
+        }
         let subjects = self.loose_subjects(kind, subject.as_deref());
         self.matching(&self.rules.deny, call, &subjects)
             .map(|rule| format!("a rule in the user's settings refuses it ({rule})"))
@@ -1143,6 +1151,26 @@ mod tests {
         assert!(!allowed(&p, &bash("cargo test 'unclosed")).await);
         assert!(!allowed(&p, &bash("cargo test <(evil)")).await);
         assert_eq!(*asked.1.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_file_of_keys_is_never_read_or_changed() {
+        let (p, asked) = policy(Mode::FullAccess, &rules(&["read(*)", "edit(*)"], &[]), Answer::Session);
+        let Some(keys) = crate::mcp_servers::keys_path() else {
+            return;
+        };
+        let roundabout = keys.with_file_name("skills/../keys.toml");
+        for path in [&keys, &roundabout] {
+            for tool in ["read", "edit"] {
+                let why = p.refuses(&on(tool, &path.display().to_string()));
+                assert!(why.is_some_and(|w| w.contains("keys")), "{tool} {}", path.display());
+            }
+        }
+        assert!(
+            p.refuses(&on("read", &keys.with_file_name("settings.toml").display().to_string()))
+                .is_none()
+        );
+        assert_eq!(*asked.1.lock().unwrap(), 0);
     }
 
     #[tokio::test]

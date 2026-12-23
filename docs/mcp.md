@@ -3,9 +3,82 @@
 MCP, the Model Context Protocol, is an open standard for offering tools to AI models. Betty speaks it in both
 directions: it can use the tools of MCP servers, and it can offer its own tools to other programs as an MCP server.
 
+## Finding and adding a server
+
+There is a public list of MCP servers, the [official MCP registry](https://registry.modelcontextprotocol.io). Betty can
+search it and add a server from it to your settings, so you don't have to look up how each one is started:
+
+```sh
+betty mcp search weather                    # servers with a word in their name; without a word, the whole list
+betty mcp show io.github.someone/weather    # what it is, the exact command it runs, and what it needs from you
+betty mcp add io.github.someone/weather     # asks for what it needs, shows the command, asks if you are sure, tries it
+```
+
+`betty mcp add` ends by starting the server, or connecting to it, and listing its tools. The first time, this can take a
+few minutes, because its package is downloaded. New sessions have the tools from then on. A session that is already
+running keeps the tools it started with.
+
+These look after what is in your settings:
+
+```sh
+betty mcp list
+betty mcp test weather      # start it, and say which tools it has
+betty mcp off weather       # leave it out of new sessions, without forgetting it
+betty mcp on weather
+betty mcp remove weather    # take it out, and forget its keys
+```
+
+Shannon has the same as a screen, in its settings under **Tools**.
+
+### Check before you add
+
+**Anybody can publish in the registry, and nobody checks what a server does.** The registry vouches for one thing: that
+the first part of a name, such as `io.github.someone`, belongs to whoever published it. So look at who that is, and at
+the server's source, before you add it. A server that runs on your computer runs **as you, outside Betty's sandbox**,
+with your files and your network within its reach. One that is a service somewhere else sees whatever the model sends
+to it. Each server has a licence of its own, too.
+
+Betty does what it can to keep surprises out. It shows you the whole command first, and picks the program that runs it
+by the kind of package rather than taking the entry's word for it. It writes down the exact version that you looked at,
+so a later one doesn't come in by itself: to change to it, remove the server and add it again. An entry that tries to
+have one of your own variables or keys filled in is refused.
+
+### Which servers it can use
+
+| The entry has | Betty runs it with |
+| --- | --- |
+| a package from npm | `npx`, which comes with Node.js |
+| a package from PyPI | `uvx`, which comes with uv |
+| a container image | `docker`, or `podman` |
+| a package from NuGet | `dnx`, which comes with the .NET SDK 10 |
+| an address (streamable HTTP) | nothing: it connects to it |
+
+Some entries can't be used yet, and `betty mcp show` says so and why: bundles made for other desktop apps (`.mcpb`),
+services that only speak MCP's older SSE, and packages that start a web server of their own. A service that makes you
+sign in through a browser (OAuth) can be added, but only works if it takes a key as well.
+
+### Keys
+
+A key that you give a server doesn't go into `settings.toml`, which people like to show each other. It goes into
+`keys.toml` beside it, which only you can read, and the settings say `${key:NAME}` in its place. Each server can only be
+given its own keys. The model can't read that file with its tools, and commands in the sandbox find it empty. In full
+access, commands run without the sandbox, and nothing stops them there.
+
+### Another registry
+
+The registry's search looks only at names, so try a word that would be in one. Betty keeps the answers for an hour, to go
+easy on it. It is still a preview, and its makers say that they would rather have apps use one of the registries built
+on top of it, with the same interface. To use such a registry, or your company's own, give its address in your settings:
+
+```toml
+[mcp]
+registry = "https://registry.example.com"
+```
+
 ## Using MCP servers
 
-List servers in the settings (see `settings.md`), each under a name of your choosing:
+Servers are listed in the settings (see `settings.md`), each under a name of your choosing. `betty mcp add` writes them
+there, and you can write one yourself, for a server that isn't in any registry:
 
 ```toml
 # A server Betty starts, and talks to over its standard input and output.
@@ -26,7 +99,8 @@ disabled = true
 ```
 
 `${NAME}` in a header's value is replaced by the environment variable of that name, so keys stay out of settings
-files.
+files. `${key:NAME}`, in a header, an argument, the environment or the address, is replaced by that key from the
+server's own table in `keys.toml` (see "Keys" above). A server whose key isn't there is left out, with a note.
 
 When `betty ask` starts, it connects to every server at the same time, asks each for its tools, and adds them to the
 model's list after Betty's own, named `mcp__<server>__<tool>` (for example `mcp__files__read_file`). The list is
@@ -80,7 +154,11 @@ Each call runs on its own, so a long command doesn't hold up a ping or another c
 `notifications/cancelled` (a stopped call gets no answer, as the specification asks). A client that asks for a
 protocol version Betty doesn't know is answered with 2025-06-18.
 
-To try it, a client's configuration needs only the command, for example:
+An app can offer the search and the list above as a screen of its own, as Shannon does: `search`, `show`, `add`, `list`
+and `test` print JSON with `--json`, and `add --json` reads the answers from its standard input, as one object of names
+and values, so that a key is never on a command line.
+
+To try Betty as a server, a client's configuration needs only the command, for example:
 
 ```json
 {"mcpServers": {"betty": {"command": "betty", "args": ["mcp"]}}}

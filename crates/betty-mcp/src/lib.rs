@@ -5,10 +5,12 @@
 //!   offers into a Betty tool named `mcp__<server>__<tool>`.
 //! - [`server`]: serves a list of Betty tools over standard input and output, so any MCP client (an editor, another
 //!   agent, Shannon) can use them (`betty mcp`).
+//! - [`registry`]: looks MCP servers up in a registry, and turns an entry into a [`ServerConfig`].
 //!
 //! Both speak JSON-RPC 2.0 messages, one per line on stdio, as the MCP specification lays out.
 
 pub mod client;
+pub mod registry;
 pub mod server;
 
 pub use client::{Connected, McpClient, McpTool, ServerConfig, connect_all};

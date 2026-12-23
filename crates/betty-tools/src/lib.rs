@@ -18,6 +18,7 @@
 //! - [`hooks`]: the person's own commands, run before and after tool calls, when the model finishes, and after
 //!   compaction.
 //! - [`settings`]: the user's and the project's settings files.
+//! - [`mcp_servers`]: adding MCP servers to the user's, and the file their keys are kept in.
 //!
 //! [`toolbox`] puts the tools together for one session, sharing what they share.
 
@@ -25,6 +26,7 @@ pub mod args;
 pub mod files;
 pub mod hooks;
 pub mod localnet;
+pub mod mcp_servers;
 pub mod paths;
 pub mod permissions;
 pub mod python;

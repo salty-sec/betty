@@ -20,6 +20,7 @@ use betty_models::Client;
 use betty_tools::{
     Toolbox, ToolboxOptions,
     hooks::CommandHooks,
+    mcp_servers::Servers,
     permissions::{Mode, NoOneToApprove, Policy, Prompter},
     sandbox::{SandboxPolicy, Status},
     settings,
@@ -324,24 +325,15 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         }
         abilities = Some(a);
 
-        let servers: BTreeMap<String, ServerConfig> = s
-            .mcp
-            .servers
-            .iter()
-            .filter(|(_, d)| !d.disabled)
-            .map(|(name, d)| {
-                (
-                    name.clone(),
-                    ServerConfig {
-                        command: d.command.clone(),
-                        args: d.args.clone(),
-                        env: d.env.clone(),
-                        url: d.url.clone(),
-                        headers: d.headers.clone(),
-                    },
-                )
-            })
-            .collect();
+        let mut servers: BTreeMap<String, ServerConfig> = BTreeMap::new();
+        for (name, d) in s.mcp.servers.iter().filter(|(_, d)| !d.disabled) {
+            match Servers::of_the_person().and_then(|keys| keys.with_keys(name, d)) {
+                Ok(d) => {
+                    servers.insert(name.clone(), crate::mcp::config(d));
+                }
+                Err(e) => notices.push(format!("MCP server {name} was left out: {e}")),
+            }
+        }
         if !servers.is_empty() {
             let connected = connect_all(&servers, &cwd).await;
             notices.extend(connected.notices);

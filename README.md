@@ -104,7 +104,8 @@ there yet, [your result is one of the most useful things you can send](CONTRIBUT
 - **Search the web**, through a SearXNG that you run.
 - **Try risky things elsewhere**, in a throwaway Ubuntu VM that has no network until you allow it.
 - **Look after the model server.** Betty can start it, restart it when it crashes, and hold requests while it loads.
-- **Fit in.** It uses tools from MCP servers and offers its own over MCP, reads skills in the open Agent Skills
+- **Fit in.** It uses tools from MCP servers, which `betty mcp search` finds in the public registry, and offers its own
+  over MCP. It reads skills in the open Agent Skills
   format, and runs your hooks.
 
 Each tool is offered only where it can work, so the model isn't told about things your computer can't do.

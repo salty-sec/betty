@@ -227,8 +227,8 @@ The repository is a Cargo workspace: one repository holding several Rust package
   the conformance checks.
 - `crates/betty-tools` holds Betty's own tools (commands, files, search, the todo list, questions, skills, plan
   mode), the permission modes and rules, the sandbox, hooks and the settings files.
-- `crates/betty-mcp` holds the MCP client, which brings in tools from MCP servers, and the MCP server, which offers
-  Betty's tools to other programs.
+- `crates/betty-mcp` holds the MCP client, which brings in tools from MCP servers, the MCP server, which offers Betty's
+  tools to other programs, and the search in an MCP registry.
 - `crates/betty-checks` holds the checks after each edit and before finishing; `crates/betty-memory` the notebook and
   lasting memory; `crates/betty-web` the web tools; `crates/betty-page` the page tools; `crates/betty-vm` the VMs.
 - `crates/betty` is the `betty` command, which wires all of these to your terminal, or to an app over JSON lines.

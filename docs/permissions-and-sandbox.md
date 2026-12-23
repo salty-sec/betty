@@ -207,6 +207,8 @@ session starts even if it starts in full access, so leaving full access finds it
 first in the default mode.
 
 Hooks and MCP servers run outside the sandbox: they are the person's own programs, set up in their own settings.
+The keys that MCP servers were given are in `keys.toml` beside those settings. No mode and no rule lets the file tools
+read or change that file, and in the sandbox it is covered the way sockets are, so a command finds it empty.
 
 ### What the sandbox doesn't cover yet
 

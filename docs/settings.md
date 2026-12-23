@@ -131,7 +131,11 @@ event = "after_tool"
 tools = "edit|write"
 command = "cargo fmt --quiet"
 
-# MCP servers: see mcp.md.
+# MCP servers: see mcp.md. `betty mcp add` writes them here for you.
+[mcp]
+# The registry it finds them in (your own settings only). The official one when not set.
+registry = "https://registry.modelcontextprotocol.io"
+
 [mcp.servers.files]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"]

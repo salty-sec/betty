@@ -24,8 +24,9 @@ background jobs), the todo list, questions, plan mode and skills; the permission
 which is an approver); the sandbox and its helper; hooks run as commands; and the settings files. `tools.md`,
 `permissions-and-sandbox.md`, `settings.md` and `skills-and-hooks.md` describe them from the user's side.
 
-**`betty-mcp`** holds the MCP client (each tool from an MCP server becomes a Betty tool) and the MCP server (Betty's
-tools for other programs). See `mcp.md`.
+**`betty-mcp`** holds the MCP client (each tool from an MCP server becomes a Betty tool), the MCP server (Betty's
+tools for other programs) and `registry`, which looks servers up in an MCP registry and turns an entry into a command or
+an address. What is added is written into the person's settings by `mcp_servers` in `betty-tools`. See `mcp.md`.
 
 **`betty-checks`** is a set of hooks: the syntax checks after each edit and the finish check (`checks.md`).
 **`betty-memory`** holds the notebook (a tool, and a hook that keeps it through compaction) and lasting memory
