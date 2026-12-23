@@ -137,12 +137,12 @@ async fn heading(pages: &Pages, s: &Session, notes: &[Option<String>]) -> String
 }
 
 /// The problems logged since `mark`, as lines for the model, and mark them reported.
-fn problems(s: &mut Session, mark: u64, empty: &str) -> String {
+fn problems(pages: &Pages, s: &mut Session, mark: u64, empty: &str) -> String {
     let (entries, url) = s.tab.snapshot(|st| (st.since(mark), st.url.clone()));
     s.reported = s.tab.mark();
     let mut out = problem_lines(&entries, empty);
     if url.starts_with("file:") && entries.iter().any(|e| needs_a_server(&e.text)) {
-        out.push_str(FILE_CORS_HINT);
+        out.push_str(pages.file_hint());
     }
     out
 }
@@ -152,6 +152,17 @@ fn problems(s: &mut Session, mark: u64, empty: &str) -> String {
 pub(crate) const FILE_CORS_HINT: &str = "\nPages opened as files can't load modules or use fetch(). Serve the folder \
      instead (for example python3 -m http.server 8000, left running in the background) and open \
      http://localhost:8000/.";
+
+/// The same where a server the model starts can't be opened.
+pub(crate) const FILE_NO_SERVER_HINT: &str = "\nPages opened as files can't load modules or use fetch(), and a server \
+     you start can't be opened on this computer. Unless the page can do without them, finish it and say that it \
+     wasn't checked in a browser, and why.";
+
+/// Said instead of "start the server" where that can't help.
+pub(crate) const NO_SERVERS: &str = "A server you start can't be opened on this computer: the system doesn't let the \
+     sandbox give your commands a localhost of their own, so each has an empty network. Open the page as a file \
+     instead (index.html, say). If it only works from a server, finish it and say that it wasn't checked in a browser, \
+     and why.";
 
 /// Whether a problem on a page opened as a file is one of those, in the words of either kind of browser.
 pub(crate) fn needs_a_server(problem: &str) -> bool {
@@ -263,7 +274,12 @@ impl LookAtPageTool {
             });
         }
         text.push('\n');
-        text.push_str(&problems(s, mark, "No console errors, exceptions or failed requests."));
+        text.push_str(&problems(
+            pages,
+            s,
+            mark,
+            "No console errors, exceptions or failed requests.",
+        ));
         Ok(ToolOutput::ok(text).with_image(Image {
             media_type: shot.media_type.to_string(),
             data: shot.data,
@@ -345,7 +361,7 @@ impl ReadPageTool {
             }
             text.push_str(". A selector reaches anything further down.]\n");
         }
-        let found = problems(s, mark, "");
+        let found = problems(pages, s, mark, "");
         if !found.is_empty() {
             text.push('\n');
             text.push_str(&found);
@@ -438,7 +454,7 @@ async fn what_changed(pages: &Pages, s: &mut Session, was: Before) -> Result<Str
             "The page's text didn't change.".to_string()
         });
     }
-    let found = problems(s, was.mark, "");
+    let found = problems(pages, s, was.mark, "");
     if !found.is_empty() {
         out.push(found);
     }

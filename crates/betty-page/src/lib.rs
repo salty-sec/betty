@@ -51,6 +51,9 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(3);
 pub trait Containment: Send + Sync {
     /// Whether the session's commands share a private `localhost` now.
     fn has_localhost(&self) -> bool;
+    /// Whether a server that a command starts can be opened at all: in the private `localhost`, or in the computer's
+    /// where commands have that. Not so where the system lets the sandbox give each command only an empty network.
+    fn servers_can_be_opened(&self) -> bool;
     /// Whether a server listens on this port of the private `localhost`.
     fn serves(&self, port: u16) -> bool;
     /// Whether one listens on this port of the computer's own `localhost`.
@@ -248,7 +251,7 @@ impl Pages {
             problems.push("the page moved itself somewhere the page tools may not show (outside the project)".into());
         }
         if problems.iter().any(|p| tools::needs_a_server(p)) {
-            problems.push(tools::FILE_CORS_HINT.trim().to_string());
+            problems.push(self.file_hint().trim().to_string());
         }
         Ok(problems)
     }
@@ -298,15 +301,36 @@ impl Pages {
         }
     }
 
-    /// Why the page at `address` can't be opened: its server is in the private `localhost`, and the browser turned out
-    /// not to run there. None when that isn't so. Without this, the page would seem to have no server.
+    /// Whether the model can open pages from a server it starts.
+    fn servers_can_be_opened(&self) -> bool {
+        self.containment.as_ref().is_none_or(|c| c.servers_can_be_opened())
+    }
+
+    /// What to add when a page opened as a file needs a server.
+    fn file_hint(&self) -> &'static str {
+        if self.servers_can_be_opened() {
+            tools::FILE_CORS_HINT
+        } else {
+            tools::FILE_NO_SERVER_HINT
+        }
+    }
+
+    /// Why the page at `address` can't be opened: no server a command starts can be, or this one is in the private
+    /// `localhost`, and the browser turned out not to run there. None when that isn't so. Without this, the page would
+    /// seem to have no server, and the model would go on starting it.
     fn out_of_reach(&self, address: &Url) -> Option<String> {
-        let why = self.uncontained.lock().ok()?.clone()?;
         let c = self.containment.as_ref()?;
         let Some(rules::Scope::Server { port }) = rules::Scope::of(address) else {
             return None;
         };
-        (c.serves(port) && !c.computer_serves(port)).then(|| {
+        if c.computer_serves(port) {
+            return None;
+        }
+        if !c.servers_can_be_opened() {
+            return Some(tools::NO_SERVERS.into());
+        }
+        let why = self.uncontained.lock().ok()?.clone()?;
+        c.serves(port).then(|| {
             format!(
                 "The server at {address} is running, but the browser can't get to it: it didn't start inside the \
                  sandbox your commands run in. Open the page as a file instead, if it is one. (What went wrong: {why})"

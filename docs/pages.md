@@ -153,6 +153,10 @@ computer, Betty starts it without: pages opened from files and from your own ser
 model started in the sandbox can't be reached, and the report says so. With Firefox, a page that puts a file from
 outside the project in a frame is then not shown at all.
 
+Where the system doesn't let Betty make a private `localhost` (Ubuntu as installed, for one:
+`permissions-and-sandbox.md` says what changes that), each command has an empty network and no server the model starts
+can be opened. The tools say so rather than asking for the server to be started, and pages opened from files still work.
+
 Dialogs are answered so the page doesn't stop: `alert` and "leave this page?" are accepted; `confirm` and `prompt`
 are dismissed (the cautious answer). Each is listed in the report. Links and `window.open` that would open a new tab
 open in the same tab, since the tools look at one tab only.

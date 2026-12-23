@@ -84,15 +84,21 @@ async fn call(pages: &Arc<Pages>, tool: &str, args: Value) -> ToolOutput {
     out
 }
 
-/// A sandbox that has a private localhost with a server on every port, and can't hold a browser.
-struct NoRoom;
+/// A sandbox that can't hold a browser: with a private localhost that has a server on every port, or with an empty
+/// network for each command.
+struct NoRoom {
+    localhost: bool,
+}
 
 impl betty_page::Containment for NoRoom {
     fn has_localhost(&self) -> bool {
-        true
+        self.localhost
+    }
+    fn servers_can_be_opened(&self) -> bool {
+        self.localhost
     }
     fn serves(&self, _port: u16) -> bool {
-        true
+        self.localhost
     }
     fn computer_serves(&self, _port: u16) -> bool {
         false
@@ -121,7 +127,7 @@ async fn a_browser_that_does_not_start_contained_still_shows_the_project_s_files
         let mut config = PageConfig::new(&dir);
         config.browser = Some(browser);
         config.sandbox = Some(false);
-        let pages = Arc::new(Pages::contained(config, Arc::new(NoRoom)));
+        let pages = Arc::new(Pages::contained(config, Arc::new(NoRoom { localhost: true })));
         for _ in 0..2 {
             let out = call(&pages, "read_page", json!({"url": "http://localhost:8000/"})).await;
             assert!(out.is_error && out.text.contains("can't get to it"), "{}", out.text);
@@ -136,6 +142,35 @@ async fn a_browser_that_does_not_start_contained_still_shows_the_project_s_files
             assert!(out.is_error || out.text.contains("not this page's own"), "{}", out.text);
         }
         let _ = std::fs::remove_file(&secret);
+        pages.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn where_no_server_can_be_opened_the_model_is_not_told_to_start_one() {
+    for browser in browsers() {
+        let dir = project("no-servers");
+        std::fs::write(
+            dir.join("fetch.html"),
+            "<!doctype html><title>Fetch</title><script>fetch('data.json')</script>",
+        )
+        .unwrap();
+        std::fs::write(dir.join("data.json"), "{}").unwrap();
+        let mut config = PageConfig::new(&dir);
+        config.browser = Some(browser);
+        config.sandbox = Some(false);
+        let pages = Arc::new(Pages::contained(config, Arc::new(NoRoom { localhost: false })));
+        for (tool, url) in [("read_page", "http://localhost:8000/"), ("look_at_page", "fetch.html")] {
+            let out = call(&pages, tool, json!({"url": url})).await;
+            assert!(out.text.contains("can't be opened on this computer"), "{}", out.text);
+            assert!(
+                !out.text.contains("Start the server first") && !out.text.contains("http.server"),
+                "{}",
+                out.text
+            );
+        }
+        let out = call(&pages, "read_page", json!({"url": "clean.html"})).await;
+        assert!(!out.is_error && out.text.contains("Fine."), "{}", out.text);
         pages.shutdown().await;
     }
 }

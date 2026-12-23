@@ -72,6 +72,9 @@ impl Containment for PageSandbox {
     fn has_localhost(&self) -> bool {
         self.0.has_localhost()
     }
+    fn servers_can_be_opened(&self) -> bool {
+        self.0.has_localhost() || !self.0.empties_network()
+    }
     fn serves(&self, port: u16) -> bool {
         self.0.serves(port)
     }

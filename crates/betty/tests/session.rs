@@ -241,8 +241,9 @@ fn computer_server(page: &'static str) -> u16 {
 #[test]
 fn a_page_on_a_server_the_model_started_can_be_looked_at() {
     let browsers = browsers();
-    if browsers.is_empty() || !sandbox_works(&Place::new("page-check")) {
-        eprintln!("skipped: no browser, or the sandbox can't start on this machine");
+    let said = Place::new("page-check").betty().arg("sandbox").output().unwrap().stderr;
+    if browsers.is_empty() || !String::from_utf8_lossy(&said).contains("a private localhost, shared") {
+        eprintln!("skipped: no browser, or the sandbox can't make a private localhost on this machine");
         return;
     }
     std::thread::scope(|scope| {

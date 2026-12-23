@@ -313,6 +313,9 @@ impl Process {
                         },
                     ])
                     .map_err(|e| cleanup(format!("Couldn't hand the pipes to the browser: {e}.")))?;
+                // Google Chrome keeps its crash reports with the person's own profile whatever profile it is given, and
+                // doesn't start where it can't write there.
+                command.env("BREAKPAD_DUMP_LOCATION", profile.join("crashes"));
                 pipes = Some(Pipes {
                     to_browser,
                     from_browser,

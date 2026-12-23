@@ -228,6 +228,12 @@ impl Sandbox {
         self.localhost().is_some()
     }
 
+    /// Whether commands run without the computer's network now: what one of them serves there is out of reach, except
+    /// in the session's private localhost.
+    pub fn empties_network(&self) -> bool {
+        self.backend().is_some() && !self.policy.network
+    }
+
     /// Whether a server is listening on `port` of the session's private localhost.
     pub fn serves(&self, port: u16) -> bool {
         self.localhost().is_some_and(|net| net.listening(port))
