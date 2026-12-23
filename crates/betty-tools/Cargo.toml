@@ -27,7 +27,8 @@ landlock = "0.4"
 seccompiler = "0.5"
 # term, fs and poll: the serial tool sets up ports with termios and waits for their bytes with poll. mount: the
 # sandbox's own mounts, which make .git and .betty read-only and hide local services' sockets.
-nix = { version = "0.30", features = ["sched", "signal", "process", "user", "term", "fs", "poll", "mount"] }
+# socket: switching on the loopback interface of the sandbox's private localhost, over netlink.
+nix = { version = "0.30", features = ["sched", "signal", "process", "user", "term", "fs", "poll", "mount", "socket"] }
 libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]

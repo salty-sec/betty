@@ -293,6 +293,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             }
         }
         policy.network = s.sandbox.network.unwrap_or(false);
+        policy.localhost = s.sandbox.localhost.unwrap_or(true);
         let k = toolbox(ToolboxOptions {
             project: cwd.clone(),
             sandbox: policy,
@@ -927,7 +928,7 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
                 session.say(&format!(
                     "Sandbox {state}\nCommands may write in: {}\nNetwork: {}",
                     writable.join(", "),
-                    if p.network { "allowed" } else { "none" }
+                    network_words(&k.sandbox)
                 ));
             }
             None => session.say("There are no tools in this session."),
@@ -1109,6 +1110,7 @@ pub async fn serve_mcp(no_sandbox: bool) -> ExitCode {
     let mut policy = SandboxPolicy::for_project(&cwd);
     policy.writable.extend(s.writable());
     policy.network = s.sandbox.network.unwrap_or(false);
+    policy.localhost = s.sandbox.localhost.unwrap_or(true);
     let k = toolbox(ToolboxOptions {
         project: cwd.clone(),
         sandbox: policy,
@@ -1237,6 +1239,17 @@ fn shell_join(words: &[String]) -> String {
         .join(" ")
 }
 
+/// What sandboxed commands may reach over the network, for the person.
+fn network_words(sandbox: &betty_tools::sandbox::Sandbox) -> &'static str {
+    if sandbox.policy().network {
+        "allowed"
+    } else if sandbox.has_localhost() {
+        "none, but a private localhost that only this session's commands and page tools share"
+    } else {
+        "none"
+    }
+}
+
 /// `betty sandbox`: check the sandbox and say what it allows, or run a command inside it.
 pub async fn sandbox(command: Vec<String>) -> ExitCode {
     let cwd = current_dir();
@@ -1245,6 +1258,7 @@ pub async fn sandbox(command: Vec<String>) -> ExitCode {
     let mut policy = SandboxPolicy::for_project(&cwd);
     policy.writable.extend(s.writable());
     policy.network = s.sandbox.network.unwrap_or(false);
+    policy.localhost = s.sandbox.localhost.unwrap_or(true);
     let sb = betty_tools::sandbox::Sandbox::new(policy.clone(), std::env::current_exe().ok(), true);
     let status = sb.start().await;
     let writable: Vec<String> = policy.writable.iter().map(|w| w.display().to_string()).collect();
@@ -1256,7 +1270,7 @@ pub async fn sandbox(command: Vec<String>) -> ExitCode {
     eprintln!(
         "Commands may write in: {}\nNetwork: {}",
         writable.join(", "),
-        if policy.network { "allowed" } else { "none" }
+        network_words(&sb)
     );
     if command.is_empty() {
         return if matches!(status, Status::Ready { .. }) {

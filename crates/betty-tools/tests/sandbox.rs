@@ -40,23 +40,31 @@ impl Drop for Dir {
     }
 }
 
-/// The `betty` program: `BETTY_BIN`, or the one in the folder above this test's own (`target/debug/betty`).
+/// The `betty` program: `BETTY_BIN`, or the one in a folder above this test's own (`target/debug/betty`; how far
+/// above depends on cargo's version).
 fn betty() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("BETTY_BIN") {
         return Some(PathBuf::from(p));
     }
     let exe = std::env::current_exe().ok()?;
-    let p = exe.parent()?.parent()?.join("betty");
-    p.is_file().then_some(p)
+    exe.ancestors()
+        .skip(1)
+        .take(6)
+        .map(|dir| dir.join("betty"))
+        .find(|p| p.is_file())
 }
 
 /// A sandbox for `project` that fully works, or None (and the test is skipped) where there is none here.
 async fn sandbox(project: &Path) -> Option<Sandbox> {
+    sandbox_with(SandboxPolicy::for_project(project)).await
+}
+
+async fn sandbox_with(policy: SandboxPolicy) -> Option<Sandbox> {
     let Some(helper) = betty() else {
         eprintln!("skipped: no betty program was built next to the tests");
         return None;
     };
-    let sb = Sandbox::new(SandboxPolicy::for_project(project), Some(helper), true);
+    let sb = Sandbox::new(policy, Some(helper), true);
     match sb.start().await {
         Status::Ready { how } if how.starts_with("Betty's own sandbox") => Some(sb),
         other => {
@@ -184,7 +192,11 @@ async fn what_a_command_starts_ends_with_it_and_its_exit_code_and_input_come_thr
 #[tokio::test]
 async fn refused_system_calls_and_the_network_are_refused() {
     let d = Dir::new("calls");
-    let Some(sb) = sandbox(d.path()).await else { return };
+    // Without the private localhost, where every network socket is refused.
+    let mut policy = SandboxPolicy::for_project(d.path());
+    policy.localhost = false;
+    let Some(sb) = sandbox_with(policy).await else { return };
+    assert!(!sb.has_localhost());
     let (_, out) = run(
         &sb,
         d.path(),
@@ -423,4 +435,176 @@ async fn python_in_the_sandbox_is_interrupted_and_keeps_its_state() {
         out.text
     );
     py.stop();
+}
+
+/// Answers every connection with one line. Bash can't listen, and Python may not be installed: `betty` itself is
+/// there, but only connects; so the server is Python's, and the test is skipped without it.
+const SERVER: &str = "import socket\n\
+s = socket.create_server(('127.0.0.1', 0))\n\
+print(s.getsockname()[1], flush=True)\n\
+while True:\n\
+\x20c, _ = s.accept()\n\
+\x20c.sendall(b'hello from the session\\n')\n\
+\x20c.close()\n";
+
+/// A script that says what answers on a port of `localhost`.
+fn ask(port: u16) -> String {
+    format!("(exec 3<>/dev/tcp/127.0.0.1/{port} && cat <&3) 2>&1 | head -1")
+}
+
+#[tokio::test]
+async fn a_session_s_commands_share_a_localhost_nothing_else_is_on() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    if betty_tools::sandbox::which("python3").is_none() {
+        eprintln!("skipped: python3 isn't installed");
+        return;
+    }
+    let d = Dir::new("localhost");
+    let Some(sb) = sandbox(d.path()).await else { return };
+    let Some(other) = sandbox(d.path()).await else { return };
+    assert!(sb.has_localhost() && other.has_localhost());
+    std::fs::write(d.path().join("server.py"), SERVER).unwrap();
+    let mut server = sb
+        .command("exec python3 server.py", d.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+
+    // Another command of the session reaches it, and Betty sees it and can connect to it.
+    assert!(
+        run(&sb, d.path(), &ask(port), &[])
+            .await
+            .1
+            .contains("hello from the session")
+    );
+    assert!(sb.serves(port) && !other.serves(port));
+    let mut relay = tokio::process::Command::from(sb.connect(port).unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut got = String::new();
+    relay.stdout.take().unwrap().read_to_string(&mut got).await.unwrap();
+    assert_eq!(got, "hello from the session\n");
+    drop(relay.stdin.take());
+    relay.wait().await.unwrap();
+
+    // Another session doesn't, and neither does the computer itself.
+    let (_, out) = run(&other, d.path(), &ask(port), &[]).await;
+    assert!(!out.contains("hello"), "{out}");
+    assert!(!betty_tools::localnet::computer_listening(port));
+
+    // What listens on the computer isn't there, and the network can't be changed or left.
+    let mine = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let outside = mine.local_addr().unwrap().port();
+    assert!(betty_tools::localnet::computer_listening(outside) && !sb.serves(outside));
+    let (_, out) = run(
+        &sb,
+        d.path(),
+        &format!(
+            "(exec 3<>/dev/tcp/127.0.0.1/{outside}) 2>/dev/null && echo CONNECTED; \
+             (exec 3<>/dev/tcp/192.0.2.1/80) 2>/dev/null && echo OUT; \
+             unshare -U true 2>/dev/null && echo NEW-USER-NAMESPACE; \
+             nsenter -t {} -n true 2>/dev/null && echo LEFT; echo done",
+            std::process::id()
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(out.trim(), "done", "{out}");
+}
+
+#[tokio::test]
+async fn the_localhost_ends_with_the_sandbox_and_a_lost_one_is_replaced() {
+    let d = Dir::new("holder");
+    let Some(sb) = sandbox(d.path()).await else { return };
+    // The holder is this process's child, started with --hold-localhost.
+    let holders = || -> Vec<i32> {
+        let me = std::process::id().to_string();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+            .filter(|pid| {
+                let read = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
+                read("cmdline").contains("--hold-localhost")
+                    && read("stat").rsplit(") ").next().and_then(|s| s.split(' ').nth(1)) == Some(me.as_str())
+            })
+            .collect()
+    };
+    let before = holders();
+    let inode = |out: String| out.trim().to_string();
+    let first = inode(run(&sb, d.path(), "readlink /proc/self/ns/net", &[]).await.1);
+    let again = inode(run(&sb, d.path(), "readlink /proc/self/ns/net", &[]).await.1);
+    assert_eq!(first, again);
+    // Whichever of the holders is this sandbox's (tests run side by side, each with its own), it is the one whose
+    // network the commands are in.
+    let mine = before
+        .into_iter()
+        .find(|pid| std::fs::read_link(format!("/proc/{pid}/ns/net")).is_ok_and(|l| l.to_string_lossy() == first))
+        .expect("no holder has the network the commands are in");
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(mine), nix::sys::signal::Signal::SIGKILL).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (code, next) = run(&sb, d.path(), "readlink /proc/self/ns/net", &[]).await;
+    assert_eq!(code, 0, "{next}");
+    assert!(next.starts_with("net:[") && next.trim() != first, "{next}");
+    let left = holders()
+        .into_iter()
+        .find(|pid| std::fs::read_link(format!("/proc/{pid}/ns/net")).is_ok_and(|l| l.to_string_lossy() == next.trim()))
+        .unwrap();
+    drop(sb);
+    assert!(!Path::new(&format!("/proc/{left}/ns/net")).exists());
+}
+
+#[tokio::test]
+async fn a_contained_browser_reads_only_what_it_is_given() {
+    let d = Dir::new("contained");
+    let (site, own, private) = (d.path().join("site"), d.path().join("own"), d.path().join("private"));
+    for p in [&site, &own, &private] {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::write(p.join("file"), p.display().to_string()).unwrap();
+    }
+    let Some(sb) = sandbox(d.path()).await else { return };
+    // A shell stands in for the browser.
+    for private_network in [true, false] {
+        let mut c = sb
+            .browser(
+                Path::new("/bin/sh"),
+                std::slice::from_ref(&site),
+                std::slice::from_ref(&own),
+                private_network,
+            )
+            .unwrap();
+        let out = c
+            .arg("-c")
+            .arg(format!(
+                "cat {0}/file && echo; cat {1}/file; echo; echo x > {1}/new && echo wrote-own; \
+                 cat {2}/file && echo READ-PRIVATE; echo x > {0}/new && echo WROTE-SITE; \
+                 ls /home /root 2>/dev/null; readlink /proc/self/ns/net",
+                site.display(),
+                own.display(),
+                private.display()
+            ))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(&*site.display().to_string()) && text.contains("wrote-own"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains("READ-PRIVATE") && !text.contains("WROTE-SITE"), "{text}");
+        // Its network is the session's, or the computer's own.
+        let here = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let there = text.lines().last().unwrap_or_default();
+        assert_eq!(there == here.to_string_lossy(), !private_network, "{text}");
+    }
 }

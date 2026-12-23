@@ -1,33 +1,40 @@
 //! The sandbox commands run in.
 //!
 //! By default every command the model runs sees the whole system read-only, can write only inside the project (and
-//! the temporary folder), and has no network. The person can let it out (full access), and can widen it in their
-//! settings: more folders to write, or the network on.
+//! the temporary folder), and has no network but a private `localhost` that only this session's commands share
+//! (`localnet.rs`), so a server started in one command can be tried from the next. The person can let it out (full
+//! access), and can widen it in their settings: more folders to write, or the network on.
 //!
 //! On Linux there are two ways to build it, tried in this order:
 //!
 //! 1. **Betty's own helper.** Betty runs the command through itself (`betty sandbox-exec`), which, before starting
-//!    the command, gives itself namespaces of its own (where the system allows it): a network with nothing in it;
+//!    the command, gives itself namespaces of its own (where the system allows it): a network with nothing in it
+//!    but the session's own `localhost`;
 //!    its own view of the mounts, in which the `.git`, `.betty` and `.claude` folders are read-only and the sockets
 //!    of the person's session and of local services (the session bus, Docker, the display, ssh-agent) are hidden;
 //!    and its own process numbers, so that everything the command starts ends with it. It then restricts which
 //!    files may be written with Landlock (and on newer kernels which TCP ports may be reached, and which abstract
-//!    sockets and processes outside may be reached), and installs a seccomp filter that refuses network sockets,
-//!    typing into a terminal, and a handful of system calls a project's commands never need (tracing other
+//!    sockets and processes outside may be reached), and installs a seccomp filter that refuses network sockets
+//!    (except in the session's own network), typing into a terminal, and a handful of system calls a project's
+//!    commands never need (tracing other
 //!    processes, mounting, new user namespaces, loading kernel modules, io_uring). Landlock needs no special
 //!    rights, so this works for an ordinary user on any recent kernel.
 //! 2. **Bubblewrap**, when it is installed and the helper can't do all of that (a kernel without Landlock, or an
-//!    old one), with the helper's seccomp filter inside it.
+//!    old one), with the helper's seccomp filter inside it. There is no private `localhost` then.
+//!
+//! The page tools' browser runs through the helper too ([`Sandbox::browser`]), so that it can open what the session's
+//! servers serve, and so that it can read only the project and the system, and write only its own profile.
 //!
 //! Before the first command, Betty checks that one of them really works ([`Sandbox::start`]). When neither works
 //! fully (no namespaces allowed, or a Landlock too old to stop files being emptied), commands still run inside the
 //! parts that work, but ask first, and Betty says why. When nothing works, Betty says so plainly and asks before
 //! every command, because a command would then run outside it. It never falls back silently.
 
+use crate::localnet::LocalNet;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::RwLock,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -38,10 +45,13 @@ pub struct SandboxPolicy {
     pub writable: Vec<PathBuf>,
     /// The command may use the network.
     pub network: bool,
+    /// Without the network: give the session's commands a `localhost` of their own, which nothing outside the session
+    /// is on.
+    pub localhost: bool,
 }
 
 impl SandboxPolicy {
-    /// The usual policy: write in the project and the temporary folders, no network.
+    /// The usual policy: write in the project and the temporary folders, no network but a private localhost.
     pub fn for_project(project: &Path) -> Self {
         let mut writable = vec![project.to_path_buf()];
         for tmp in [PathBuf::from("/tmp"), std::env::temp_dir()] {
@@ -52,6 +62,7 @@ impl SandboxPolicy {
         SandboxPolicy {
             writable,
             network: false,
+            localhost: true,
         }
     }
 }
@@ -96,6 +107,8 @@ struct Inner {
     /// Switched on now (full access switches it off).
     enabled: bool,
     found: Option<Found>,
+    /// The session's private localhost, once the check has made one.
+    localhost: Option<Arc<LocalNet>>,
 }
 
 /// The sandbox for one session.
@@ -117,6 +130,7 @@ impl Sandbox {
                 configured: enabled,
                 enabled,
                 found: None,
+                localhost: None,
             }),
         }
     }
@@ -130,9 +144,11 @@ impl Sandbox {
     pub async fn start(&self) -> Status {
         let wanted = self.inner.read().is_ok_and(|i| i.configured || i.enabled);
         if wanted {
-            let found = self.probe().await;
+            let localhost = self.make_localhost();
+            let (found, localhost) = self.probe(localhost).await;
             if let Ok(mut inner) = self.inner.write() {
                 inner.found = Some(found);
+                inner.localhost = localhost;
             }
         }
         self.status()
@@ -185,6 +201,89 @@ impl Sandbox {
         }
     }
 
+    /// A private localhost for this session's commands, where they get one and it can be made. Checking again keeps
+    /// the one there is, with the servers in it.
+    fn make_localhost(&self) -> Result<Arc<LocalNet>, String> {
+        if let Some(net) = self.inner.read().ok().and_then(|i| i.localhost.clone()) {
+            return Ok(net);
+        }
+        if !cfg!(target_os = "linux") || self.policy.network || !self.policy.localhost {
+            return Err(String::new());
+        }
+        let helper = self.helper.as_ref().ok_or("it needs Betty's own program")?;
+        LocalNet::start(helper).map(Arc::new)
+    }
+
+    /// The process to join for the session's private localhost, when commands run in it now.
+    fn localhost(&self) -> Option<Arc<LocalNet>> {
+        let inner = self.inner.read().ok()?;
+        if !inner.enabled || !matches!(&inner.found, Some(Found::Working { .. } | Found::Partial { .. })) {
+            return None;
+        }
+        inner.localhost.clone()
+    }
+
+    /// Whether this session's commands share a `localhost` of their own now.
+    pub fn has_localhost(&self) -> bool {
+        self.localhost().is_some()
+    }
+
+    /// Whether a server is listening on `port` of the session's private localhost.
+    pub fn serves(&self, port: u16) -> bool {
+        self.localhost().is_some_and(|net| net.listening(port))
+    }
+
+    /// The start of a command that runs a browser, `program`, contained: it may read only the system's own folders and
+    /// `read`, and write only in `write`. Add the browser's own arguments to it. With `private`, it is in the
+    /// session's private localhost; without, it has the computer's network. None when Betty's helper can't do that
+    /// here, or there is no private localhost now.
+    ///
+    /// The browser keeps its own sandbox for the pages it shows, which needs a few things a command is refused (user
+    /// namespaces of its own), so the seccomp filter lets those through.
+    pub fn browser(
+        &self,
+        program: &Path,
+        read: &[PathBuf],
+        write: &[PathBuf],
+        private: bool,
+    ) -> Option<std::process::Command> {
+        let helper = match &self.inner.read().ok()?.found {
+            Some(Found::Working {
+                backend: Backend::Helper(helper),
+                ..
+            }) => helper.clone(),
+            _ => return None,
+        };
+        let mut c = std::process::Command::new(helper);
+        c.args(["sandbox-exec", "--browser"]);
+        if private {
+            c.arg("--localhost").arg(self.localhost()?.pid()?.to_string());
+        } else {
+            c.arg("--network");
+        }
+        for r in read {
+            c.arg("--read").arg(r);
+        }
+        for w in write {
+            c.arg("--write").arg(w);
+        }
+        for name in secret_variables() {
+            c.env_remove(name);
+        }
+        c.arg("--").arg(program);
+        Some(c)
+    }
+
+    /// A command that connects its standard input and output to `port` of the session's private localhost. None when
+    /// there isn't one now.
+    pub fn connect(&self, port: u16) -> Option<std::process::Command> {
+        let pid = self.localhost()?.pid()?;
+        let mut c = std::process::Command::new(self.helper.as_ref()?);
+        c.args(["sandbox-exec", "--localhost", &pid.to_string()])
+            .args(["--connect", &port.to_string()]);
+        Some(c)
+    }
+
     /// The command that runs `script` with the shell in `cwd`: inside the sandbox when it is switched on and works
     /// (fully, or partly), as it is otherwise. Whether it may run without asking is the permission policy's decision,
     /// made before this.
@@ -193,7 +292,11 @@ impl Sandbox {
         let mut cmd = match self.backend() {
             Some(Backend::Helper(helper)) => {
                 let mut c = tokio::process::Command::new(helper);
-                c.args(helper_args(&self.policy)).arg(&shell).arg("-c").arg(script);
+                let localhost = self.localhost().and_then(|net| net.pid());
+                c.args(helper_args(&self.policy, localhost))
+                    .arg(&shell)
+                    .arg("-c")
+                    .arg(script);
                 c
             }
             Some(Backend::Bubblewrap { bwrap, filter }) => {
@@ -220,28 +323,55 @@ impl Sandbox {
         cmd
     }
 
-    async fn probe(&self) -> Found {
+    /// Try each way of building the sandbox. The helper is tried inside the private localhost where there is one,
+    /// and without it when that doesn't work; what is returned with the finding is the localhost commands will get.
+    async fn probe(&self, localhost: Result<Arc<LocalNet>, String>) -> (Found, Option<Arc<LocalNet>>) {
         if !cfg!(target_os = "linux") {
-            return Found::Failed {
-                why: "the sandbox is only built for Linux so far (on a Mac it will use the system's own sandbox \
-                      profiles, in a later version)"
-                    .into(),
-            };
+            let why = "the sandbox is only built for Linux so far (on a Mac it will use the system's own sandbox \
+                       profiles, in a later version)";
+            return (Found::Failed { why: why.into() }, None);
         }
+        let mut without = localhost.as_ref().err().cloned().unwrap_or_default();
+        if let (Ok(net), Some(helper)) = (localhost, &self.helper)
+            && let Some(pid) = net.pid()
+        {
+            match run_probe(self.helper_probe(helper, Some(pid))).await {
+                Ok(text) => {
+                    let report = Report::parse(&text);
+                    if report.shortfall().is_none() && report.network == "localhost" {
+                        let found = Found::Working {
+                            how: report.describe(self.policy.network, ""),
+                            backend: Backend::Helper(helper.clone()),
+                        };
+                        return (found, Some(net));
+                    }
+                }
+                Err(why) => without = why,
+            }
+        }
+        (self.probe_without_localhost(&without).await, None)
+    }
+
+    fn helper_probe(&self, helper: &Path, localhost: Option<u32>) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new(helper);
+        c.args(helper_args(&self.policy, localhost))
+            .arg("true")
+            .env("BETTY_SANDBOX_REPORT", "1");
+        c
+    }
+
+    /// `no_localhost` says why there is no private localhost, where one was wanted (empty where it wasn't).
+    async fn probe_without_localhost(&self, no_localhost: &str) -> Found {
         let mut reasons = Vec::new();
         let mut partial = None;
         if let Some(helper) = &self.helper {
-            let mut c = tokio::process::Command::new(helper);
-            c.args(helper_args(&self.policy))
-                .arg("true")
-                .env("BETTY_SANDBOX_REPORT", "1");
-            match run_probe(c).await {
+            match run_probe(self.helper_probe(helper, None)).await {
                 Ok(text) => {
                     let report = Report::parse(&text);
                     match report.shortfall() {
                         None => {
                             return Found::Working {
-                                how: report.describe(self.policy.network),
+                                how: report.describe(self.policy.network, no_localhost),
                                 backend: Backend::Helper(helper.clone()),
                             };
                         }
@@ -374,8 +504,12 @@ const NESTED_BUDGET: usize = 2_000;
 /// that the person works in.
 const NESTED_SKIP: [&str; 2] = ["node_modules", "target"];
 
-fn helper_args(policy: &SandboxPolicy) -> Vec<String> {
+/// The helper's arguments for a command. `localhost` is the process whose private localhost it joins.
+fn helper_args(policy: &SandboxPolicy, localhost: Option<u32>) -> Vec<String> {
     let mut a = vec!["sandbox-exec".to_string()];
+    if let Some(pid) = localhost {
+        a.extend(["--localhost".to_string(), pid.to_string()]);
+    }
     for w in &policy.writable {
         a.push("--write".into());
         a.push(w.display().to_string());
@@ -462,7 +596,7 @@ async fn run_probe(mut c: tokio::process::Command) -> Result<String, String> {
     }
 }
 
-/// What the helper reports when asked (`network=namespace mounts=yes pid=yes landlock=fully abi=7 scope=yes`).
+/// What the helper reports when asked (`network=localhost mounts=yes pid=yes landlock=fully abi=7 scope=yes`).
 #[derive(Debug, Default, PartialEq)]
 struct Report {
     landlock: String,
@@ -512,8 +646,9 @@ impl Report {
         if gaps.is_empty() { None } else { Some(gaps.join("; ")) }
     }
 
-    /// The report in words for the person.
-    fn describe(&self, network: bool) -> String {
+    /// The report in words for the person. `no_localhost` says why commands have no private localhost, where they
+    /// should have had one.
+    fn describe(&self, network: bool, no_localhost: &str) -> String {
         let files = if self.landlock == "fully" {
             "Landlock limits writing to the allowed folders"
         } else {
@@ -528,7 +663,16 @@ impl Report {
             "network allowed by your settings".to_string()
         } else {
             match self.network.as_str() {
-                "namespace" => "no network (an empty network namespace, and sockets refused)".into(),
+                "localhost" => "no network but a private localhost, shared only by this session's commands and the \
+                                page tools"
+                    .into(),
+                "namespace" if no_localhost.is_empty() => {
+                    "no network (an empty network namespace, and sockets refused)".into()
+                }
+                "namespace" => format!(
+                    "no network (an empty network namespace, and sockets refused; a private localhost for the \
+                     session's servers couldn't be made: {no_localhost})"
+                ),
                 _ => "no network (sockets refused; this system doesn't allow a network namespace)".into(),
             }
         };
@@ -817,56 +961,32 @@ fn sockets_in(dir: &Path, depth: usize, writable: &[PathBuf]) -> Vec<PathBuf> {
 /// the command, and waits for it; when it ends, the kernel ends everything else the command started. Where the
 /// system allows no process namespace, the first stage restricts itself and becomes the command. Inside bubblewrap,
 /// `--filter-only` installs the seccomp filter and becomes the command.
+///
+/// Three more uses, all for the session's private localhost (`localnet.rs`): `--hold-localhost` makes it and holds it
+/// until its standard input closes; `--localhost PID` runs the command in the one that process holds; and with
+/// `--connect PORT` in place of a command, the helper connects its standard input and output to a port there. And
+/// `--browser` runs the page tools' browser ([`Sandbox::browser`]).
 pub fn helper_main(args: &[String]) -> i32 {
-    let mut writable = Vec::new();
-    let mut network = false;
-    let mut stage = Stage::Outer;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--write" if i + 1 < args.len() => {
-                writable.push(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--network" => {
-                network = true;
-                i += 1;
-            }
-            "--init" => {
-                stage = Stage::Init;
-                i += 1;
-            }
-            "--filter-only" => {
-                stage = Stage::FilterOnly;
-                i += 1;
-            }
-            "--" => {
-                i += 1;
-                break;
-            }
-            other => {
-                eprintln!("betty sandbox: unknown option {other:?}");
-                return 125;
-            }
+    let order = match Order::parse(args) {
+        Ok(order) => order,
+        Err(why) => {
+            eprintln!("betty sandbox: {why}");
+            return 125;
         }
-    }
-    let argv = &args[i..];
-    if argv.is_empty() {
-        eprintln!("betty sandbox: no command given");
-        return 125;
-    }
-    let policy = SandboxPolicy { writable, network };
+    };
     #[cfg(target_os = "linux")]
     {
-        match stage {
-            Stage::Outer => linux::outer(&policy, argv),
-            Stage::Init => linux::init(&policy, argv),
-            Stage::FilterOnly => linux::filter_only(&policy, argv),
+        match order.stage {
+            Stage::Outer => linux::outer(&order),
+            Stage::Init => linux::init(&order),
+            Stage::FilterOnly => linux::filter_only(&order),
+            Stage::HoldLocalhost => linux::hold_localhost(),
+            Stage::Connect(port) => linux::connect(&order, port),
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (policy, stage);
+        let _ = order;
         eprintln!("betty sandbox: the sandbox is only built for Linux so far");
         125
     }
@@ -878,11 +998,80 @@ enum Stage {
     Outer,
     Init,
     FilterOnly,
+    HoldLocalhost,
+    Connect(u16),
+}
+
+/// What the helper was asked to do.
+#[derive(Clone, Debug, PartialEq)]
+struct Order {
+    stage: Stage,
+    writable: Vec<PathBuf>,
+    /// The only folders a browser may read, besides the system's own. Empty: everything may be read.
+    readable: Vec<PathBuf>,
+    /// The computer's own network.
+    network: bool,
+    /// The process that holds the private localhost to join.
+    join: Option<u32>,
+    /// The first stage has joined it (for the second, which can't join anything any more).
+    joined: bool,
+    browser: bool,
+    argv: Vec<String>,
+}
+
+impl Order {
+    fn parse(args: &[String]) -> Result<Order, String> {
+        let mut o = Order {
+            stage: Stage::Outer,
+            writable: Vec::new(),
+            readable: Vec::new(),
+            network: false,
+            join: None,
+            joined: false,
+            browser: false,
+            argv: Vec::new(),
+        };
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            let mut value = || rest.next().ok_or_else(|| format!("{arg} needs a value"));
+            match arg.as_str() {
+                "--write" => o.writable.push(PathBuf::from(value()?)),
+                "--read" => o.readable.push(PathBuf::from(value()?)),
+                "--network" => o.network = true,
+                "--localhost" => {
+                    let pid = value()?;
+                    o.join = Some(pid.parse().map_err(|_| format!("{pid:?} isn't a process id"))?);
+                }
+                "--joined" => o.joined = true,
+                "--browser" => o.browser = true,
+                "--init" => o.stage = Stage::Init,
+                "--filter-only" => o.stage = Stage::FilterOnly,
+                "--hold-localhost" => o.stage = Stage::HoldLocalhost,
+                "--connect" => {
+                    let port = value()?;
+                    o.stage = Stage::Connect(port.parse().map_err(|_| format!("{port:?} isn't a port"))?);
+                }
+                "--" => break,
+                other => return Err(format!("unknown option {other:?}")),
+            }
+        }
+        o.argv = rest.cloned().collect();
+        if o.argv.is_empty() && !matches!(o.stage, Stage::HoldLocalhost | Stage::Connect(_)) {
+            return Err("no command given".into());
+        }
+        Ok(o)
+    }
+
+    /// Whether the command may open network sockets: it has the computer's network, or it is in the private one, where
+    /// there is nothing to reach but the session's own servers.
+    fn sockets(&self) -> bool {
+        self.network || self.joined
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Hidden, SESSION_ENV, SandboxPolicy, hidden_paths, protected_paths};
+    use super::{Hidden, Order, SESSION_ENV, hidden_paths, protected_paths};
     use landlock::{
         ABI, Access, AccessFs, AccessNet, LandlockStatus, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
         Scope, path_beneath_rules,
@@ -892,6 +1081,7 @@ mod linux {
         sched::CloneFlags,
         sys::{
             signal::{SigSet, SigmaskHow, Signal, kill, killpg, sigprocmask},
+            socket::{AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, recv, sendto, socket},
             statvfs::{FsFlags, statvfs},
             wait::{WaitStatus, waitpid},
         },
@@ -903,14 +1093,19 @@ mod linux {
     };
     use std::{
         collections::BTreeMap,
-        os::unix::process::ExitStatusExt,
+        fs::File,
+        io::{Read, Write},
+        os::{
+            fd::AsRawFd,
+            unix::{fs::MetadataExt, process::ExitStatusExt},
+        },
         path::{Path, PathBuf},
     };
 
     /// Which namespaces the first stage got.
     #[derive(Debug)]
     struct Namespaces {
-        /// A network of its own, with nothing in it.
+        /// A network of its own, with nothing in it (or the session's private localhost, where it joined that).
         network: bool,
         /// A view of the mounts of its own.
         mounts: bool,
@@ -920,9 +1115,17 @@ mod linux {
 
     /// The first stage: namespaces and mounts, then the second stage (or, without a process namespace, the command
     /// itself).
-    pub fn outer(policy: &SandboxPolicy, argv: &[String]) -> i32 {
+    pub fn outer(order: &Order) -> i32 {
         let parent = std::os::unix::process::parent_id();
-        let ns = match unshare(policy) {
+        let mut order = order.clone();
+        if let Some(holder) = order.join {
+            if let Err(why) = join(holder) {
+                return fail(&format!("couldn't join the session's private localhost: {why}"));
+            }
+            order.joined = true;
+        }
+        let order = &order;
+        let ns = match unshare(order) {
             Ok(ns) => ns,
             Err(why) => return fail(&why),
         };
@@ -934,12 +1137,14 @@ mod linux {
             return fail("the program that started the command ended before it started");
         }
         if ns.mounts
-            && let Err(why) = protect(&protected_paths(&policy.writable), &hidden_paths(&policy.writable))
+            && let Err(why) = protect(&protected_paths(&order.writable), &hidden_paths(&order.writable))
         {
             return fail(&why);
         }
-        let network = if policy.network {
+        let network = if order.network {
             "on"
+        } else if order.joined {
+            "localhost"
         } else if ns.network {
             "namespace"
         } else {
@@ -949,21 +1154,132 @@ mod linux {
         let report = format!("network={network} mounts={} pid={}", yes(ns.mounts), yes(ns.pid));
         if ns.pid {
             say(&report);
-            return supervise(policy, argv);
+            return supervise(order);
         }
         // No process namespace: this process restricts itself and becomes the command. It leaves Betty's terminal
         // where it can (not when it leads a process group, as when Betty runs it; seccomp still stops it typing
         // into the terminal).
         let _ = setsid();
-        match restrict(policy) {
+        match restrict(order) {
             Ok(more) => say(&format!("{report} {more}")),
             Err(why) => return fail(&why),
         }
-        exec(argv)
+        exec(&order.argv)
+    }
+
+    /// Make the session's private localhost and hold it: a network namespace with its loopback interface switched on,
+    /// which lasts as long as something is in it. This process stays in it, doing nothing, until its standard input
+    /// closes: when Betty lets go of it, and also when Betty ends in any other way.
+    pub fn hold_localhost() -> i32 {
+        if let Err(e) = own_users(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET) {
+            return fail(&e);
+        }
+        if let Err(e) = loopback_up() {
+            return fail(&format!("couldn't switch on its localhost: {e}"));
+        }
+        println!("ready");
+        let _ = std::io::stdout().flush();
+        let mut nothing = [0u8; 64];
+        while matches!(std::io::stdin().read(&mut nothing), Ok(n) if n > 0) {}
+        0
+    }
+
+    /// Connect standard input and output to a port of the private localhost: how Betty, which is outside it, talks to
+    /// a browser inside it.
+    pub fn connect(order: &Order, port: u16) -> i32 {
+        let Some(holder) = order.join else {
+            return fail("--connect needs --localhost");
+        };
+        if let Err(why) = join(holder) {
+            return fail(&format!("couldn't join the session's private localhost: {why}"));
+        }
+        let _ = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
+        let stream = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => s,
+            Err(e) => return fail(&format!("couldn't connect to port {port} there: {e}")),
+        };
+        let _ = stream.set_nodelay(true);
+        let Ok(mut to) = stream.try_clone() else {
+            return fail("couldn't use the connection");
+        };
+        std::thread::spawn(move || {
+            pass(&mut std::io::stdin().lock(), &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+        let mut from = stream;
+        pass(&mut from, &mut std::io::stdout().lock());
+        0
+    }
+
+    /// Hand on bytes as they come, until either side closes.
+    fn pass(from: &mut impl Read, to: &mut impl Write) {
+        let mut buf = [0u8; 64 * 1024];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 || to.write_all(&buf[..n]).is_err() || to.flush().is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Join the network of the process that holds the private localhost, through the user namespace that owns it.
+    fn join(holder: u32) -> Result<(), String> {
+        let place = |which: &str| format!("/proc/{holder}/ns/{which}");
+        let open = |which: &str| File::open(place(which)).map_err(|e| format!("{}: {e}", place(which)));
+        let here = || std::fs::metadata("/proc/self/ns/net").map(|m| m.ino());
+        let before = here().map_err(|e| e.to_string())?;
+        let (users, network) = (open("user")?, open("net")?);
+        nix::sched::setns(&users, CloneFlags::CLONE_NEWUSER).map_err(|e| format!("its user namespace: {e}"))?;
+        nix::sched::setns(&network, CloneFlags::CLONE_NEWNET).map_err(|e| format!("its network: {e}"))?;
+        // From here on network sockets are let through, so make sure this isn't the network the helper started in.
+        match here() {
+            Ok(now) if now != before => Ok(()),
+            _ => Err("it isn't a network of its own".into()),
+        }
+    }
+
+    /// Switch on the loopback interface of the network this process is in, as `ip link set lo up` does. The kernel
+    /// gives it 127.0.0.1 and ::1 then. It is asked over netlink: a header, and which interface to set which flag on.
+    fn loopback_up() -> Result<(), String> {
+        const RTM_NEWLINK: u16 = 16;
+        const NLMSG_ERROR: u16 = 2;
+        const NLM_F_REQUEST_ACK: u16 = 1 | 4;
+        const LOOPBACK: i32 = 1; // Always the first interface of a network namespace.
+        const IFF_UP: u32 = 1;
+        const LENGTH: u32 = 32;
+        let mut ask = Vec::with_capacity(LENGTH as usize);
+        ask.extend(LENGTH.to_ne_bytes());
+        ask.extend(RTM_NEWLINK.to_ne_bytes());
+        ask.extend(NLM_F_REQUEST_ACK.to_ne_bytes());
+        ask.extend(1u32.to_ne_bytes()); // a number for the question
+        ask.extend(0u32.to_ne_bytes()); // to the kernel
+        ask.extend(0u32.to_ne_bytes()); // address family and interface type: any
+        ask.extend(LOOPBACK.to_ne_bytes());
+        ask.extend(IFF_UP.to_ne_bytes()); // the flags' new values
+        ask.extend(IFF_UP.to_ne_bytes()); // which flags to change
+        let fd = socket(
+            AddressFamily::Netlink,
+            SockType::Raw,
+            SockFlag::SOCK_CLOEXEC,
+            SockProtocol::NetlinkRoute,
+        )
+        .map_err(|e| e.to_string())?;
+        sendto(fd.as_raw_fd(), &ask, &NetlinkAddr::new(0, 0), MsgFlags::empty()).map_err(|e| e.to_string())?;
+        // The answer: the same kind of header, then an error number (0: done, otherwise negative).
+        let mut answer = [0u8; 1024];
+        let n = recv(fd.as_raw_fd(), &mut answer, MsgFlags::empty()).map_err(|e| e.to_string())?;
+        let kind = u16::from_ne_bytes([answer[4], answer[5]]);
+        let code = i32::from_ne_bytes([answer[16], answer[17], answer[18], answer[19]]);
+        if n < 20 || kind != NLMSG_ERROR {
+            Err("the kernel's answer couldn't be read".into())
+        } else if code != 0 {
+            Err(std::io::Error::from_raw_os_error(-code).to_string())
+        } else {
+            Ok(())
+        }
     }
 
     /// The second stage: the first process of the new process namespace.
-    pub fn init(policy: &SandboxPolicy, argv: &[String]) -> i32 {
+    pub fn init(order: &Order) -> i32 {
         // The first stage blocks the signals it passes on, and a new process inherits that: unblock them, so the
         // command starts with none blocked.
         let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None);
@@ -972,13 +1288,13 @@ mod linux {
         // When the first stage ends (Betty killed it, or Betty ended), this ends, and the kernel ends everything
         // else in the namespace.
         let _ = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
-        match restrict(policy) {
+        match restrict(order) {
             Ok(report) => say(&report),
             Err(why) => return fail(&why),
         }
-        let child = match command(argv).spawn() {
+        let child = match command(&order.argv).spawn() {
             Ok(c) => c,
-            Err(e) => return couldnt_start(&argv[0], &e),
+            Err(e) => return couldnt_start(&order.argv[0], &e),
         };
         let pid = Pid::from_raw(child.id() as i32);
         // As the first process, it is the parent of every orphan in the namespace: reap them all, and end when the
@@ -994,17 +1310,17 @@ mod linux {
     }
 
     /// Inside bubblewrap: only the seccomp filter, then the command.
-    pub fn filter_only(policy: &SandboxPolicy, argv: &[String]) -> i32 {
-        if let Err(why) = seccomp(policy) {
+    pub fn filter_only(order: &Order) -> i32 {
+        if let Err(why) = seccomp(order) {
             return fail(&why);
         }
         say("filter=yes");
-        exec(argv)
+        exec(&order.argv)
     }
 
     /// The first stage, with a process namespace: start the second stage, pass on the signals Betty sends (to stop
     /// the command), and end with its exit code.
-    fn supervise(policy: &SandboxPolicy, argv: &[String]) -> i32 {
+    fn supervise(order: &Order) -> i32 {
         let mut set = SigSet::empty();
         for sig in [
             Signal::SIGCHLD,
@@ -1020,13 +1336,15 @@ mod linux {
         }
         let mut c = std::process::Command::new("/proc/self/exe");
         c.arg("sandbox-exec").arg("--init");
-        for w in &policy.writable {
+        for w in &order.writable {
             c.arg("--write").arg(w);
         }
-        if policy.network {
-            c.arg("--network");
+        for (set, flag) in [(order.network, "--network"), (order.joined, "--joined")] {
+            if set {
+                c.arg(flag);
+            }
         }
-        c.arg("--").args(argv);
+        c.arg("--").args(&order.argv);
         let mut child = match c.spawn() {
             Ok(c) => c,
             Err(e) => return fail(&format!("couldn't start its second stage: {e}")),
@@ -1088,47 +1406,67 @@ mod linux {
     }
 
     /// Make the namespaces: a user namespace (which lets an ordinary user make the others), a mount namespace, a
-    /// process namespace and, without the network, a network namespace. Where the system refuses that, fewer.
-    fn unshare(policy: &SandboxPolicy) -> Result<Namespaces, String> {
-        use nix::unistd;
-        let net = if policy.network {
+    /// process namespace and, without a network, a network namespace. Where the system refuses that, fewer.
+    ///
+    /// A command that joined the private localhost gets a user namespace of its own inside the one that owns that
+    /// network, so it has no rights over the network itself. A browser gets no process namespace: it looks its own
+    /// processes up in `/proc`, which shows them by their numbers outside, and Betty stops it by its process group.
+    fn unshare(order: &Order) -> Result<Namespaces, String> {
+        let net = if order.sockets() {
             CloneFlags::empty()
         } else {
             CloneFlags::CLONE_NEWNET
         };
         let user = CloneFlags::CLONE_NEWUSER;
+        let pid = if order.browser {
+            CloneFlags::empty()
+        } else {
+            CloneFlags::CLONE_NEWPID
+        };
         let tries = [
-            user | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID | net,
+            user | CloneFlags::CLONE_NEWNS | pid | net,
             user | CloneFlags::CLONE_NEWNS | net,
             user | net,
         ];
-        let (uid, gid) = (unistd::getuid(), unistd::getgid());
         for flags in tries {
             // A user namespace alone (the network on, and nothing else allowed) would add nothing.
             if flags == user {
                 break;
             }
-            if nix::sched::unshare(flags).is_err() {
-                continue;
+            match own_users(flags) {
+                Ok(()) => {
+                    return Ok(Namespaces {
+                        network: order.joined || flags.contains(CloneFlags::CLONE_NEWNET),
+                        mounts: flags.contains(CloneFlags::CLONE_NEWNS),
+                        pid: flags.contains(CloneFlags::CLONE_NEWPID),
+                    });
+                }
+                Err(why) if why.starts_with(KEEP) => return Err(why),
+                Err(_) => continue,
             }
-            // Keep the same user and group inside the new user namespace, so files are owned as before. Inside a
-            // user namespace without them nothing else works, so this failing ends the helper.
-            let _ = std::fs::write("/proc/self/setgroups", "deny");
-            std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))
-                .map_err(|e| format!("couldn't keep the user inside its namespace: {e}"))?;
-            std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))
-                .map_err(|e| format!("couldn't keep the group inside its namespace: {e}"))?;
-            return Ok(Namespaces {
-                network: flags.contains(CloneFlags::CLONE_NEWNET),
-                mounts: flags.contains(CloneFlags::CLONE_NEWNS),
-                pid: flags.contains(CloneFlags::CLONE_NEWPID),
-            });
         }
         Ok(Namespaces {
-            network: false,
+            network: order.joined,
             mounts: false,
             pid: false,
         })
+    }
+
+    /// How the error starts when the namespaces were made but the user couldn't be kept inside: nothing works then.
+    const KEEP: &str = "couldn't keep the";
+
+    /// Make namespaces with a user namespace among them, and keep the same user and group inside it, so files are
+    /// owned as before.
+    fn own_users(flags: CloneFlags) -> Result<(), String> {
+        use nix::unistd;
+        let (uid, gid) = (unistd::getuid(), unistd::getgid());
+        nix::sched::unshare(flags).map_err(|e| format!("this system doesn't allow the namespaces it needs ({e})"))?;
+        let _ = std::fs::write("/proc/self/setgroups", "deny");
+        std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))
+            .map_err(|e| format!("{KEEP} user inside its namespace: {e}"))?;
+        std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))
+            .map_err(|e| format!("{KEEP} group inside its namespace: {e}"))?;
+        Ok(())
     }
 
     /// In the helper's own mount namespace: make the protected folders read-only, cover the folders of sockets with
@@ -1182,21 +1520,44 @@ mod linux {
     }
 
     /// Landlock, then seccomp. Returns a short report of what was applied.
-    fn restrict(policy: &SandboxPolicy) -> Result<String, String> {
-        let landlock = landlock(policy)?;
-        seccomp(policy)?;
+    fn restrict(order: &Order) -> Result<String, String> {
+        let landlock = landlock(order)?;
+        seccomp(order)?;
         Ok(landlock)
     }
 
+    /// What a browser may read besides the folders it is given: the system's own folders, with programs, libraries,
+    /// fonts and settings. Not the home folders, other disks, or the temporary folder.
+    const SYSTEM: [&str; 18] = [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/etc",
+        "/opt",
+        "/snap",
+        "/nix",
+        "/gnu",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/var/cache/fontconfig",
+        "/run/opengl-driver",
+        "/run/current-system",
+    ];
+
     /// Files (and TCP, where the kernel can) with Landlock; and, from Linux 6.12, no reaching abstract Unix sockets
     /// or sending signals outside the sandbox.
-    fn landlock(policy: &SandboxPolicy) -> Result<String, String> {
+    fn landlock(order: &Order) -> Result<String, String> {
         let abi = ABI::V5;
         let fail = |e: landlock::RulesetError| format!("Landlock: {e}");
         let mut ruleset = Ruleset::default()
             .handle_access(AccessFs::from_all(abi))
             .map_err(fail)?;
-        if !policy.network {
+        if !order.sockets() {
             // On kernels before 6.7 this is quietly left out (best effort); seccomp still refuses the sockets.
             ruleset = ruleset.handle_access(AccessNet::from_all(abi)).map_err(fail)?;
         }
@@ -1214,14 +1575,26 @@ mod linux {
             "/dev/pts",
             "/dev/shm",
         ];
+        // A browser draws with the graphics card where it can, and sets up the sandbox of its page processes by
+        // writing to its own files in /proc. (Other processes' files there stay out of reach: the kernel lets a
+        // Landlocked process look into only those that are in the same sandbox.)
+        let browser: &[&str] = if order.browser { &["/dev/dri", "/proc"] } else { &[] };
+        let readable: Vec<PathBuf> = if order.readable.is_empty() {
+            vec![PathBuf::from("/")]
+        } else {
+            let system = SYSTEM.iter().map(PathBuf::from);
+            system.chain(order.readable.iter().cloned()).collect()
+        };
         let status = ruleset
             .create()
             .map_err(fail)?
-            .add_rules(path_beneath_rules(["/"], AccessFs::from_read(abi)))
+            .add_rules(path_beneath_rules(readable, AccessFs::from_read(abi)))
             .map_err(fail)?
             .add_rules(path_beneath_rules(devices, AccessFs::from_all(abi)))
             .map_err(fail)?
-            .add_rules(path_beneath_rules(&policy.writable, AccessFs::from_all(abi)))
+            .add_rules(path_beneath_rules(browser, AccessFs::from_all(abi)))
+            .map_err(fail)?
+            .add_rules(path_beneath_rules(&order.writable, AccessFs::from_all(abi)))
             .map_err(fail)?
             .restrict_self()
             .map_err(fail)?;
@@ -1287,7 +1660,7 @@ mod linux {
     }
 
     /// The seccomp programs: the main one, and one that answers `clone3` with "not implemented".
-    pub(super) fn programs(policy: &SandboxPolicy) -> Result<(BpfProgram, BpfProgram), String> {
+    pub(super) fn programs(order: &Order) -> Result<(BpfProgram, BpfProgram), String> {
         let e = |e: seccompiler::BackendError| format!("seccomp: {e}");
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         for call in REFUSED {
@@ -1303,17 +1676,26 @@ mod linux {
             vec![arg(1, SeccompCmpOp::Eq, tiocsti)?, arg(1, SeccompCmpOp::Eq, tioclinux)?],
         );
         // A new user namespace would give the command every capability inside it, and with them much more of the
-        // kernel to attack.
+        // kernel to attack. A browser needs one, for the sandbox it puts its page processes in.
         let newuser = libc::CLONE_NEWUSER as u64;
-        rules.insert(
-            libc::SYS_unshare,
-            vec![arg(0, SeccompCmpOp::MaskedEq(newuser), newuser)?],
-        );
-        rules.insert(libc::SYS_clone, vec![arg(0, SeccompCmpOp::MaskedEq(newuser), newuser)?]);
-        if !policy.network {
+        if !order.browser {
+            rules.insert(
+                libc::SYS_unshare,
+                vec![arg(0, SeccompCmpOp::MaskedEq(newuser), newuser)?],
+            );
+            rules.insert(libc::SYS_clone, vec![arg(0, SeccompCmpOp::MaskedEq(newuser), newuser)?]);
+        }
+        let families: &[i32] = if order.network {
+            &[]
+        } else if order.sockets() {
+            &[libc::AF_PACKET]
+        } else {
+            &[libc::AF_INET, libc::AF_INET6, libc::AF_PACKET]
+        };
+        if !families.is_empty() {
             let mut socket_rules = Vec::new();
-            for family in [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET] {
-                socket_rules.push(arg(0, SeccompCmpOp::Eq, family as u64)?);
+            for family in families {
+                socket_rules.push(arg(0, SeccompCmpOp::Eq, *family as u64)?);
             }
             rules.insert(libc::SYS_socket, socket_rules);
         }
@@ -1369,9 +1751,11 @@ mod linux {
     }
 
     /// System calls with seccomp.
-    fn seccomp(policy: &SandboxPolicy) -> Result<(), String> {
-        let (main, clone3) = programs(policy)?;
-        seccompiler::apply_filter(&clone3).map_err(|e| format!("seccomp: {e}"))?;
+    fn seccomp(order: &Order) -> Result<(), String> {
+        let (main, clone3) = programs(order)?;
+        if !order.browser {
+            seccompiler::apply_filter(&clone3).map_err(|e| format!("seccomp: {e}"))?;
+        }
         seccompiler::apply_filter(&main).map_err(|e| format!("seccomp: {e}"))?;
         Ok(())
     }
@@ -1382,11 +1766,8 @@ mod linux {
 
         #[test]
         fn the_x32_guard_comes_first_and_leaves_the_compiled_program_as_it_was() {
-            let policy = SandboxPolicy {
-                writable: vec![],
-                network: false,
-            };
-            let (main, clone3) = programs(&policy).unwrap();
+            let order = Order::parse(&["--".to_string(), "true".to_string()]).unwrap();
+            let (main, clone3) = programs(&order).unwrap();
             assert!(main.len() < 4096 && clone3.len() < 4096);
             if cfg!(target_arch = "x86_64") {
                 assert_eq!((main[0].code, main[0].k), (0x20, 4));
@@ -1495,12 +1876,47 @@ mod tests {
     fn the_report_says_what_keeps_commands_asking() {
         let full = Report::parse("network=namespace mounts=yes pid=yes landlock=fully abi=7 scope=yes");
         assert_eq!(full.shortfall(), None);
-        assert!(full.describe(false).contains("read-only"));
+        assert!(full.describe(false, "").contains("read-only"));
+        assert!(
+            full.describe(false, "too few namespaces")
+                .contains("couldn't be made: too few namespaces")
+        );
+        let local = Report::parse("network=localhost mounts=yes pid=yes landlock=fully abi=7 scope=yes");
+        assert_eq!(local.shortfall(), None);
+        assert!(local.describe(false, "").contains("private localhost"));
         let old = Report::parse("network=namespace mounts=yes pid=yes landlock=partially abi=2 scope=no");
         assert!(old.shortfall().unwrap().contains("emptying files"));
         let no_ns = Report::parse("network=filter mounts=no pid=no landlock=fully abi=7 scope=yes");
         assert!(no_ns.shortfall().unwrap().contains(".git"));
         assert_eq!(Report::parse(""), Report::default());
+    }
+
+    #[test]
+    fn the_helper_understands_what_it_is_given() {
+        let parse = |args: &[&str]| Order::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let policy = SandboxPolicy {
+            writable: vec![PathBuf::from("/p")],
+            network: false,
+            localhost: true,
+        };
+        let mut args = helper_args(&policy, Some(42));
+        assert_eq!(args.remove(0), "sandbox-exec");
+        args.extend(["bash".into(), "-c".into(), "--network".into()]);
+        let o = Order::parse(&args).unwrap();
+        assert_eq!((o.stage, o.join, o.network), (Stage::Outer, Some(42), false));
+        assert_eq!(o.writable, [PathBuf::from("/p")]);
+        assert_eq!(o.argv, ["bash", "-c", "--network"]);
+        // Asking to join a network isn't being in it: only the helper's first stage says that it has.
+        assert!(!o.sockets());
+        assert!(parse(&["--init", "--joined", "--", "x"]).unwrap().sockets());
+        assert_eq!(parse(&["--hold-localhost"]).unwrap().stage, Stage::HoldLocalhost);
+        assert_eq!(
+            parse(&["--localhost", "7", "--connect", "80"]).unwrap().stage,
+            Stage::Connect(80)
+        );
+        for bad in [&["--write"][..], &["--localhost", "x", "--", "a"], &["--what"], &["--"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1510,6 +1926,7 @@ mod tests {
         let policy = SandboxPolicy {
             writable: vec![d.clone()],
             network: false,
+            localhost: true,
         };
         let a = bwrap_args(&policy, &d, Some(Path::new("/usr/bin/betty")));
         let joined = a.join(" ");

@@ -8,6 +8,7 @@
 //! - [`search`]: `glob` and `grep`, walking the project the way git sees it.
 //! - [`shell`]: `bash`, with background commands (`bash_output`, `bash_stop`).
 //! - [`sandbox`]: the sandbox commands run in, and the helper (`betty sandbox-exec`) that builds it.
+//! - [`localnet`]: the private `localhost` that the sandboxed commands of one session share.
 //! - [`readonly`]: telling whether a command only looks.
 //! - [`permissions`]: the permission modes, the person's rules, and the approver built from them.
 //! - [`talk`]: the todo list, questions for the person, and leaving plan mode.
@@ -23,6 +24,7 @@
 pub mod args;
 pub mod files;
 pub mod hooks;
+pub mod localnet;
 pub mod paths;
 pub mod permissions;
 pub mod python;

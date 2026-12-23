@@ -69,6 +69,8 @@ sandboxed_commands = "allow"
 enabled = true
 # Let sandboxed commands use the network.
 network = false
+# Give them a localhost of their own, to try the servers they start (on unless set to false). Nothing else is on it.
+localhost = true
 # More folders sandboxed commands may write in, besides the project and the temporary folder.
 writable = ["~/.cargo/registry", "~/.cache/pip"]
 
@@ -91,7 +93,7 @@ max_chars = 20000
 
 [pages]
 # The browser for the page tools; found by itself when not set (see pages.md).
-browser = "/usr/bin/chromium"
+browser = "/usr/bin/firefox"
 # Let pages load from other computers.
 allow_external = false
 width = 1280
