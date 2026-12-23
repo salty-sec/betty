@@ -3,7 +3,8 @@
 Betty talks to model servers over open APIs, so any engine that speaks one of them should work with any model it
 can run. This page explains how Betty is told about a model (a *profile*), how to write one for your own server, and
 how to check that a server really behaves the way Betty needs (the *conformance checks*). The results of those checks
-for each engine we have tried are kept in `compatibility.md`.
+for each engine we have tried are kept in `compatibility.md`. If you only want to get an engine running, start with
+`engines.md`, which has the commands for each one.
 
 ## The three APIs
 

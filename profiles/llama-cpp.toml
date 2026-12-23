@@ -2,7 +2,8 @@
 #
 # Start the server with its chat template's tool support turned on, for example:
 #   llama-server -m model.gguf --jinja --ctx-size 32768 --port 8080
-# --jinja makes the server use the model's own chat template and pick tool calls out of the reply.
+# --jinja makes the server use the model's own chat template and pick tool calls out of the reply. Recent versions
+# listen on port 9931 unless told, so --port matters.
 # docs/models.md explains every field below.
 
 name = "llama.cpp server"
