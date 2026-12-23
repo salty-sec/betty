@@ -135,11 +135,11 @@ impl Sink for Terminal {
                 self.end_text();
                 eprintln!("[turn over after {steps} model call(s): {reason:?}]");
             }
-            Event::Error { message } => {
+            Event::Error { message, .. } => {
                 self.end_text();
                 eprintln!("error: {message}");
             }
-            Event::Notice { message } => {
+            Event::Notice { message } | Event::Server { message, .. } => {
                 self.end_text();
                 eprintln!("[{message}]");
             }

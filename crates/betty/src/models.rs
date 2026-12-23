@@ -6,6 +6,7 @@ use betty_models::{
     Api, Client, Profile,
     conformance::{self, Outcome},
     profile::{PROJECT_FOLDER, builtin_names, user_profile_folder},
+    set_server_commands,
 };
 use clap::{Args, ValueEnum};
 use std::{path::PathBuf, process::ExitCode};
@@ -68,8 +69,13 @@ impl ModelArgs {
 
     /// The client for the chosen model. When the profile came from a file, says which file on standard error, so
     /// the person can see what decides where their requests go.
-    pub fn client(&self) -> Result<Client, String> {
-        let profile = self.profile()?;
+    ///
+    /// With `start_server`, the model's server is started when it isn't running, and left running at the end.
+    pub fn client(&self, start_server: bool) -> Result<Client, String> {
+        let mut profile = self.profile()?;
+        if start_server {
+            profile.look_after_server(true);
+        }
         if !profile.source.is_empty() && profile.source != "built in" {
             eprintln!("betty: using the profile in {}", profile.source);
         }
@@ -85,7 +91,7 @@ fn project_trusted() -> bool {
 }
 
 pub async fn check(model: ModelArgs, only: Vec<String>, long_tokens: u64, json: bool) -> ExitCode {
-    let client = match model.client() {
+    let client = match model.client(false) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("betty: {e}");
@@ -153,12 +159,18 @@ pub async fn check(model: ModelArgs, only: Vec<String>, long_tokens: u64, json: 
 }
 
 /// One profile as `betty profiles --json` lists it. `server` says what `betty server` can do for it: null when the
-/// profile has no `[server]` table, or has one from a place whose commands Betty doesn't run.
+/// profile has no `[server]` table, or has one from a place whose commands Betty doesn't run. Its commands are there
+/// for a form that changes them (`betty server setup`).
 fn profile_json(name: &str, p: &Profile, source: &str) -> serde_json::Value {
     let server = p.server.as_ref().filter(|_| p.server_allowed).map(|s| {
         let start = !s.start.trim().is_empty();
         // Without a stop command, Betty can still stop a server it started.
-        serde_json::json!({"start": start, "stop": start || !s.stop.trim().is_empty()})
+        serde_json::json!({
+            "start": start,
+            "stop": start || !s.stop.trim().is_empty(),
+            "start_command": s.start,
+            "stop_command": s.stop,
+        })
     });
     serde_json::json!({
         "name": name,
@@ -251,46 +263,112 @@ pub fn profiles(json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `betty server`: start a profile's model server and leave it running, stop it, or say how it is.
-pub async fn server(action: &str, model: ModelArgs) -> ExitCode {
-    let client = match model.client() {
-        Ok(c) => c,
+/// What `betty server` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ServerAction {
+    /// Start it, wait until it is ready, and leave it running.
+    Start,
+    /// Stop it, and free its memory.
+    Stop,
+    /// Stop it if it runs, and start it again: for one that no longer answers.
+    Restart,
+    /// Say whether it answers, and who started it.
+    Status,
+    /// Say how it is started (--start), and stopped (--stop) if that takes a command, in your own profile.
+    Setup,
+}
+
+/// `betty server`: look after a profile's model server from outside a session.
+pub async fn server(
+    action: ServerAction,
+    model: ModelArgs,
+    json: bool,
+    start: Option<String>,
+    stop: Option<String>,
+) -> ExitCode {
+    if action == ServerAction::Setup {
+        return setup(&model, start.as_deref(), stop.as_deref().unwrap_or_default());
+    }
+    if start.is_some() || stop.is_some() {
+        eprintln!("betty: --start and --stop go with `betty server setup`, which saves them in the profile");
+        return ExitCode::from(2);
+    }
+    let mut profile = match model.profile() {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("betty: {e}");
             return ExitCode::from(2);
         }
     };
-    let client = client.with_notices(std::sync::Arc::new(|message: String| eprintln!("{message}")));
+    if !json && !profile.source.is_empty() && profile.source != "built in" {
+        eprintln!("betty: using the profile in {}", profile.source);
+    }
+    profile.look_after_server(false);
+    let client = match Client::new(profile) {
+        Ok(c) => c.with_notices(std::sync::Arc::new(|_, message: String| eprintln!("{message}"))),
+        Err(e) => {
+            eprintln!("betty: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let Some(keeper) = client.server() else {
         eprintln!(
             "{}",
             client.profile().server_blocked().unwrap_or_else(|| {
-                "This profile has no [server] table, so Betty doesn't look after its server.".into()
+                "This profile has no [server] table and its server is on another computer, so Betty doesn't look after \
+                 it."
+                .into()
             })
         );
         return ExitCode::from(2);
     };
+    let how = "Tell Betty how with: betty server setup -p PROFILE --start 'THE COMMAND THAT STARTS IT'";
     match action {
-        "status" => {
-            println!("{}", keeper.status().await);
+        ServerAction::Status => {
+            let s = keeper.status().await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "answering": s.answering,
+                        "running": s.pid.is_some() || s.left_running.is_some(),
+                        "stopped": s.stopped,
+                        "can_start": s.can_start,
+                        "can_stop": s.can_stop,
+                        "log": s.log,
+                    })
+                );
+            } else {
+                println!("{s}");
+            }
             ExitCode::SUCCESS
         }
-        "start" => match keeper.ensure_running().await {
-            Ok(()) => {
-                // Left running when this command ends: that is what starting it from here is for.
-                keeper.release();
-                println!(
-                    "The model server is answering. Its output goes to {}.",
-                    keeper.log_path().display()
-                );
-                ExitCode::SUCCESS
+        ServerAction::Start | ServerAction::Restart => {
+            let went = if action == ServerAction::Start {
+                keeper.ensure_running().await
+            } else {
+                keeper.restart().await
+            };
+            match went {
+                Ok(()) => {
+                    // Left running when this command ends: that is what starting it from here is for.
+                    keeper.release();
+                    println!(
+                        "The model server is answering. Its output goes to {}.",
+                        keeper.log_path().display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("betty: the model server couldn't be started: {e}");
+                    if keeper.config().start.trim().is_empty() {
+                        eprintln!("{how}");
+                    }
+                    ExitCode::FAILURE
+                }
             }
-            Err(e) => {
-                eprintln!("betty: the model server couldn't be started: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        "stop" => match keeper.stop().await {
+        }
+        ServerAction::Stop => match keeper.stop().await {
             Ok(msg) => {
                 println!("{msg}");
                 ExitCode::SUCCESS
@@ -300,9 +378,27 @@ pub async fn server(action: &str, model: ModelArgs) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        other => {
-            eprintln!("betty: there is no server action {other:?}; use start, stop or status");
-            ExitCode::from(2)
+        ServerAction::Setup => ExitCode::SUCCESS,
+    }
+}
+
+/// `betty server setup`: put the commands in the person's own profile.
+fn setup(model: &ModelArgs, start: Option<&str>, stop: &str) -> ExitCode {
+    let (Some(name), Some(start)) = (&model.profile, start) else {
+        eprintln!(
+            "betty: say which profile, and the command that starts its server, as you would type it in a terminal:\n  \
+             betty server setup -p NAME --start 'llama-server -m ~/models/model.gguf --port 8080'"
+        );
+        return ExitCode::from(2);
+    };
+    match set_server_commands(name, start, stop) {
+        Ok(path) => {
+            println!("Saved in {}. Try it with: betty server start -p {name}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("betty: {e}");
+            ExitCode::FAILURE
         }
     }
 }

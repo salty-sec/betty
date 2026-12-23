@@ -268,6 +268,11 @@ pub fn builtin_names() -> Vec<&'static str> {
     BUILTIN.iter().map(|(n, _)| *n).collect()
 }
 
+/// A built-in profile's file, for a copy of the person's own.
+pub(crate) fn builtin_text(name: &str) -> Option<&'static str> {
+    BUILTIN.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
+}
+
 impl Profile {
     /// Read a profile from TOML text. `source` names where it came from, for error messages.
     pub fn from_toml(text: &str, source: &str) -> Result<Profile, ProfileError> {
@@ -295,7 +300,7 @@ impl Profile {
 
     /// A built-in profile by name.
     pub fn builtin(name: &str) -> Option<Profile> {
-        let (_, text) = BUILTIN.iter().find(|(n, _)| *n == name)?;
+        let text = builtin_text(name)?;
         // The built-in profiles are checked by a test, so this only fails if that test is failing too.
         let mut profile = Profile::from_toml(text, &format!("the built-in profile {name}")).ok()?;
         profile.source = "built in".into();
@@ -444,6 +449,20 @@ impl Profile {
             None
         } else {
             self.effort.get(&self.effort_level)
+        }
+    }
+
+    /// Look after this profile's server whether or not its file has a `[server]` table: without one, there are no
+    /// commands to run, but a server on this computer can still be watched and waited for. With `start`, the server is
+    /// started when the session needs it, and left running at the end (`auto_start` and `keep_running`).
+    pub fn look_after_server(&mut self, start: bool) {
+        if self.server.is_none() && self.is_local() {
+            self.server = Some(ServerConfig::default());
+            self.server_allowed = true;
+        }
+        if start && let Some(server) = &mut self.server {
+            server.auto_start = true;
+            server.keep_running = true;
         }
     }
 

@@ -79,6 +79,10 @@ enum Command {
         /// repeated. See docs/settings.md.
         #[arg(long, value_name = "FILE")]
         settings: Vec<PathBuf>,
+        /// Start the model's server if it isn't running (its profile's [server] table says how), start it again if it
+        /// stops, and leave it running at the end.
+        #[arg(long)]
+        start_server: bool,
     },
     /// Serve Betty's own tools to another program over MCP (standard input and output).
     Mcp {
@@ -112,13 +116,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Look after a profile's model server (its `[server]` table): start it and leave it running, stop it, or say
-    /// how it is.
+    /// Look after a profile's model server (its `[server]` table): start it and leave it running, stop it, start it
+    /// afresh, say how it is, or say how it is started.
     Server {
-        /// start, stop or status.
-        action: String,
+        /// start, stop, restart, status or setup.
+        #[arg(value_enum)]
+        action: models::ServerAction,
         #[command(flatten)]
         model: models::ModelArgs,
+        /// With status: print it as JSON, for apps.
+        #[arg(long)]
+        json: bool,
+        /// With setup: the command that starts the server, as you would type it in a terminal.
+        #[arg(long, value_name = "COMMAND")]
+        start: Option<String>,
+        /// With setup: the command that stops it, for a server Betty can't end by itself (a system service, say).
+        #[arg(long, value_name = "COMMAND")]
+        stop: Option<String>,
     },
     /// Run one turn of the agent loop against a scripted model, from a script file (see docs/scripts.md).
     Script {
@@ -200,6 +214,7 @@ async fn run(cli: Cli) -> ExitCode {
             prompt_dir,
             append_prompt,
             settings,
+            start_server,
         } => {
             session::ask(session::AskArgs {
                 model,
@@ -216,6 +231,7 @@ async fn run(cli: Cli) -> ExitCode {
                 no_sandbox,
                 yes,
                 resume,
+                start_server,
             })
             .await
         }
@@ -228,7 +244,13 @@ async fn run(cli: Cli) -> ExitCode {
             json,
         } => models::check(model, only, long_tokens, json).await,
         Command::Profiles { json } => models::profiles(json),
-        Command::Server { action, model } => models::server(&action, model).await,
+        Command::Server {
+            action,
+            model,
+            json,
+            start,
+            stop,
+        } => models::server(action, model, json, start, stop).await,
         Command::Prompt { prompt_dir, cwd } => {
             let cwd = cwd.unwrap_or_else(current_dir);
             let prompt = assemble(&PromptSources {

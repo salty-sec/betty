@@ -199,10 +199,25 @@ Betty how to start the server, how to stop it and how to tell that it is ready. 
 - start the server for you (`betty server start -p PROFILE`, or `/server start` in a session) and wait until it
   answers, telling you how the wait goes;
 - stop it again (`betty server stop -p PROFILE`, `/server stop`);
-- say whether it is answering and who started it (`betty server status -p PROFILE`, `/server status`);
+- start it afresh when it has stopped answering but is still there (`betty server restart -p PROFILE`,
+  `/server restart`);
+- say whether it is answering and who started it (`betty server status -p PROFILE`, `/server status`; with `--json`,
+  for apps);
 - restart it if it crashes during a session, and hold your request while it comes back instead of failing it;
 - wait a while for a server it didn't start, if that server goes away (someone restarting it by hand, say);
 - stop the server it started when the session ends, unless you ask it to leave the server running.
+
+The quickest way to get there is to hand Betty the command you already type to start your model:
+
+```sh
+betty server setup -p my-model --start 'llama-server -m ~/models/model.gguf --port 8080'
+betty server start -p my-model
+```
+
+`setup` writes the command into the profile and leaves the rest of the file as it was. For a built-in profile, such as
+`llama-cpp`, it makes a copy of your own first. `--stop` adds a command that stops the server, which is only needed for
+one that Betty can't end by itself (a system service, a container). What follows is what you can write in the table by
+hand.
 
 Here is a profile for Qwen 3 on llama.cpp's server, which Betty starts by itself at the start of a session:
 
@@ -245,6 +260,15 @@ start = "exec ollama serve"
 env = { OLLAMA_KEEP_ALIVE = "30m" }
 ```
 
+A server that a service manager looks after is started by asking for it, and needs a `stop` command, since it isn't
+Betty's own process:
+
+```toml
+[server]
+start = "systemctl --user start my-model"     # or: docker start my-model
+stop = "systemctl --user stop my-model"       # or: docker stop my-model
+```
+
 The settings, all optional:
 
 | Setting | Default | What it does |
@@ -255,7 +279,7 @@ The settings, all optional:
 | `health` | see below | How to tell that the server is ready: a path on the server (`/health`), a path under `base_url` (`models`), a full URL, or `tcp`, which only checks that something accepts a connection. Ready means an HTTP 2xx answer, unless it is JSON that says `"loading": true` or `"status": "loading"`. The profile's key goes with the check only when it is on the same server as `base_url`. |
 | `start_timeout` | 300 | Seconds to wait for the server to become ready after starting it. If it isn't ready by then, Betty stops the server it started, because a server that never became ready is only holding memory. |
 | `auto_start` | false | Start the server at the start of a session, or for the first request, when it isn't answering. Off by default: Betty starts a server only when you ask, unless the profile says otherwise. |
-| `restart` | true | Restart a server Betty started if it exits during a session. |
+| `restart` | true | Restart a server Betty started if it stops by itself while a session is using it. It doesn't matter which run of Betty started it. |
 | `hold` | 60 | Seconds to hold a request while a server Betty didn't start comes back, or finishes loading. 0 turns holding off. |
 | `stop_grace` | 10 | Seconds between asking the server to stop and killing it. |
 | `keep_running` | false | Leave a server Betty started running when the session ends, instead of stopping it. |
@@ -272,7 +296,8 @@ server has stopped. Use `exec` in front of the server's command (so the server t
 Betty's signals directly), and don't end the line with `&` or use a "daemon" option, because when the command exits
 Betty sweeps up anything it left in its process group. A command that hands the server to something else and exits
 with status 0, such as `systemctl start` or `docker start`, is understood: Betty keeps waiting for the server to
-answer, but since it isn't Betty's process any more, Betty won't restart it, and stops it only with a `stop` command.
+answer, and runs the command again if the server goes away. Since it isn't Betty's process, it is only stopped with a
+`stop` command.
 
 ### What happens when the server goes away
 
@@ -281,27 +306,37 @@ llama.cpp's server says while it loads), and never once any of the reply has arr
 ever repeated.
 
 - **Betty started the server and it exited** (a crash, or the kernel ending it for want of memory). Betty says so,
-  starts it again, waits up to `start_timeout` for it to answer, and sends the request again. With `restart = false`
+  starts it again, waits up to `start_timeout` for it to answer, and sends the request again. This holds whichever run
+  of Betty started it: this session, another one, or `betty server start` last week. When several sessions use the same
+  server, the first to notice starts it, and the others wait for that one. With `restart = false`
   the request fails instead, saying how the server ended. If the server goes away twice while one request is being
   sent, Betty stops trying, because the request itself may be what stops it (one too large for its memory).
 - **Betty started the server and it is running but not answering.** It may still be loading, or be busy; Betty
   waits up to `start_timeout`.
 - **Betty didn't start the server** and it had been answering. Betty waits up to `hold` seconds for it to come back,
-  checking every quarter of a second, then fails the request with a note saying what to do. With `auto_start` and a
-  `start` command, it starts the server itself once `hold` runs out.
+  checking every quarter of a second, then fails the request with a note saying what to do. If someone starts it with
+  Betty in the meantime (`betty server start`, or an app's Start button), Betty waits for as long as that takes. With
+  `auto_start` and a `start` command, it starts the server itself once `hold` runs out.
 - **The server is up but still loading** (it answers 503). Betty waits up to `hold` seconds for it to be ready.
 - **Nobody has started the server.** Without `auto_start`, Betty doesn't wait: the request fails (after the profile's
   usual `retries`) with a note saying how to start it.
-- **You stopped the server** with `/server stop`. Betty doesn't wait for it or start it again by itself.
+- **You stopped the server** with `/server stop` or `betty server stop`, here or in another terminal. Betty doesn't
+  wait for it or start it again by itself, and the request fails saying that it was stopped. This is why stopping it
+  that way is better than ending its process: a process that is simply gone looks like a crash.
 
 Pressing Esc while a request waits stops the wait, but not a server that is starting: Betty still looks after it, and
 the next request waits for that same server rather than starting another.
 
 ### Servers that outlive a session
 
+`betty ask --start-server` starts the server if it isn't running, whatever the profile says about `auto_start`, and
+leaves it running at the end. It is what an app such as Shannon v2 uses for its agents: several of them may share one
+server, and the next one shouldn't have to load the model again. For a model on this computer whose profile has no
+`[server]` table, it still watches the server, waits while it loads, and says at once when it has to be started by hand.
+
 `betty server start` starts the server and leaves it running when the command exits. Betty keeps a record of it next
-to its log (`<log>.pid`, holding the process id and the moment the process started), so a later `betty server stop`
-or a session's `/server stop` can still stop it, and a session that finds it still loading waits for it rather than
+to its log (`<log>.pid`, holding the process id and the moment the process started, or that you stopped it), so a
+later `betty server stop` or a session's `/server stop` can still stop it, and a session that finds it still loading waits for it rather than
 starting a second one. The record is checked against the running process before anything is signalled, so a stale
 record never stops someone else's program. The same goes for a server a session started with `keep_running = true`.
 This needs Linux; elsewhere, give the profile a `stop` command for such servers.

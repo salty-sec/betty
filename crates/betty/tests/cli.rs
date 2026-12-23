@@ -146,10 +146,111 @@ fn profiles_as_json_say_which_servers_can_be_started_and_stopped() {
         let p = list.as_array().unwrap().iter().find(|p| p["name"] == name);
         p.unwrap_or_else(|| panic!("{name} is missing from {list}"))["server"].clone()
     };
-    assert_eq!(server("both"), serde_json::json!({"start": true, "stop": true}));
-    assert_eq!(server("waits"), serde_json::json!({"start": false, "stop": false}));
+    let can = |name: &str| (server(name)["start"].clone(), server(name)["stop"].clone());
+    assert_eq!(can("both"), (Value::Bool(true), Value::Bool(true)));
+    assert_eq!(server("both")["start_command"], "exec my-server");
+    assert_eq!(can("waits"), (Value::Bool(false), Value::Bool(false)));
     assert_eq!(server("plain"), Value::Null);
     assert_eq!(server("ollama"), Value::Null);
+}
+
+/// A profile nobody has told Betty how to start is told, started, asked and stopped, all from the command line.
+#[test]
+fn a_server_is_set_up_started_asked_and_stopped() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipped: python3 isn't installed, and the stand-in model server is a Python script");
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("betty-cli-server-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("betty/profiles")).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(
+        home.join("serve.py"),
+        r#"import json, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+time.sleep(1.2)
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, o):
+        b = json.dumps(o).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self): self.reply({"data": []})
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply({"choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}]})
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"#,
+    )
+    .unwrap();
+    let profile = home.join("betty/profiles/mine.toml");
+    std::fs::write(
+        &profile,
+        format!("# my model\napi = \"chat\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nretries = 0\n"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = betty()
+            .args(args)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let status = || -> Value { serde_json::from_str(&run(&["server", "status", "-p", "mine", "--json"]).1).unwrap() };
+
+    // Nobody has said how to start it, and Betty says what to do about that.
+    let (ok, _, said) = run(&["server", "start", "-p", "mine"]);
+    assert!(
+        !ok && said.contains("started by hand") && said.contains("betty server setup"),
+        "{said}"
+    );
+    assert_eq!(status()["can_start"], false);
+    let ask = ["ask", "-p", "mine", "--jsonl", "--no-log", "--start-server", "hi"];
+    let (_, out, _) = run(&ask);
+    let events = json_lines(out.as_bytes());
+    assert_eq!(events[0]["type"], "server", "{out}");
+    assert_eq!(events[0]["state"], "failed");
+    assert!(
+        events.iter().any(|e| e["type"] == "error" && e["unreachable"] == true),
+        "{out}"
+    );
+
+    let start = format!("exec python3 '{}' {port}", home.join("serve.py").display());
+    let (ok, _, said) = run(&["server", "setup", "-p", "mine", "--start", &start]);
+    assert!(ok, "{said}");
+    assert!(std::fs::read_to_string(&profile).unwrap().starts_with("# my model\n"));
+    assert_eq!(status()["can_start"], true);
+
+    // A session starts it, says how that goes before it is ready for requests, and leaves it running.
+    let (ok, out, _) = run(&ask);
+    assert!(ok, "{out}");
+    let events = json_lines(out.as_bytes());
+    let states: Vec<&str> = events
+        .iter()
+        .take_while(|e| e["type"] != "ready")
+        .filter_map(|e| e["state"].as_str())
+        .collect();
+    assert_eq!(states, ["starting", "ready"], "{out}");
+    let s = status();
+    assert!(
+        s["answering"] == true && s["running"] == true && s["can_stop"] == true,
+        "{s}"
+    );
+    assert!(run(&["server", "stop", "-p", "mine"]).0);
+    let s = status();
+    assert!(s["answering"] == false && s["stopped"] == true, "{s}");
+    std::fs::remove_dir_all(&home).ok();
 }
 
 #[test]

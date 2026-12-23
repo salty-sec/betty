@@ -11,6 +11,21 @@ use serde_json::Value;
 /// The version of the event shapes below.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Where the model's server stands, in a [`Event::Server`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerState {
+    /// Betty is starting it, or starting it again after it stopped.
+    Starting,
+    /// Betty is waiting for it: it is loading its model, or went away and may come back. Said again every so often
+    /// while the wait goes on.
+    Waiting,
+    /// It answers (again).
+    Ready,
+    /// It couldn't be started before the session began. Each request tries again.
+    Failed,
+}
+
 /// Why a turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,7 +115,15 @@ pub enum Event {
     /// The turn is over.
     TurnEnd { turn: u32, steps: u32, reason: EndReason },
     /// Something went wrong that the person should hear about.
-    Error { message: String },
+    Error {
+        message: String,
+        /// The model's server couldn't be reached or wasn't ready, so nothing gets done until it runs again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unreachable: bool,
+    },
+    /// News of the model's server, when Betty looks after it: a session waits for it rather than failing, and this
+    /// says how that is going. These may come before `ready`, while the session's server starts.
+    Server { state: ServerState, message: String },
     /// Something the person should know that isn't an error: a hook's message, the sandbox's state, a setting that
     /// couldn't be read.
     Notice { message: String },
