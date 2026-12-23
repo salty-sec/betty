@@ -230,7 +230,7 @@ fn grep(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
             .filter(|(_, l)| re.is_match(l))
             .map(|(i, _)| i)
             .collect();
-        if hits.is_empty() {
+        if hits.is_empty() || crate::mcp_servers::is_keys_file(&path) {
             continue;
         }
         matched_files += 1;

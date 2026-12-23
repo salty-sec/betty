@@ -178,6 +178,9 @@ fn default_hook_timeout() -> u64 {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpSettings {
+    /// The registry `betty mcp search` and `betty mcp add` look servers up in (user settings only). The official one
+    /// when not set.
+    pub registry: Option<String>,
     pub servers: BTreeMap<String, McpServerDef>,
 }
 
@@ -185,6 +188,8 @@ pub struct McpSettings {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerDef {
+    /// Its name in the registry it was added from, if it was.
+    pub from: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,

@@ -2,7 +2,8 @@
 //!
 //! - `betty ask` works with a model through a model profile, with Betty's tools, the permission modes, the
 //!   sandbox, hooks, skills and MCP servers: one request, or a conversation when no request is given.
-//! - `betty mcp` serves Betty's own tools to another program over MCP.
+//! - `betty mcp` serves Betty's own tools to another program over MCP; `betty mcp search`, `add`, `list` and the like
+//!   find MCP servers in a registry and look after the ones in the person's settings.
 //! - `betty sandbox` checks the sandbox and says what it allows, or runs a command inside it.
 //! - `betty check` runs the conformance checks against a server and says which pass (see docs/models.md).
 //! - `betty profiles` lists the model profiles Betty can find.
@@ -14,6 +15,7 @@
 mod abilities;
 mod approve;
 mod front;
+mod mcp;
 mod models;
 mod session;
 mod show;
@@ -84,8 +86,12 @@ enum Command {
         #[arg(long)]
         start_server: bool,
     },
-    /// Serve Betty's own tools to another program over MCP (standard input and output).
+    /// Serve Betty's own tools to another program over MCP (standard input and output), or, with one of the commands
+    /// below, find and add MCP servers for Betty to use.
+    #[command(args_conflicts_with_subcommands = true)]
     Mcp {
+        #[command(subcommand)]
+        command: Option<mcp::McpCommand>,
         /// Run commands without the sandbox.
         #[arg(long)]
         no_sandbox: bool,
@@ -235,7 +241,13 @@ async fn run(cli: Cli) -> ExitCode {
             })
             .await
         }
-        Command::Mcp { no_sandbox } => session::serve_mcp(no_sandbox).await,
+        Command::Mcp {
+            command: Some(command), ..
+        } => mcp::run(command).await,
+        Command::Mcp {
+            command: None,
+            no_sandbox,
+        } => session::serve_mcp(no_sandbox).await,
         Command::Sandbox { command } => session::sandbox(command).await,
         Command::Check {
             model,

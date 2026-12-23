@@ -46,6 +46,9 @@ pub struct ServerConfig {
     /// An address, for HTTP. Empty for stdio.
     pub url: String,
     pub headers: BTreeMap<String, String>,
+    /// How long it may take to be ready, when that is more than the usual thirty seconds: the first time a package is
+    /// used, it has to be downloaded.
+    pub first_wait: Option<Duration>,
 }
 
 /// A tool as a server describes it.
@@ -228,7 +231,7 @@ impl McpClient {
             info: OnceLock::new(),
             _child: Some(Mutex::new(child)),
         });
-        client.initialize().await?;
+        client.initialize(config.first_wait.unwrap_or(SETUP_WAIT)).await?;
         Ok(client)
     }
 
@@ -262,7 +265,7 @@ impl McpClient {
             info: OnceLock::new(),
             _child: None,
         });
-        client.initialize().await?;
+        client.initialize(config.first_wait.unwrap_or(SETUP_WAIT)).await?;
         Ok(client)
     }
 
@@ -289,9 +292,9 @@ impl McpClient {
         }
     }
 
-    async fn initialize(&self) -> Result<(), String> {
+    async fn initialize(&self, wait: Duration) -> Result<(), String> {
         let roots = matches!(self.conn, Conn::Stdio(_));
-        let result = self.request("initialize", init_params(roots), SETUP_WAIT).await?;
+        let result = self.request("initialize", init_params(roots), wait).await?;
         let mut info = ServerInfo {
             server: str_at(&result, "/serverInfo/name"),
             instructions: str_at(&result, "/instructions"),
@@ -767,7 +770,7 @@ impl Drop for HttpConn {
 }
 
 /// Read at most `max` bytes of a response's body as text; a longer body is an error rather than a full memory.
-async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<String, String> {
+pub(crate) async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<String, String> {
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
         if body.len() + chunk.len() > max {
@@ -892,7 +895,7 @@ fn shown_url(url: &str) -> String {
 }
 
 /// Whether an address is on this computer (the same check the model client makes before skipping the proxy).
-fn is_local_url(url: &str) -> bool {
+pub(crate) fn is_local_url(url: &str) -> bool {
     let shown = shown_url(url);
     let authority = shown.split_once("://").map(|(_, r)| r).unwrap_or(&shown);
     let host = if let Some(h) = authority.strip_prefix('[') {
@@ -997,7 +1000,7 @@ fn tagged(name: &str, key: &str) -> String {
 
 /// FNV-1a: small, and the same in every build and on every computer (unlike the standard library's hasher), so a
 /// tool's name stays the same across sessions and the model's cached prefix keeps matching.
-fn stable_hash(s: &str) -> u64 {
+pub(crate) fn stable_hash(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
         h ^= u64::from(b);
@@ -1098,6 +1101,12 @@ pub struct Connected {
     pub notices: Vec<String>,
 }
 
+/// Whether a server may have this name: its tools' names, made as `mcp__<server>__<tool>`, have to stay unambiguous.
+pub fn name_fits(name: &str) -> bool {
+    let cleaned = clean(name);
+    !(name.is_empty() || cleaned.contains("__") || cleaned.starts_with('_') || cleaned.ends_with('_'))
+}
+
 /// Connect to every server at the same time. The tools come out in the servers' name order, so the list is the same
 /// every time.
 pub async fn connect_all(servers: &BTreeMap<String, ServerConfig>, cwd: &Path) -> Connected {
@@ -1106,8 +1115,7 @@ pub async fn connect_all(servers: &BTreeMap<String, ServerConfig>, cwd: &Path) -
     let mut results: Vec<(String, Outcome)> = Vec::new();
     for (name, config) in servers {
         // `__` separates the server's name from the tool's, so a server name with it would make names ambiguous.
-        let cleaned = clean(name);
-        if name.is_empty() || cleaned.contains("__") || cleaned.starts_with('_') || cleaned.ends_with('_') {
+        if !name_fits(name) {
             results.push((
                 name.clone(),
                 Err(

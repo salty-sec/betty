@@ -817,7 +817,7 @@ fn tidy(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Unix sockets a sandboxed command could use to have something outside the sandbox act for it: folders to cover
-/// with an empty one, and single sockets to cover with `/dev/null`.
+/// with an empty one, and single sockets to cover with `/dev/null`. The file of keys is covered the same way.
 #[derive(Debug, Default, PartialEq)]
 struct Hidden {
     dirs: Vec<PathBuf>,
@@ -866,6 +866,8 @@ fn hidden_paths(writable: &[PathBuf]) -> Hidden {
         dirs.push(home.join(".docker/desktop"));
         files.extend(sockets_in(&home.join(".gnupg"), 1, &[]));
     }
+    // Not a socket, but as little a command's business: the keys of the person's MCP servers.
+    files.extend(crate::mcp_servers::keys_path());
     for var in [
         "SSH_AUTH_SOCK",
         "DBUS_SESSION_BUS_ADDRESS",
