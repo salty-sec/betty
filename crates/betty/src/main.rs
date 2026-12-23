@@ -79,7 +79,7 @@ enum Command {
         /// repeated. See docs/settings.md.
         #[arg(long, value_name = "FILE")]
         settings: Vec<PathBuf>,
-        /// Start the model's server if it isn't running (its profile's [server] table says how), start it again if it
+        /// Start the model's server if it isn't running (its profile's `[server]` table says how), start it again if it
         /// stops, and leave it running at the end.
         #[arg(long)]
         start_server: bool,

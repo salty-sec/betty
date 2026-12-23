@@ -1,14 +1,28 @@
 # The page tools
 
 The page tools let the model see and use the pages it is building: an HTML file in the project, or a web app served
-on this computer by a development server. They drive a headless Chromium-family browser (Chromium, Google Chrome,
-Microsoft Edge, Brave, or Chrome's small "headless shell"), so the model sees what a person would see, including the
-errors a page prints to its console. They live in the `betty-page` crate.
+on this computer by a development server. They drive a headless browser, Firefox or one of the Chromium family
+(Chromium, Google Chrome, Microsoft Edge, Brave, or Chrome's small "headless shell"), so the model sees what a person
+would see, including the errors a page prints to its console. They live in the `betty-page` crate.
 
 They are for the person's own work only. They open files inside the project and addresses on this computer
 (`localhost`, `127.0.0.1` and the rest of `127.0.0.0/8`, `[::1]`, names ending in `.localhost`, and `0.0.0.0`, which
 is opened as `127.0.0.1`), on any port. Anything on the internet is refused with a message pointing the model to the
 web tools (`web.md`).
+
+## Servers the model starts
+
+The usual way to check a web app is to start its server and open it, and that works from inside the sandbox: the model
+runs the server with `bash` in the background, then opens `http://localhost:8000/` with `look_at_page`.
+
+Two places can be meant by `localhost` here. The session's sandboxed commands share a private one, where nothing is
+but what they start (`permissions-and-sandbox.md`), and the computer has its own, where your own development server
+runs. Betty finds out which one the page is in: it looks for the port in the private one first, then on the computer,
+and gives a server that has only just been started three seconds to begin listening. The model doesn't have to know any
+of this.
+
+The browser is in one of the two places at a time. When a page in the other one is asked for, it starts again there,
+which takes a second or two. Whatever the page before it held is gone then, as it is when any new page is opened.
 
 ## The tools
 
@@ -111,9 +125,9 @@ Each such refusal is listed as `blocked (not this page's own files or server)`.
 
 These are enforced in layers, each catching what the one before might miss:
 
-1. Every request the tab makes stops for a check (the DevTools protocol's request interception) and is let through or
+1. Every request the tab makes stops for a check (the browser's own request interception) and is let through or
    refused by the rules above. This is on whatever the settings say, since files outside the project and other local
-   ports are refused either way.
+   ports are refused either way. Firefox stops for requests to servers only, not for files.
 2. After every load and every action, and before anything from the page is reported, the address the tab shows is
    checked against the same rules. A page can move itself (by script, or a link) in ways the request check may not
    see: the browser loads files without always asking it, for one. If the page is somewhere it may not be (a file
@@ -122,11 +136,22 @@ These are enforced in layers, each catching what the one before might miss:
 3. When outside requests aren't allowed, the browser is told to send anything not local to a proxy on
    `127.0.0.1:9`, where nothing listens, which catches requests the interception doesn't see (WebSockets, workers).
 4. Names other than `localhost` don't resolve, so not even a DNS lookup leaves the computer.
+5. **The browser itself is contained**, where Betty's sandbox can do that. The Linux kernel lets it read the system's
+   own folders, the project and your fonts, and write only its own profile. A page that shows a file from your home
+   folder shows an error instead, whichever way it asked. In the private `localhost` the browser also has no way out:
+   there is no network there, and no port but those the session opened.
 
 When a page needs something from outside (a CDN script during development, say), the person can allow it with
 `[pages] allow_external = true`. Then pages load what they ask for from the internet, as in a normal browser, and a
 served page may reach other local ports too; a page opened as a file still reaches no local port, and no page may
 show a file outside the project.
+
+The browser is contained whenever it is in the private `localhost`, which is where it starts when the sandbox works.
+In the computer's own `localhost`, Firefox is contained too, because it loads files without stopping for the check
+above; a Chromium-family browser stops for it, and runs as it is. If a browser doesn't start contained on your
+computer, Betty starts it without: pages opened from files and from your own servers work as before, but a server the
+model started in the sandbox can't be reached, and the report says so. With Firefox, a page that puts a file from
+outside the project in a frame is then not shown at all.
 
 Dialogs are answered so the page doesn't stop: `alert` and "leave this page?" are accepted; `confirm` and `prompt`
 are dismissed (the cautious answer). Each is listed in the report. Links and `window.open` that would open a new tab
@@ -152,7 +177,7 @@ All in the `[pages]` table:
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `browser` | found | The browser to use: a path, or a program name on `PATH`. |
+| `browser` | found | The browser to use: a path, or a program name on `PATH`. A name with `firefox` in it (or LibreWolf, Waterfox or Floorp) is driven as Firefox, any other as Chromium. |
 | `allow_external` | `false` | Let pages load things from other computers. |
 | `sandbox` | on, except as root | Run the browser in its own sandbox. |
 | `width`, `height` | `1280`, `800` | The window size when a call doesn't give one. |
@@ -163,10 +188,17 @@ The `BETTY_BROWSER` environment variable names a browser too; the setting wins w
 
 When no browser is given, Betty looks for one in this order: `BETTY_BROWSER`, then these names on `PATH`:
 `chromium`, `chromium-browser`, `google-chrome`, `google-chrome-stable`, `microsoft-edge`, `microsoft-edge-stable`,
-`brave-browser`, `headless_shell`, `chrome-headless-shell`, `chrome`; then the usual application folders on a Mac;
-and last the browsers Playwright downloads (in `PLAYWRIGHT_BROWSERS_PATH`, `~/.cache/ms-playwright` or
-`~/Library/Caches/ms-playwright`), preferring the newest headless shell, which starts fastest and is all these tools
-need.
+`brave-browser`, `headless_shell`, `chrome-headless-shell`, `chrome`, `firefox`, `firefox-esr`,
+`firefox-developer-edition`, `librewolf`; then the usual application folders on a Mac; and last the browsers Playwright
+downloads (in `PLAYWRIGHT_BROWSERS_PATH`, `~/.cache/ms-playwright` or `~/Library/Caches/ms-playwright`), preferring the
+newest headless shell, which starts fastest and is all these tools need.
+
+Most Linux desktops come with Firefox, and then there is nothing to install. Your own Firefox isn't touched: Betty
+starts another one, out of sight, with an empty profile that is deleted afterwards, so your windows, logins and history
+stay out of it.
+
+- **Firefox:** the package your system offers. It has to be a fairly recent one: the tools were made with version 162,
+  and an older one that lacks something they need says so.
 
 - **Any Linux, without root:** `npx playwright install chromium-headless-shell` downloads Chrome's headless shell into
   `~/.cache/ms-playwright`, where Betty finds it. On a minimal system it may need libraries the system lacks;
@@ -179,7 +211,9 @@ need.
 - **Arch:** `sudo pacman -S chromium`.
 - **Mac:** Google Chrome, Chromium, Edge or Brave in `/Applications` is found as it is.
 
-When no browser is found, the tools say so, with these instructions, and the rest of Betty works as usual.
+When no browser is found, Betty says so when the session starts, with these instructions, and doesn't offer the page
+tools; the rest works as usual. A model that then tries to start a browser with a command is told that there is none, so
+that it finishes its work and says what it couldn't check, rather than trying one program after the other.
 
 ## How the browser runs
 
@@ -188,9 +222,17 @@ and runs until the session ends. It runs headless, with a fresh profile in a pri
 when it stops, without extensions, sync, background updates or first-run screens, and with its cache off, so a page
 being edited is never shown from an old copy.
 
-It talks to Betty over two pipes (`--remote-debugging-pipe`) rather than a debugging port. A port on `localhost` is
-open to every program on the computer, and to every user of a shared one, and whoever connects to it controls the
-browser; a pipe is open only to Betty.
+A Chromium-family browser talks to Betty over two pipes (`--remote-debugging-pipe`) rather than a debugging port. A
+port on `localhost` is open to every program on the computer, and to every user of a shared one, and whoever connects to
+it controls the browser; a pipe is open only to Betty.
+
+Firefox has only a port, for WebDriver BiDi, the standard protocol browsers are automated with. In the private
+`localhost`, only the session's own commands could reach that port. It also takes commands from one session at a time,
+and Betty opens that one as soon as the browser is up; if another program got in first, Betty stops the browser and says
+so. `docs/decisions/0014-firefox-and-a-private-localhost.md` has the reasoning.
+
+A Firefox that is driven normally loosens some of its own rules, such as letting a page opened from a file read other
+files. Betty switches that off, so the model sees the page fail where it would fail for you.
 
 It runs in a process group of its own. When the session ends (or `Pages::shutdown` is called), the browser is asked
 to close, given a moment, and then the whole group is killed, so none of its helper processes are left behind. If the
@@ -210,15 +252,17 @@ namespaces, so a downloaded browser can't start its sandbox; the error says so, 
 ## Limits
 
 - **Pages opened as files can't use modules or `fetch()`.** Browsers refuse `<script type="module">` and `fetch()` in
-  a page opened from a file. When a page fails that way, the report says to serve the folder instead (for example
+  a page opened from a file, for you as for the model. When a page fails that way, the report says to serve the folder instead (for example
   `python3 -m http.server 8000` in the background, then `http://localhost:8000/`).
-- **A frame can show another file.** The page itself may never be a file outside the project, but a frame or picture
-  in a project page that points at one is refused only if the browser lets the request check see that load, which
-  isn't certain for files. If it isn't refused, a picture of the page could show it. Its scripts can't read it, and
-  nothing can be sent off the computer.
-- **Workers and WebSockets aren't kept to the page's own port.** The request check doesn't see what a worker or a
-  WebSocket asks for, and the proxy only catches addresses off the computer, so these two could still reach another
-  local port.
+- **A picture can show another file, when the browser isn't contained.** The page itself may never be a file outside
+  the project, but a picture in a project page that points at one is refused only if the browser lets the request check
+  see that load, which isn't certain for files. If it isn't refused, a picture of the page could show it. Its scripts
+  can't read it, and nothing can be sent off the computer. A contained browser can't open the file at all.
+- **Workers and WebSockets aren't kept to the page's own port** on the computer's own `localhost`. The request check
+  doesn't always see what a worker or a WebSocket asks for, and the proxy only catches addresses off the computer, so
+  these two could still reach another local port. In the private `localhost` there is no such port to reach.
+- **One browser isn't the other.** A page is checked in the browser found on the computer. What only another one does
+  differently isn't noticed.
 - One tab: pop-ups and new tabs open in the same tab, and frames are listed but not read by `read_page`. Closed
   shadow roots can't be read.
 - `click` presses the middle of an element; hover menus, dragging, right clicks and keyboard shortcuts other than

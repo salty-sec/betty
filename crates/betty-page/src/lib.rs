@@ -1,38 +1,76 @@
 //! The page tools: `look_at_page`, `read_page`, `click` and `type`, on the project's own files and on servers
-//! running on this computer, in a headless Chromium-family browser.
+//! running on this computer, in a headless browser: Firefox, or one of the Chromium family.
 //!
 //! The browser is started the first time a page tool (or [`Pages::page_errors`]) needs it, and runs until the
 //! session ends: one browser per session, with one tab that every tool call shares, so `read_page` after `click`
-//! sees the page the click led to. It talks to Betty over two pipes with the DevTools protocol (`cdp.rs`), runs in
-//! a process group of its own with a temporary profile (`browser.rs`), and may only open local addresses
-//! (`rules.rs`). `docs/pages.md` explains the tools for people.
+//! sees the page the click led to. It talks to Betty over a channel of its own (`conn.rs`; `chrome.rs` and
+//! `firefox.rs` hold what each kind of browser says there), runs in a process group of its own with a temporary
+//! profile (`browser.rs`), and may only open local addresses (`rules.rs`). `docs/pages.md` explains the tools for
+//! people.
+//!
+//! There can be two places called `localhost`: the computer's, and the private one the session's sandboxed commands
+//! share. The browser is in one of them at a time (`Place`), and starts again in the other when the page asked for
+//! is there.
 
 mod act;
 mod browser;
-mod cdp;
+mod chrome;
+mod conn;
 mod find;
+mod firefox;
 mod rules;
 mod snapshot;
 mod tab;
 mod tools;
+mod ws;
 
 pub use find::{BROWSER_ENV, find_browser};
 pub use tools::{ClickTool, LookAtPageTool, ReadPageTool, TypeTool};
 
 use betty_core::Tool;
-use browser::Process;
-use cdp::Conn;
+use browser::{Launch, Process};
+use conn::{Conn, Protocol};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tab::{Kind, Policy, Tab};
+use tab::{Engine, Kind, Policy, Tab};
 use tokio::task::JoinHandle;
+use url::Url;
 
 /// How long the browser may take to start and answer its first command.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for a server that isn't listening yet: a model often starts one and opens its page at once.
+const SERVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The sandbox the session's commands run in, as far as the browser has to do with it: it holds the browser, and it
+/// knows the session's private `localhost`. Betty's sandbox implements this; without one, the browser runs on its own.
+pub trait Containment: Send + Sync {
+    /// Whether the session's commands share a private `localhost` now.
+    fn has_localhost(&self) -> bool;
+    /// Whether a server listens on this port of the private `localhost`.
+    fn serves(&self, port: u16) -> bool;
+    /// Whether one listens on this port of the computer's own `localhost`.
+    fn computer_serves(&self, port: u16) -> bool;
+    /// The start of a command that runs `program` with only the system's files and `read` readable, and only `write`
+    /// writable: in the private `localhost` with `private`, with the computer's network without. None when that can't
+    /// be done here.
+    fn browser(&self, program: &Path, read: &[PathBuf], write: &[PathBuf], private: bool) -> Option<Command>;
+    /// A command whose standard input and output are a connection to a port of the private `localhost`.
+    fn connect(&self, port: u16) -> Option<Command>;
+}
+
+/// Which `localhost` the browser is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// The one the session's sandboxed commands share. Nothing else is there.
+    Private,
+    /// The computer's own.
+    Computer,
+}
 
 /// How the page tools work. [`PageConfig::new`] gives the documented defaults.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +119,9 @@ impl PageConfig {
 /// stopped when the last `Arc` is dropped or with [`Pages::shutdown`].
 pub struct Pages {
     config: PageConfig,
+    containment: Option<Arc<dyn Containment>>,
+    /// Why the browser couldn't run contained, once it has failed to; it isn't tried again.
+    uncontained: Mutex<Option<String>>,
     /// The project folder with links resolved, for comparing paths.
     project: PathBuf,
     session: tokio::sync::Mutex<Option<Session>>,
@@ -94,7 +135,11 @@ struct Session {
     tab: Tab,
     conn: Arc<Conn>,
     reader: AbortOnDrop,
+    /// What carries the bytes to and from a Firefox in the private `localhost`.
+    relay: Option<tokio::process::Child>,
     process: Process,
+    place: Place,
+    contained: bool,
     /// What the tools have already reported from the tab's log.
     reported: u64,
     /// The tab's current window size.
@@ -114,9 +159,19 @@ impl Pages {
         let project = std::fs::canonicalize(&config.project).unwrap_or_else(|_| config.project.clone());
         Pages {
             config,
+            containment: None,
+            uncontained: Mutex::new(None),
             project,
             session: tokio::sync::Mutex::new(None),
             current: Mutex::new(String::new()),
+        }
+    }
+
+    /// The same, with the sandbox the session's commands run in.
+    pub fn contained(config: PageConfig, containment: Arc<dyn Containment>) -> Self {
+        Pages {
+            containment: Some(containment),
+            ..Pages::new(config)
         }
     }
 
@@ -149,11 +204,14 @@ impl Pages {
             return Err(format!("{} isn't a file in the project.", file.display()));
         }
         let mut guard = self.session.lock().await;
-        self.ensure(&mut guard).await?;
+        // Whichever browser is running: starting another would take the model's page away.
+        let place = guard.as_ref().map(|s| s.place);
+        self.ensure(&mut guard, place.or(self.place_of(&url, None))).await?;
         let session = guard.as_mut().ok_or("The browser isn't running.")?;
         let tab = Tab::open(
+            session.tab.engine,
             session.conn.clone(),
-            self.policy(),
+            self.policy(session.place, session.contained),
             self.config.width,
             self.config.height,
         )
@@ -189,19 +247,76 @@ impl Pages {
         if moved.is_some() {
             problems.push("the page moved itself somewhere the page tools may not show (outside the project)".into());
         }
-        if problems.iter().any(|p| p.contains("CORS")) {
+        if problems.iter().any(|p| tools::needs_a_server(p)) {
             problems.push(tools::FILE_CORS_HINT.trim().to_string());
         }
         Ok(problems)
     }
 
-    fn policy(&self) -> Policy {
-        Policy::new(self.project.clone(), self.config.allow_external)
+    fn policy(&self, place: Place, contained: bool) -> Policy {
+        // From the private `localhost` there is no way out, whatever the settings allow; refusing the requests says so
+        // more plainly than letting them fail.
+        let mut policy = Policy::new(
+            self.project.clone(),
+            self.config.allow_external && place == Place::Computer,
+        );
+        policy.contained = contained;
+        policy
     }
 
-    /// Make sure the browser is running, starting it (again) if it isn't. Returns a note when it had stopped and was
-    /// started again, so the model knows the page it had open is gone.
-    async fn ensure(&self, guard: &mut Option<Session>) -> Result<Option<&'static str>, String> {
+    /// The sandbox, unless the browser has turned out not to run in it.
+    fn containment(&self) -> Option<&Arc<dyn Containment>> {
+        let failed = self.uncontained.lock().is_ok_and(|u| u.is_some());
+        self.containment.as_ref().filter(|_| !failed)
+    }
+
+    /// Where the page at `address` is to be opened, with the browser now in `running`. None: anywhere will do.
+    fn place_of(&self, address: &Url, running: Option<Place>) -> Option<Place> {
+        let Some(c) = self.containment().filter(|c| c.has_localhost()) else {
+            return Some(Place::Computer);
+        };
+        match rules::Scope::of(address) {
+            // The session's own servers come first: one was most likely just started to be looked at.
+            Some(rules::Scope::Server { port }) if c.serves(port) => Some(Place::Private),
+            Some(rules::Scope::Server { port }) if c.computer_serves(port) => Some(Place::Computer),
+            Some(rules::Scope::Server { .. }) => None,
+            // A file that may load things from the internet needs a way there.
+            _ if self.config.allow_external => Some(Place::Computer),
+            _ => running.or(Some(Place::Private)),
+        }
+    }
+
+    /// The same, giving a server that isn't there yet a moment to start listening.
+    async fn find_place(&self, address: &Url, running: Option<Place>) -> Option<Place> {
+        let deadline = tokio::time::Instant::now() + SERVER_TIMEOUT;
+        loop {
+            let place = self.place_of(address, running);
+            if place.is_some() || tokio::time::Instant::now() >= deadline {
+                return place;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Why the page at `address` can't be opened: its server is in the private `localhost`, and the browser turned out
+    /// not to run there. None when that isn't so. Without this, the page would seem to have no server.
+    fn out_of_reach(&self, address: &Url) -> Option<String> {
+        let why = self.uncontained.lock().ok()?.clone()?;
+        let c = self.containment.as_ref()?;
+        let Some(rules::Scope::Server { port }) = rules::Scope::of(address) else {
+            return None;
+        };
+        (c.serves(port) && !c.computer_serves(port)).then(|| {
+            format!(
+                "The server at {address} is running, but the browser can't get to it: it didn't start inside the \
+                 sandbox your commands run in. Open the page as a file instead, if it is one. (What went wrong: {why})"
+            )
+        })
+    }
+
+    /// Make sure the browser is running, in `place` when one is given, starting it (again) if it isn't. Returns a note
+    /// when it had stopped and was started again, so the model knows the page it had open is gone.
+    async fn ensure(&self, guard: &mut Option<Session>, place: Option<Place>) -> Result<Option<&'static str>, String> {
         let mut note = None;
         if let Some(session) = guard.as_mut()
             && (session.conn.is_closed() || session.process.has_exited())
@@ -210,41 +325,149 @@ impl Pages {
             note = Some("The browser had stopped, so it was started again; any page open before is gone.");
             self.set_current(String::new());
         }
+        if let Some(place) = place
+            && guard.as_ref().is_some_and(|s| s.place != place)
+            && let Some(session) = guard.take()
+        {
+            session.close().await;
+            self.set_current(String::new());
+        }
         if guard.is_none() {
-            *guard = Some(self.start().await?);
+            let private = self.containment().is_some_and(|c| c.has_localhost());
+            let usual = if private { Place::Private } else { Place::Computer };
+            *guard = Some(self.start(place.unwrap_or(usual)).await?);
         }
         Ok(note)
     }
 
-    async fn start(&self) -> Result<Session, String> {
+    /// Start the browser in `place`.
+    ///
+    /// In the private `localhost` it is always contained. In the computer's, Firefox is contained too where that
+    /// works, because it loads files without asking first; a Chromium-family browser asks, and starts as it is.
+    /// A browser that doesn't start contained is started without, unless the page asked for is only reached from
+    /// inside.
+    async fn start(&self, place: Place) -> Result<Session, String> {
         let exe = find::find_browser(self.config.browser.as_deref())?;
-        let (mut process, pipes) = Process::spawn(&self.config, &exe)?;
-        let (conn, reader) = connect(pipes)?;
-        let reader = AbortOnDrop(reader);
-        if let Err(e) = conn
-            .call_for(None, "Browser.getVersion", json!({}), START_TIMEOUT)
-            .await
-        {
-            // Give the thread reading the browser's error output a moment to catch up with its last words.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let why = if process.has_exited() {
-                "it exited straight away.".to_string()
-            } else {
-                e
-            };
-            return Err(browser::start_failure(&exe, &why, &process.stderr_tail()));
+        let engine = find::engine(&exe);
+        let containment = self
+            .containment()
+            .filter(|_| place == Place::Private || engine == Engine::Firefox);
+        let Some(c) = containment else {
+            return self.launch(&exe, engine, None, Place::Computer).await;
+        };
+        let why = match self.launch(&exe, engine, Some(c), place).await {
+            Ok(session) => return Ok(session),
+            Err(why) => why,
+        };
+        let session = self.launch(&exe, engine, None, Place::Computer).await?;
+        // It does start, only not contained.
+        if let Ok(mut uncontained) = self.uncontained.lock() {
+            *uncontained = Some(why);
         }
-        let tab = Tab::open(conn.clone(), self.policy(), self.config.width, self.config.height)
-            .await
-            .map_err(|e| browser::start_failure(&exe, &e, &process.stderr_tail()))?;
-        Ok(Session {
-            tab,
-            conn,
-            reader,
-            process,
-            reported: 0,
-            size: (self.config.width, self.config.height),
-        })
+        Ok(session)
+    }
+
+    async fn launch(
+        &self,
+        exe: &Path,
+        engine: Engine,
+        containment: Option<&Arc<dyn Containment>>,
+        place: Place,
+    ) -> Result<Session, String> {
+        let launch = Launch {
+            config: &self.config,
+            exe,
+            engine,
+            containment: containment.map(|c| &**c),
+            private: place == Place::Private,
+        };
+        let (mut process, pipes) = Process::spawn(&launch)?;
+        let connected = match pipes {
+            Some(pipes) => connect_pipes(pipes).map(|(conn, reader)| (conn, reader, None)),
+            None => self.connect_port(&mut process, containment, place).await,
+        };
+        let opened = match connected {
+            Ok((conn, reader, relay)) => {
+                let reader = AbortOnDrop(reader);
+                let policy = self.policy(place, containment.is_some());
+                let (width, height) = (self.config.width, self.config.height);
+                let ready = match engine {
+                    Engine::Chrome => conn
+                        .call_for(None, "Browser.getVersion", json!({}), START_TIMEOUT)
+                        .await
+                        .map(|_| ()),
+                    Engine::Firefox => firefox::begin(&conn, START_TIMEOUT).await,
+                };
+                match ready {
+                    Ok(()) => Tab::open(engine, conn.clone(), policy, width, height)
+                        .await
+                        .map(|tab| (tab, conn, reader, relay)),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match opened {
+            Ok((tab, conn, reader, relay)) => Ok(Session {
+                tab,
+                conn,
+                reader,
+                relay,
+                process,
+                place,
+                contained: containment.is_some(),
+                reported: 0,
+                size: (self.config.width, self.config.height),
+            }),
+            Err(e) => {
+                // Give the thread reading the browser's error output a moment to catch up with its last words.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let why = if process.has_exited() {
+                    "it exited straight away.".to_string()
+                } else {
+                    e
+                };
+                Err(browser::start_failure(exe, &why, &process.stderr_tail()))
+            }
+        }
+    }
+
+    /// Connect to Firefox once it says on which port: straight away, or by way of a helper that is in the private
+    /// `localhost` with it, since Betty isn't.
+    async fn connect_port(
+        &self,
+        process: &mut Process,
+        containment: Option<&Arc<dyn Containment>>,
+        place: Place,
+    ) -> Result<(Arc<Conn>, JoinHandle<()>, Option<tokio::process::Child>), String> {
+        let port = process.port(START_TIMEOUT).await?;
+        let failed = |e: std::io::Error| format!("couldn't connect to it: {e}");
+        if place == Place::Computer {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map_err(failed)?;
+            let _ = stream.set_nodelay(true);
+            let (mut from, mut to) = stream.into_split();
+            let early = ws::open(&mut from, &mut to, port, "/session").await?;
+            let (conn, reader) = Conn::start(Protocol::BiDi, from, to, early);
+            return Ok((conn, reader, None));
+        }
+        let command = containment
+            .and_then(|c| c.connect(port))
+            .ok_or("the session's private localhost has gone")?;
+        let mut relay = tokio::process::Command::from(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(failed)?;
+        let (Some(mut to), Some(mut from)) = (relay.stdin.take(), relay.stdout.take()) else {
+            return Err("couldn't connect to it".into());
+        };
+        let early = ws::open(&mut from, &mut to, port, "/session").await?;
+        let (conn, reader) = Conn::start(Protocol::BiDi, from, to, early);
+        Ok((conn, reader, Some(relay)))
     }
 
     fn set_current(&self, url: String) {
@@ -265,33 +488,37 @@ impl Session {
             tab,
             conn,
             reader,
+            relay,
             process,
             ..
         } = self;
+        // Asking lets the browser shut down cleanly; whatever is left is killed when `process` is dropped.
+        let close = match tab.engine {
+            Engine::Chrome => "Browser.close",
+            Engine::Firefox => "browser.close",
+        };
         drop(tab);
-        // Browser.close lets the browser shut down cleanly; whatever is left is killed when `process` is dropped.
-        let _ = conn
-            .call_for(None, "Browser.close", json!({}), Duration::from_secs(2))
-            .await;
+        let _ = conn.call_for(None, close, json!({}), Duration::from_secs(2)).await;
         process.stop(Duration::from_secs(3)).await;
         drop(reader);
+        drop(relay);
     }
 }
 
 /// Wrap the pipes for tokio and start reading.
 #[cfg(unix)]
-fn connect(pipes: browser::Pipes) -> Result<(Arc<Conn>, JoinHandle<()>), String> {
+fn connect_pipes(pipes: browser::Pipes) -> Result<(Arc<Conn>, JoinHandle<()>), String> {
     use std::os::fd::OwnedFd;
     use tokio::net::unix::pipe;
     let writer = pipe::Sender::from_owned_fd(OwnedFd::from(pipes.to_browser))
         .map_err(|e| format!("Couldn't use the pipe to the browser: {e}."))?;
     let reader = pipe::Receiver::from_owned_fd(OwnedFd::from(pipes.from_browser))
         .map_err(|e| format!("Couldn't use the pipe from the browser: {e}."))?;
-    Ok(Conn::start(reader, writer))
+    Ok(Conn::start(Protocol::DevTools, reader, writer, Vec::new()))
 }
 
 #[cfg(not(unix))]
-fn connect(_pipes: browser::Pipes) -> Result<(Arc<Conn>, JoinHandle<()>), String> {
+fn connect_pipes(_pipes: browser::Pipes) -> Result<(Arc<Conn>, JoinHandle<()>), String> {
     Err("The page tools work on Linux and macOS only.".into())
 }
 
@@ -313,6 +540,7 @@ mod tests {
         vec![
             ("read", snapshot::READ_SCRIPT.to_string()),
             ("same tab", tab::SAME_TAB_SCRIPT.to_string()),
+            ("file errors", function(firefox::FILE_ERRORS_SCRIPT)),
             ("digest", tools::TEXT_DIGEST.to_string()),
             ("label", function(act::LABEL_FN)),
             ("click point", function(act::CLICK_POINT_FN)),

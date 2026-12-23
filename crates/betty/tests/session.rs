@@ -209,6 +209,108 @@ fn a_request_runs_betty_s_own_tools_from_end_to_end() {
     );
 }
 
+/// The browsers the page tools would drive here: the one they pick (or BETTY_BROWSER), and Firefox where that is
+/// another one.
+fn browsers() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = [None, Some(std::path::Path::new("firefox"))]
+        .into_iter()
+        .filter_map(|b| betty_page::find_browser(b).ok())
+        .collect();
+    found.dedup();
+    found
+}
+
+/// A server on this computer, outside the sandbox, that answers every request with `page`.
+fn computer_server(page: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let _ = std::io::Read::read(&mut stream, &mut [0u8; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+        }
+    });
+    port
+}
+
+#[test]
+fn a_page_on_a_server_the_model_started_can_be_looked_at() {
+    let browsers = browsers();
+    if browsers.is_empty() || !sandbox_works(&Place::new("page-check")) {
+        eprintln!("skipped: no browser, or the sandbox can't start on this machine");
+        return;
+    }
+    std::thread::scope(|scope| {
+        for (n, browser) in browsers.iter().enumerate() {
+            scope.spawn(move || look_at_a_server_s_page(&format!("pages-{n}"), browser));
+        }
+    });
+}
+
+fn look_at_a_server_s_page(name: &str, browser: &std::path::Path) {
+    let with = browser.display();
+    let place = Place::new(name);
+    let outside = place.root.join("outside.html");
+    std::fs::write(&outside, "<p>the secret words</p>").unwrap();
+    std::fs::write(
+        place.project().join("index.html"),
+        format!(
+            "<!doctype html><title>Mine</title><h1>Hello from the project</h1>\
+             <script src=missing.js></script><iframe src=\"file://{}\"></iframe>",
+            outside.display()
+        ),
+    )
+    .unwrap();
+    place.user_settings(&format!("[pages]\nbrowser = {:?}\n", browser.display().to_string()));
+    let computer = computer_server("<!doctype html><title>Theirs</title><p>On the computer</p>");
+    let (url, _) = fake_server(vec![
+        // Opened at once, as models do, before the server listens.
+        Reply::Calls(vec![(
+            "bash",
+            json!({"command": "sleep 0.5; exec python3 -m http.server 8123 --bind 127.0.0.1", "background": true}),
+        )]),
+        Reply::Calls(vec![("look_at_page", json!({"url": "http://localhost:8123/"}))]),
+        Reply::Calls(vec![("read_page", json!({}))]),
+        Reply::Calls(vec![(
+            "read_page",
+            json!({"url": format!("http://localhost:{computer}/")}),
+        )]),
+        Reply::Calls(vec![("read_page", json!({"url": "index.html"}))]),
+        Reply::Calls(vec![(
+            "bash",
+            json!({"command": "firefox-esr --headless --screenshot x.png index.html; geckodriver --version; false"}),
+        )]),
+        Reply::Says("Done."),
+    ]);
+    let start = std::time::Instant::now();
+    let (events, err, code) = place.ask(&url, &["--yes"], &[request("make a page")]);
+    eprintln!("{with}: {:.1?}", start.elapsed());
+    assert_eq!(code, Some(0), "{err}");
+    let results = of_type(&events, "tool_result");
+    let text = |i: usize| results[i]["output"].as_str().unwrap_or_default();
+    assert_eq!(results.len(), 6, "{with}: {results:?}");
+    let look = text(1);
+    assert!(look.contains("\"Mine\"") && results[1]["images"] == 1, "{with}: {look}");
+    assert!(look.contains("missing.js"), "{with}: {look}");
+    assert!(text(2).contains("# Hello from the project"), "{with}: {}", text(2));
+    // The computer's own servers can still be looked at, and the project's files.
+    assert!(text(3).contains("On the computer"), "{with}: {}", text(3));
+    assert!(text(4).contains("# Hello from the project"), "{with}: {}", text(4));
+    assert!(!text(4).contains("the secret words"), "{with}: {}", text(4));
+    assert!(
+        text(4).contains("not this page's own files") && text(4).contains("missing.js"),
+        "{with}: {}",
+        text(4)
+    );
+    // Starting a browser by hand is answered with the way that works.
+    assert!(text(5).contains("look_at_page"), "{with}: {}", text(5));
+}
+
 #[test]
 fn the_sandbox_refuses_writes_outside_the_project_and_the_network() {
     let place = Place::new("sandbox");

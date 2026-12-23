@@ -1,10 +1,18 @@
 //! Starting the browser and stopping it again.
 //!
 //! The browser runs headless, in a process group of its own, with a fresh profile in a temporary folder that is
-//! removed when it stops. It talks over two pipes rather than a debugging port: a port on localhost is open to every
-//! program on the computer (and every user of a shared one), while a pipe is open only to Betty.
+//! removed when it stops.
+//!
+//! A Chromium-family browser talks over two pipes rather than a debugging port: a port on localhost is open to every
+//! program on the computer (and every user of a shared one), while a pipe is open only to Betty. Firefox has only a
+//! port. In the session's private localhost, no other program is there to reach it but the session's own commands;
+//! and it takes commands from one session at a time, which is Betty's (`firefox.rs`).
+//!
+//! Where Betty's sandbox can do it ([`Containment`]), the browser is contained: it can read the project and the
+//! system's own files, and write only its profile. So a page that shows a file from elsewhere shows nothing, and
+//! whoever did get hold of the browser would gain nothing by it.
 
-use crate::{PageConfig, find};
+use crate::{Containment, PageConfig, find, tab::Engine};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -26,6 +34,16 @@ pub(crate) struct Process {
     group: Option<i32>,
     profile: PathBuf,
     stderr: Arc<Mutex<String>>,
+}
+
+/// Which browser to start, and where.
+pub(crate) struct Launch<'a> {
+    pub config: &'a PageConfig,
+    pub exe: &'a Path,
+    pub engine: Engine,
+    /// Contain it, and put it in the session's private localhost if so asked.
+    pub containment: Option<&'a dyn Containment>,
+    pub private: bool,
 }
 
 /// What the pipes look like from Betty's side.
@@ -88,6 +106,147 @@ pub(crate) fn launch_args(config: &PageConfig, exe: &Path, profile: &Path, root:
     args
 }
 
+/// Firefox's switches. The port is one the system picks, and Firefox says which ([`Process::port`]).
+pub(crate) fn firefox_args(profile: &Path) -> Vec<String> {
+    let mut args: Vec<String> = ["--headless", "--no-remote", "--profile"].map(String::from).to_vec();
+    args.push(profile.display().to_string());
+    args.extend(["--remote-debugging-port", "0", "about:blank"].map(String::from));
+    args
+}
+
+/// Firefox's preferences when it is driven.
+///
+/// Left alone, a driven Firefox changes some sixty preferences to suit the test suites it is usually driven by. One of
+/// them lets a page opened from a file read every other file, which would show the model a page that works and the
+/// person one that doesn't. They can only be refused together, so what is needed is set here instead.
+const FIREFOX_PREFS: &[(&str, &str)] = &[
+    ("remote.prefs.recommended", "false"),
+    // Clicks and keys count from the first moment a page is there, and in a window nobody is looking at.
+    ("dom.input_events.security.minNumTicks", "0"),
+    ("dom.input_events.security.minTimeElapsedInMS", "0"),
+    ("focusmanager.testmode", "true"),
+    // No question about a script that takes long or a page with many dialogs: nobody would answer it.
+    ("dom.max_script_run_time", "0"),
+    ("dom.max_chrome_script_run_time", "0"),
+    ("dom.ipc.reportProcessHangs", "false"),
+    ("dom.successive_dialog_time_limit", "0"),
+    // The page is as fast as one in front of the person.
+    ("dom.ipc.processPriorityManager.enabled", "false"),
+    ("threads.lower_mainthread_priority_in_background.enabled", "false"),
+    ("browser.tabs.unloadOnLowMemory", "false"),
+    // A server's error is shown as the server sent it, even when it sent nothing with it.
+    ("browser.http.blank_page_with_error_response.enabled", "true"),
+    // A computer without a network, and the private localhost, aren't "offline": localhost is there.
+    ("network.manage-offline-status", "false"),
+    // The little picture in the tab: nobody sees it, and a page without one isn't broken.
+    ("browser.chrome.site_icons", "false"),
+    // Scroll bars over the page rather than beside it, so pictures show the page at the width asked for.
+    ("ui.useOverlayScrollbars", "1"),
+    // 3D drawing, in software where there is no display (with MOZ_WEBGL_FORCE_EGL, see `spawn`).
+    ("webgl.force-enabled", "true"),
+    // Nothing kept: the profile is gone when the session ends.
+    ("browser.cache.disk.enable", "false"),
+    ("browser.sessionstore.resume_from_crash", "false"),
+    ("browser.pagethumbnails.capturing_disabled", "true"),
+    ("signon.rememberSignons", "false"),
+    ("signon.autofillForms", "false"),
+    // No pages of its own on the first start.
+    ("browser.aboutwelcome.enabled", "false"),
+    ("browser.preonboarding.enabled", "false"),
+    ("browser.shell.checkDefaultBrowser", "false"),
+    ("browser.startup.homepage_override.mstone", "\"ignore\""),
+    ("startup.homepage_welcome_url", "\"about:blank\""),
+    ("termsofuse.bypassNotification", "true"),
+    ("datareporting.policy.dataSubmissionPolicyBypassNotification", "true"),
+    // It asks nobody for anything by itself: no updates, no reports, no lists of sites, no looking up where it is.
+    ("app.update.disabledForTesting", "true"),
+    ("extensions.update.enabled", "false"),
+    ("extensions.systemAddon.update.enabled", "false"),
+    ("extensions.getAddons.cache.enabled", "false"),
+    ("app.normandy.enabled", "false"),
+    ("app.normandy.api_url", "\"\""),
+    ("datareporting.policy.dataSubmissionEnabled", "false"),
+    ("datareporting.healthreport.uploadEnabled", "false"),
+    ("datareporting.usage.uploadEnabled", "false"),
+    ("toolkit.telemetry.server", "\"\""),
+    ("telemetry.fog.test.localhost_port", "-1"),
+    ("telemetry.fog.init_on_shutdown", "false"),
+    ("services.settings.server", "\"data:,#none/v1\""),
+    ("security.remote_settings.intermediates.enabled", "false"),
+    ("security.certerrors.mitm.priming.enabled", "false"),
+    ("browser.safebrowsing.blockedURIs.enabled", "false"),
+    ("browser.safebrowsing.downloads.enabled", "false"),
+    ("browser.safebrowsing.malware.enabled", "false"),
+    ("browser.safebrowsing.phishing.enabled", "false"),
+    ("browser.search.update", "false"),
+    ("browser.region.network.url", "\"\""),
+    ("geo.provider.network.url", "\"\""),
+    ("browser.newtabpage.enabled", "false"),
+    ("browser.topsites.contile.enabled", "false"),
+    ("browser.ml.enable", "false"),
+    ("browser.translations.enable", "false"),
+    ("dom.push.connection.enabled", "false"),
+    ("network.captive-portal-service.enabled", "false"),
+    ("network.connectivity-service.enabled", "false"),
+];
+
+/// Firefox's preferences for the profile, as its `user.js`.
+pub(crate) fn firefox_prefs(config: &PageConfig) -> String {
+    let mut prefs = FIREFOX_PREFS.to_vec();
+    if !config.allow_external {
+        // Belt and braces behind the request check, as for Chromium: what would leave the computer goes to a proxy
+        // that isn't there, names aren't looked up ahead of time or elsewhere, and WebRTC keeps to the proxy.
+        prefs.extend([
+            ("network.proxy.type", "1"),
+            ("network.proxy.http", "\"127.0.0.1\""),
+            ("network.proxy.http_port", "9"),
+            ("network.proxy.ssl", "\"127.0.0.1\""),
+            ("network.proxy.ssl_port", "9"),
+            ("network.proxy.failover_direct", "false"),
+            (
+                "network.proxy.no_proxies_on",
+                "\"localhost, .localhost, 127.0.0.0/8, ::1\"",
+            ),
+            ("network.trr.mode", "5"),
+            ("network.dns.disablePrefetch", "true"),
+            ("network.prefetch-next", "false"),
+            ("network.http.speculative-parallel-limit", "0"),
+            ("media.peerconnection.ice.proxy_only", "true"),
+        ]);
+    }
+    if config.sandbox == Some(false) {
+        prefs.push(("security.sandbox.content.level", "0"));
+    }
+    prefs
+        .iter()
+        .map(|(name, value)| format!("user_pref(\"{name}\", {value});\n"))
+        .collect()
+}
+
+/// What a contained browser may read besides the system's own files: the project, the browser's own folder (it may be
+/// installed in the home folder), and the person's fonts.
+fn readable(config: &PageConfig, exe: &Path) -> Vec<PathBuf> {
+    let project = std::fs::canonicalize(&config.project).unwrap_or_else(|_| config.project.clone());
+    let mut read = vec![project];
+    if let Some(dir) = std::fs::canonicalize(exe).ok().as_deref().and_then(Path::parent) {
+        read.push(dir.to_path_buf());
+    }
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(data) = data_home() {
+        read.push(data.join("fonts"));
+    }
+    if let Some(home) = var("HOME") {
+        read.extend([".fonts", ".config/fontconfig", ".cache/fontconfig"].map(|p| home.join(p)));
+    }
+    read
+}
+
+/// Where the person's programs keep their data, fonts among it.
+fn data_home() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share")))
+}
+
 /// Whether Betty runs as root.
 pub(crate) fn running_as_root() -> bool {
     #[cfg(unix)]
@@ -101,47 +260,93 @@ pub(crate) fn running_as_root() -> bool {
 }
 
 impl Process {
-    /// Start the browser at `exe`.
+    /// Start the browser. Returns the pipes to a Chromium-family browser; Firefox is reached by its port.
     #[cfg(unix)]
-    pub(crate) fn spawn(config: &PageConfig, exe: &Path) -> Result<(Process, Pipes), String> {
+    pub(crate) fn spawn(launch: &Launch<'_>) -> Result<(Process, Option<Pipes>), String> {
         use command_fds::{CommandFdExt, FdMapping};
         use std::os::{fd::OwnedFd, unix::process::CommandExt};
 
+        let Launch { config, exe, .. } = launch;
         let profile = make_profile_dir()?;
         let cleanup = |e: String| {
             let _ = std::fs::remove_dir_all(&profile);
             e
         };
-        let (browser_reads, to_browser) =
-            std::io::pipe().map_err(|e| cleanup(format!("Couldn't make a pipe for the browser: {e}.")))?;
-        let (from_browser, browser_writes) =
-            std::io::pipe().map_err(|e| cleanup(format!("Couldn't make a pipe for the browser: {e}.")))?;
-        let args = launch_args(config, exe, &profile, running_as_root());
-        let mut child = {
-            // The command holds the browser's ends of the pipes until it is dropped, at the end of this block, so
-            // that Betty sees the pipe close when the browser exits.
-            let mut command = Command::new(exe);
-            command
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .fd_mappings(vec![
-                    FdMapping {
-                        parent_fd: OwnedFd::from(browser_reads),
-                        child_fd: 3,
-                    },
-                    FdMapping {
-                        parent_fd: OwnedFd::from(browser_writes),
-                        child_fd: 4,
-                    },
-                ])
-                .map_err(|e| cleanup(format!("Couldn't hand the pipes to the browser: {e}.")))?;
-            command
-                .spawn()
-                .map_err(|e| cleanup(format!("Couldn't start the browser at {}: {e}.", exe.display())))?
+        let mut command = match launch.containment {
+            Some(c) => {
+                let mut command = c
+                    .browser(
+                        exe,
+                        &readable(config, exe),
+                        std::slice::from_ref(&profile),
+                        launch.private,
+                    )
+                    .ok_or_else(|| cleanup("Betty's sandbox can't hold the browser now.".into()))?;
+                // The profile is the only folder it may write in.
+                command.env("TMPDIR", &profile);
+                command
+            }
+            None => Command::new(exe),
         };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let mut pipes = None;
+        match launch.engine {
+            Engine::Chrome => {
+                let (browser_reads, to_browser) =
+                    std::io::pipe().map_err(|e| cleanup(format!("Couldn't make a pipe for the browser: {e}.")))?;
+                let (from_browser, browser_writes) =
+                    std::io::pipe().map_err(|e| cleanup(format!("Couldn't make a pipe for the browser: {e}.")))?;
+                command
+                    .args(launch_args(config, exe, &profile, running_as_root()))
+                    .fd_mappings(vec![
+                        FdMapping {
+                            parent_fd: OwnedFd::from(browser_reads),
+                            child_fd: 3,
+                        },
+                        FdMapping {
+                            parent_fd: OwnedFd::from(browser_writes),
+                            child_fd: 4,
+                        },
+                    ])
+                    .map_err(|e| cleanup(format!("Couldn't hand the pipes to the browser: {e}.")))?;
+                pipes = Some(Pipes {
+                    to_browser,
+                    from_browser,
+                });
+            }
+            Engine::Firefox => {
+                std::fs::write(profile.join("user.js"), firefox_prefs(config))
+                    .map_err(|e| cleanup(format!("Couldn't write the browser's settings: {e}.")))?;
+                command.args(firefox_args(&profile));
+                // Its own home, so nothing is left in the person's; their fonts are found through the data folder.
+                if let Some(data) = data_home() {
+                    command.env("XDG_DATA_HOME", data);
+                }
+                command
+                    .env("HOME", &profile)
+                    .env("XDG_CONFIG_HOME", profile.join("config"))
+                    .env("XDG_CACHE_HOME", profile.join("cache"))
+                    .env("MOZ_CRASHREPORTER_DISABLE", "1")
+                    .env("GSETTINGS_BACKEND", "memory");
+                // Without a display, Firefox draws 3D only when told to do it this way. The display is taken away
+                // even where there is one, so that a page is drawn the same on every computer.
+                command.env("MOZ_WEBGL_FORCE_EGL", "1");
+                for name in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"] {
+                    command.env_remove(name);
+                }
+            }
+        }
+        let spawned = command
+            .spawn()
+            .map_err(|e| cleanup(format!("Couldn't start the browser at {}: {e}.", exe.display())));
+        // The command holds the browser's ends of the pipes until it is dropped; Betty sees the pipe close when the
+        // browser exits only once they are gone.
+        drop(command);
+        let mut child = spawned?;
         let stderr = Arc::new(Mutex::new(String::new()));
         if let Some(mut pipe) = child.stderr.take() {
             let keep = stderr.clone();
@@ -174,16 +379,34 @@ impl Process {
                 profile,
                 stderr,
             },
-            Pipes {
-                to_browser,
-                from_browser,
-            },
+            pipes,
         ))
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn spawn(_config: &PageConfig, _exe: &Path) -> Result<(Process, Pipes), String> {
+    pub(crate) fn spawn(_launch: &Launch<'_>) -> Result<(Process, Option<Pipes>), String> {
         Err("The page tools work on Linux and macOS only.".into())
+    }
+
+    /// The port Firefox takes commands on, once it says so. An error when it exits first, or takes longer than
+    /// `timeout`.
+    pub(crate) async fn port(&mut self, timeout: Duration) -> Result<u16, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(port) = port_in(&self.stderr_tail()) {
+                return Ok(port);
+            }
+            if self.has_exited() {
+                return Err("it exited straight away.".into());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "it wasn't ready to be driven after {} seconds.",
+                    timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Whether the browser has exited (reaping it if so).
@@ -258,6 +481,14 @@ fn kill_group(group: i32) {
 #[cfg(not(unix))]
 fn kill_group(_group: i32) {}
 
+/// The port in Firefox's line `WebDriver BiDi listening on ws://127.0.0.1:41027`.
+fn port_in(output: &str) -> Option<u16> {
+    let (_, rest) = output.split_once("WebDriver BiDi listening on ws://")?;
+    // Only once the whole line is there: half a number is a number too.
+    let (address, _) = rest.split_once('\n')?;
+    address.trim().rsplit(':').next()?.parse().ok()
+}
+
 /// A new, private folder for the browser's profile.
 fn make_profile_dir() -> Result<PathBuf, String> {
     let base = std::env::temp_dir();
@@ -299,7 +530,9 @@ fn remove_profile(profile: &Path) {
 pub(crate) fn start_failure(exe: &Path, why: &str, stderr: &str) -> String {
     let mut out = format!("The browser at {} didn't start: {why}", exe.display());
     let lower = stderr.to_lowercase();
-    if lower.contains("error while loading shared libraries") {
+    if lower.contains("error while loading shared libraries") && find::engine(exe) == Engine::Firefox {
+        out.push_str("\nIt is missing system libraries. Install your system's own Firefox package, which brings them.");
+    } else if lower.contains("error while loading shared libraries") {
         out.push_str(
             "\nIt is missing system libraries. On Ubuntu or Debian, `npx playwright install-deps chromium` installs \
              them (it needs sudo); or install the distribution's chromium package, which brings its own.",
@@ -373,6 +606,27 @@ mod tests {
                 .iter()
                 .any(|a| a.starts_with("--proxy-server=") || a.starts_with("--host-resolver-rules"))
         );
+    }
+
+    #[test]
+    fn firefox_gets_its_own_profile_and_says_its_port() {
+        let args = firefox_args(Path::new("/tmp/prof"));
+        assert_eq!(args[..4], ["--headless", "--no-remote", "--profile", "/tmp/prof"]);
+        let mut c = config();
+        let prefs = firefox_prefs(&c);
+        assert!(prefs.contains("user_pref(\"network.proxy.type\", 1);"));
+        assert!(prefs.contains("user_pref(\"network.proxy.http\", \"127.0.0.1\");"));
+        assert!(!prefs.contains("security.sandbox"));
+        c.allow_external = true;
+        c.sandbox = Some(false);
+        let prefs = firefox_prefs(&c);
+        assert!(!prefs.contains("network.proxy") && prefs.contains("security.sandbox.content.level"));
+        assert_eq!(
+            port_in("noise\nWebDriver BiDi listening on ws://127.0.0.1:41027\nmore"),
+            Some(41027)
+        );
+        assert_eq!(port_in("WebDriver BiDi listening on ws://127.0.0.1:410"), None);
+        assert_eq!(port_in("nothing yet\n"), None);
     }
 
     #[test]

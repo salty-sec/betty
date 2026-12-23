@@ -30,10 +30,10 @@ tools for other programs). See `mcp.md`.
 **`betty-checks`** is a set of hooks: the syntax checks after each edit and the finish check (`checks.md`).
 **`betty-memory`** holds the notebook (a tool, and a hook that keeps it through compaction) and lasting memory
 (`memory.md`). **`betty-web`** holds `web_search` and `web_get` (`web.md`). **`betty-page`** holds the page tools and
-the headless browser behind them, talking the DevTools protocol over pipes (`pages.md`). **`betty-vm`** holds the
-throwaway VMs: QEMU, a QMP client, SSH and a writer for cloud-init's seed disc (`vms.md`). The python and serial tools
-are in `betty-tools` (they share its sandbox), and server care is in `betty-models` (`server.rs`), because it holds
-requests the client is making.
+the headless browser behind them: a Chromium-family one, spoken to with the DevTools protocol over pipes, or Firefox,
+with WebDriver BiDi over a WebSocket (`pages.md`). **`betty-vm`** holds the throwaway VMs: QEMU, a QMP client, SSH and
+a writer for cloud-init's seed disc (`vms.md`). The python and serial tools are in `betty-tools` (they share its
+sandbox), and server care is in `betty-models` (`server.rs`), because it holds requests the client is making.
 
 **`betty`** is the command. It works with a model on the current folder (`betty ask`, in `session.rs`, with the
 person's side in `front.rs`), serves Betty's tools over MCP (`betty mcp`), checks the sandbox (`betty sandbox`), runs

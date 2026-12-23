@@ -155,9 +155,14 @@ pub(crate) fn judge(address: &str, project: &Path, allow_external: bool, scope: 
 /// Checked after every load and action, because a page can move itself somewhere no request check saw: the browser
 /// may load another file without asking the request check first.
 pub(crate) fn page_allowed(address: &str, project: &Path, allow_external: bool, scope: Option<Scope>) -> bool {
-    address.is_empty()
-        || address.starts_with("chrome-error:")
-        || judge(address, project, allow_external, scope) == Verdict::Allow
+    address.is_empty() || is_error_page(address) || judge(address, project, allow_external, scope) == Verdict::Allow
+}
+
+/// The browser's own page about an address that didn't load or was refused.
+pub(crate) fn is_error_page(address: &str) -> bool {
+    ["chrome-error:", "about:neterror", "about:certerror"]
+        .iter()
+        .any(|p| address.starts_with(p))
 }
 
 /// An `http` or `https` address the browser may open, with `0.0.0.0` (which servers print when they listen on every
@@ -287,7 +292,7 @@ fn file_allowed(path: &Path, project: &Path) -> bool {
 /// A file address shown to the model as a path inside the project, which is shorter and easier to act on. Other
 /// addresses are shown as they are.
 pub(crate) fn display_url(address: &str, project: &Path) -> String {
-    if address.starts_with("chrome-error:") {
+    if is_error_page(address) {
         // Where the browser goes when a page couldn't load or was refused.
         return "the browser's error page (the last address didn't load or was refused)".to_string();
     }

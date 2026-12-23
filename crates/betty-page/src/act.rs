@@ -178,19 +178,7 @@ pub(crate) async fn click(tab: &Tab, found: &Found) -> Result<(), String> {
         ));
     }
     let (x, y) = (point["x"].as_f64().unwrap_or(0.0), point["y"].as_f64().unwrap_or(0.0));
-    tab.call(
-        "Input.dispatchMouseEvent",
-        json!({"type": "mouseMoved", "x": x, "y": y}),
-    )
-    .await?;
-    for kind in ["mousePressed", "mouseReleased"] {
-        tab.call(
-            "Input.dispatchMouseEvent",
-            json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}),
-        )
-        .await?;
-    }
-    Ok(())
+    tab.click_at(x, y).await
 }
 
 /// Get a field ready for typing: check it takes text, focus it and select what it holds, or set the value
@@ -306,7 +294,7 @@ pub(crate) async fn type_text(tab: &Tab, found: &Found, text: &str) -> Result<()
         });
     }
     if prepared["typing"] == Value::Bool(true) {
-        tab.call("Input.insertText", json!({"text": text})).await?;
+        tab.insert_text(&found.handle, text).await?;
         if prepared["field"] == Value::Bool(true) {
             tab.call_on(&found.handle, AFTER_TYPE_FN, &[]).await?;
         }
@@ -320,19 +308,6 @@ pub(crate) async fn value_phrase(tab: &Tab, found: &Found) -> String {
         Ok(Value::String(s)) => s,
         _ => "couldn't be read back".to_string(),
     }
-}
-
-/// Press Enter in the focused element (submits a form from a text field).
-pub(crate) async fn press_enter(tab: &Tab) -> Result<(), String> {
-    let key = json!({"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13});
-    let mut down = key.clone();
-    down["type"] = json!("keyDown");
-    down["text"] = json!("\r");
-    let mut up = key;
-    up["type"] = json!("keyUp");
-    tab.call("Input.dispatchKeyEvent", down).await?;
-    tab.call("Input.dispatchKeyEvent", up).await?;
-    Ok(())
 }
 
 /// Why an element can't be acted on, for the model.

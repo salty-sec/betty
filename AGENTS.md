@@ -36,13 +36,13 @@ evidence for each, are listed in `docs/SPEC.md` under "Lessons kept".
   llama.cpp's server with the tiny test model over all three APIs; not yet with a real model.
 - **Milestone 4 (Shannon's tools and ours): built.** `betty-checks` (syntax checks after each edit for eight
   languages, page errors, the finish check), `betty-memory` (notebook, lasting memory), `betty-web` (`web_search`,
-  `web_get`), `betty-page` (page tools, headless Chromium over pipes), `betty-vm` (QEMU VMs), `python` and `serial`
+  `web_get`), `betty-page` (page tools, a headless Firefox or Chromium), `betty-vm` (QEMU VMs), `python` and `serial`
   in `betty-tools`, server care in `betty-models` (`server.rs`), goals and loop guarding (`/goal`,
   `Agent::ask_aside`, `Limits::repeat_*`), wired in `crates/betty/src/abilities.rs`. Each tool is offered only where
   it can work (`docs/tools.md`). It came with a review of the whole codebase; the sandbox now makes `.git`, `.betty`
   and `.claude` read-only, hides the person's sockets and gives each command its own process namespace
   (`docs/decisions/0012`), so git commands that write fail inside it. VMs were tried for real under QEMU (software
-  emulation); the page tools' real-browser tests run only on CI (no browser here); nothing has been tried with a real
+  emulation); the page tools' real-browser tests run wherever a Firefox or Chromium is installed, and on CI; nothing has been tried with a real
   model yet beyond milestone 3's checks.
 - **Milestone 5 (Shannon v2 on Tauri): next.**
 

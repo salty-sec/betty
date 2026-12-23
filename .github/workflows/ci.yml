@@ -29,7 +29,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Ubuntu's runners restrict unprivileged user namespaces through AppArmor, and Betty's sandbox needs them to
       # work fully. Allowing them lets the sandbox tests run instead of skipping. Bubblewrap is installed so its
-      # fallback is tested too; google-chrome (already on the runner) runs the page tools' browser tests.
+      # fallback is tested too; google-chrome and firefox (already on the runner) run the page tools' browser tests.
       - name: Allow the sandbox's namespaces, and install bubblewrap
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
