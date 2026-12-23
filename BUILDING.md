@@ -35,7 +35,7 @@ offered when its program is missing. The tests that need one skip, saying so, wi
 
 - the syntax checks use `python3`, `node`, TypeScript's `tsc`, `cc` or `gcc`, `rustfmt`, `javac` and `bash`, each
   only for its own language;
-- the page tools need a Chromium-family browser (Chromium, Google Chrome, or Playwright's headless shell:
+- the page tools need Firefox or a Chromium-family browser (Chromium, Google Chrome, or Playwright's headless shell:
   `npx playwright install chromium-headless-shell`);
 - the VMs need QEMU and SSH (`sudo apt install qemu-system-x86 qemu-utils openssh-client`; see `docs/vms.md` for
   Fedora and Arch, and for KVM);
@@ -69,9 +69,6 @@ git clone https://github.com/salty-sec/betty.git
 cd betty
 ```
 
-While the repository is private, cloning needs a GitHub account that has been given access, signed in through `git`
-(for example with the GitHub command line tool, `gh auth login`).
-
 ## Step 3: build
 
 ```sh
@@ -92,7 +89,12 @@ cargo build --release
 ```
 
 This takes longer, because it optimises the whole program at once, and produces a smaller, faster program at
-`target/release/betty`. You can copy that one file anywhere on your path; it needs nothing else to run.
+`target/release/betty`. You can copy that one file anywhere on your path; it needs nothing else to run. Or let Cargo
+do both, and put it in `~/.cargo/bin`:
+
+```sh
+cargo install --path crates/betty --locked
+```
 
 ## Step 4: run the tests
 
@@ -124,9 +126,11 @@ Rust's linter and treats every warning as an error, as CI does.
 
 ## Step 5: try it with a model server
 
-If you have a model server running, Betty can talk to it. Betty finds out where the server is and what it speaks from
+If you have a model server running, Betty can talk to it. `docs/engines.md` shows how to set one up, engine by engine.
+Betty finds out where the server is and what it speaks from
 a model profile; it comes with profiles for llama.cpp's server, Strata, Basalt, vLLM, Ollama, and (if you choose)
-Anthropic's and OpenAI's cloud APIs. For example, with llama.cpp's server started on its usual port:
+Anthropic's and OpenAI's cloud APIs. For example, with llama.cpp's server started on port 8080
+(recent versions use another port unless told):
 
 ```sh
 # Start the server first, in another terminal (any GGUF model with a chat template will do):
@@ -232,11 +236,11 @@ The repository is a Cargo workspace: one repository holding several Rust package
 - `prompts/` holds the system prompt Betty ships with, as plain text.
 - `examples/scripts/` holds example scripts for the scripted model.
 - `scripts/` holds the conformance run against llama.cpp's server and the tool that makes its test model.
-- `docs/` holds the design: `SPEC.md` (the agreed plan), `architecture.md` (how the code fits together),
-  `tools.md` (Betty's tools), `permissions-and-sandbox.md`, `settings.md`, `skills-and-hooks.md`, `mcp.md`,
-  `models.md` (profiles, the checks and server care), `compatibility.md` (engines tried), `checks.md`, `memory.md`,
-  `python-and-serial.md`, `web.md`, `pages.md`, `vms.md`, `protocol.md` (what an app reads and
-  sends), `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were made).
+- `docs/` holds the design: `SPEC.md` (the agreed plan), `architecture.md` (how the code fits together), `engines.md`
+  (setting up each engine), `tools.md` (Betty's tools), `permissions-and-sandbox.md`, `settings.md`,
+  `skills-and-hooks.md`, `mcp.md`, `models.md` (profiles, the checks and server care), `compatibility.md` (engines
+  tried), `checks.md`, `memory.md`, `python-and-serial.md`, `web.md`, `pages.md`, `vms.md`, `protocol.md` (what an app
+  reads and sends), `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were made).
 
 ## When something goes wrong
 
@@ -262,10 +266,6 @@ Betty from.
 **Downloads from crates.io fail.** The first build needs internet access to fetch dependencies. Behind a company proxy
 or firewall, set the usual `HTTPS_PROXY` variable, and if the proxy uses its own certificate, point Cargo at it with
 `CARGO_HTTP_CAINFO=/path/to/certificate.pem`.
-
-**`git clone` asks for a password or says the repository doesn't exist.** While the repository is private, GitHub
-answers "not found" to anyone without access. Make sure your account has been given access and that `git` is signed
-in to it.
 
 **`betty sandbox` says the sandbox can't start.** It says why. "This kernel doesn't have Landlock switched on" means
 the kernel is older than 5.13, or was built or booted without Landlock in its list of security modules (check with

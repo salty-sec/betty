@@ -1,149 +1,202 @@
-# Betty
+<p align="center">
+  <img src="docs/media/betty.svg" width="100%" alt="Betty: the open agent harness for models you run yourself. The name is bent from copper wire that runs into a maze, where a mechanical mouse learns the way.">
+</p>
 
-Betty is an agent harness: the program that sits between you and an AI model, gives the model tools to work with
-(running commands, reading and editing files, searching, testing its own work), asks you before it does anything
-that matters, and keeps a record of everything it did. It is written in Rust, it is open source under the MIT
-licence, and it is built first for models that run on your own machines.
+<p align="center">
+  <a href="https://github.com/salty-sec/betty/actions/workflows/ci.yml"><img src="https://github.com/salty-sec/betty/actions/workflows/ci.yml/badge.svg?branch=main" alt="Tests on main"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache%202.0-dd8449" alt="Apache 2.0 licence"></a>
+  <a href="BUILDING.md"><img src="https://img.shields.io/badge/Rust-1.88%2B-dd8449" alt="Rust 1.88 or newer"></a>
+  <img src="https://img.shields.io/badge/runs%20on-Linux-5b6b79" alt="Runs on Linux">
+</p>
 
-It is named after Betty Shannon, the Bell Labs mathematician who worked alongside Claude Shannon. Its companion
-desktop app, Shannon v2, lives in its own repository.
+<p align="center">
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="docs/engines.md"><b>Set up your engine</b></a> ·
+  <a href="#what-it-can-do">What it can do</a> ·
+  <a href="#safe-by-default">Safety</a> ·
+  <a href="#guides">Guides</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-## Where this project stands
+**Betty turns a model on your own computer into one that gets work done.** It gives the model tools to run commands,
+read and edit files, search, open web pages and test its own work. It asks you before anything that matters, and it
+keeps a record of everything it did. No account and no cloud are needed: your code stays on your machines.
 
-Betty is being built milestone by milestone, in the order `docs/SPEC.md` lists them.
+It works with llama.cpp, Ollama, vLLM, Strata, Basalt, and any other server that speaks an open API.
 
-Milestone 1, the skeleton, put the agent loop in place: messages, events, approvals, time limits, clean stopping, the
-session log and the prompt, all tested against a scripted model. Milestone 2 connected Betty to real model servers,
-with a client for each of the three open APIs (OpenAI chat completions, Anthropic Messages and OpenAI Responses),
-model profiles kept in plain files, and conformance checks that CI runs against llama.cpp's server.
+<p align="center">
+  <img src="docs/media/session.svg" width="100%" alt="A terminal session: a model writes a small Python module and its tests, Betty asks before the first file is written, the tests fail, the model finds a bug of its own, fixes it, and all 12 tests pass.">
+  <br>
+  <sub>A real session, shortened, sped up and coloured in: Qwen 4 35B-A3B on a laptop's integrated graphics. Its tests
+  caught a bug of its own, and it fixed it. The whole request took 2 minutes 43 seconds.</sub>
+</p>
 
-Milestone 3 gives Betty Claude Code's features, written as our own code:
+## Quick start
 
-- **Tools**: run commands (in the foreground with a time limit, or in the background), read, write and edit files
-  (an edit needs a read first, and is refused if the file changed on disk since), find files by name and by content,
-  a todo list, questions for you, and skills. `docs/tools.md` describes each one.
-- **Permission modes**: default (asks before changing files), accept edits, plan (look and plan only, until you
-  approve the plan) and full access, with allow, ask and deny rules in your settings, and "yes for this session".
-- **A sandbox, on by default**: commands can write only inside the project and the temporary folder, and have no
-  network, only a private `localhost` on which they can try the servers they start. Betty builds it with the Linux
-  kernel's own features (Landlock, seccomp, namespaces), checks it works before the first command, and tells you
-  plainly if it can't start. `docs/permissions-and-sandbox.md` explains it.
-- **Hooks** before and after tool calls, when the model finishes, and after compaction; **skills** in the open Agent
-  Skills format; **MCP**, both using MCP servers' tools and offering Betty's own (`betty mcp`). See
-  `docs/skills-and-hooks.md` and `docs/mcp.md`.
-- **Compaction and trimming** when the context fills up, **pictures** for models that can see (and notes in their
-  place for models that can't), **effort levels** you can change during a session, and **sessions that are saved**,
-  carried on with `--resume`, and **rewound** to an earlier request, with the files put back.
-- **JSON lines both ways**, so an app such as Shannon v2 can drive a session: requests, approvals, answers, plan
-  go-aheads and stops in, events out. See `docs/protocol.md`.
+**1. Install Betty.** You need Linux, [Rust](https://rustup.rs) 1.88 or newer, `git` and a C compiler
+(`sudo apt install build-essential` on Debian and Ubuntu).
 
-Milestone 4 adds Shannon's tools and our own, each offered only where it can work on your machine, so the opening
-prompt stays short:
+```sh
+git clone https://github.com/salty-sec/betty.git
+cd betty
+cargo install --path crates/betty --locked
+```
 
-- **Checks after each edit**: a syntax check for Python, JavaScript, TypeScript, C and C++, Rust, Java, shell and
-  JSON, and page errors for HTML; before finishing, the project's own check (such as `cargo test`) must have passed
-  since the last change. Nothing in the project is run to check it. See `docs/checks.md`.
-- **Goals**: `/goal <what done looks like>` keeps working, turn after turn, until the same model judges the goal met,
-  with a turn limit and a stop when the work goes in circles. The same call made over and over is noticed too.
-- **A notebook** for working notes that survive compaction, and **lasting memory** across sessions, for you and for
-  the project, kept as plain Markdown files you can read and edit. See `docs/memory.md`.
-- **Python** in one interpreter per session that keeps its state, inside the sandbox; **serial ports**, with every
-  byte logged. See `docs/python-and-serial.md`.
-- **The web**: `web_search` through your own SearXNG and `web_get`, a page reader; both ask first. See `docs/web.md`.
-- **Page tools**: `look_at_page`, `read_page`, `click` and `type` on the project's pages and local servers, in a
-  headless Firefox or Chromium that may not reach other computers. See `docs/pages.md`.
-- **Throwaway VMs**: Ubuntu under QEMU, with no network until you allow it, snapshots and screenshots, for installs
-  and anything risky. See `docs/vms.md`.
-- **Server care**: a profile can say how to start and stop its model server; Betty starts it when asked, restarts it
-  if it crashes, and holds requests while it comes back. See "Looking after the server" in `docs/models.md`.
+This builds one program, `betty`, and puts it in `~/.cargo/bin`. It takes a few minutes the first time.
+[BUILDING.md](BUILDING.md) explains every step, and what to do when one fails.
 
-Milestone 4 also came with a code review of the whole codebase for quality, integrity and correctness; the fixes
-(a much stricter sandbox among them) are described in the pages above and in `docs/decisions/`.
+**2. Start your model.** With llama.cpp, for example:
 
-Next is Shannon v2 on Tauri (milestone 5), then subagents across machines and `betty bench` (milestone 6).
+```sh
+llama-server -m your-model.gguf --ctx-size 65536 --port 8080
+```
 
-## Using it
+Using something else? [docs/engines.md](docs/engines.md) has the exact commands for each engine, how to choose a
+model, and what to check when something doesn't work.
 
-With a model server running (llama.cpp's server on its usual port, for example), start Betty in a project's folder:
+**3. Put it to work** in a project's folder:
 
 ```sh
 cd ~/code/my-project
-betty ask -p llama-cpp                       # a conversation, one request per line
-betty ask -p llama-cpp "Why do the tests fail?"
-betty ask -p llama-cpp --mode plan           # look and plan first
-betty ask -p llama-cpp --resume last         # carry on the last session in this folder
+betty ask -p llama-cpp --context 65536 "Why do the tests fail? Fix it."
 ```
 
-Between requests you can type commands:
+Leave out the question to have a conversation instead. Two more commands are worth running once:
+
+```sh
+betty check -p llama-cpp     # does this server do everything Betty needs?
+betty sandbox                # can commands be boxed in on this computer?
+```
+
+On Ubuntu 24.04 and later, `betty sandbox` will probably say that it only partly works. Betty then asks before every
+command. [BUILDING.md](BUILDING.md#step-7-check-the-sandbox) says which system setting changes that.
+
+No model at hand? `cargo run -- script examples/scripts/read-and-fix.json` plays a whole turn with a scripted one.
+
+## Engines
+
+| Engine | Good for | Profile | How far it is tested |
+| --- | --- | --- | --- |
+| [llama.cpp](docs/engines.md#llamacpp) | Almost any computer and any GGUF model | `llama-cpp` | Every check passes with a real model, and CI repeats them on every change |
+| [Strata](docs/engines.md#strata) | Large mixture-of-experts models on ordinary graphics cards | `strata` | Every check passes with a real model, on NVIDIA and Intel graphics |
+| [Basalt](docs/engines.md#basalt) | The most speed from an NVIDIA RTX 50 card | `basalt` | Every check passes with a real model |
+| [Ollama](docs/engines.md#ollama) | The easiest start | `ollama` | Works around its quirks; tried with a tiny test model only |
+| [vLLM](docs/engines.md#vllm) | Servers with large graphics cards | `vllm` | Not tried yet |
+| [LM Studio](docs/engines.md#lm-studio) | A desktop app that also serves | `--url` | Not tried yet |
+| [Anthropic, OpenAI](docs/engines.md#cloud-apis) | When you choose to use the cloud | `anthropic`, `openai` | Tested against recorded replies only |
+
+[docs/compatibility.md](docs/compatibility.md) lists every run with versions and dates. If you try one that isn't
+there yet, [your result is one of the most useful things you can send](CONTRIBUTING.md#ways-to-help).
+
+## What it can do
+
+- **Work on code.** Run commands, in the foreground or the background; read, write and edit files; search by name and
+  by content; keep a to-do list; ask you a question when it needs one.
+- **Check itself.** Each edit gets a syntax check, in eight languages. When the model says that it is done, but the
+  project's own check, such as `cargo test`, hasn't passed since its last edit, Betty sends it back to run it.
+- **Plan first.** In plan mode it only looks, then shows you a plan to accept.
+- **Keep going.** `/goal` works on, turn after turn, until the goal is judged met. It stops when the work goes in
+  circles.
+- **Remember.** Sessions are saved, and can be resumed or rewound with the files put back. Lasting notes about you and
+  your project are plain Markdown files that you can read and edit.
+- **See its own web pages.** It opens the project's pages in a Firefox or Chromium of its own, takes pictures, reads
+  the errors, clicks and types.
+- **Search the web**, through a SearXNG that you run.
+- **Try risky things elsewhere**, in a throwaway Ubuntu VM that has no network until you allow it.
+- **Look after the model server.** Betty can start it, restart it when it crashes, and hold requests while it loads.
+- **Fit in.** It uses tools from MCP servers and offers its own over MCP, reads skills in the open Agent Skills
+  format, and runs your hooks.
+
+Each tool is offered only where it can work, so the model isn't told about things your computer can't do.
+
+## Safe by default
+
+- **Commands run in a sandbox.** They can write only in your project and the temporary folder, and have no network,
+  only a private `localhost` for trying the servers they start. They can still read the files that you can read. Betty
+  builds the sandbox from features of the Linux kernel, and tells you plainly when it can't.
+- **You decide what happens.** By default Betty asks before it changes a file, and shows you the change. You choose
+  how much it may do without asking, from "look only" to "everything", with rules for what is always or never allowed.
+- **A project can't talk its way in.** Settings that come with a project can't loosen anything until you say that you
+  trust it.
+
+[docs/permissions-and-sandbox.md](docs/permissions-and-sandbox.md) explains exactly what is protected and how. No
+sandbox is perfect: read what you approve, and use a VM for code you don't trust.
+
+## Made for local models
+
+A local model has to read the whole opening prompt before it can say a word, so every part of Betty is kept small.
+
+| | |
+| --- | --- |
+| Opening prompt | about 3,200 tokens, with all 24 tools on offer |
+| Memory | about 11 MB while it waits for you |
+| Program | one file of about 10 MB, with nothing else to install |
+
+<sub>Measured on 2026-12-23 with a release build on x86-64 Linux. Betty counts the opening prompt by estimate, and prints it
+at the start of every session.</sub>
+
+The model's words go back to the server byte for byte, so its cache of the conversation holds and only what is new has
+to be read. In the session above, more than 90% of what the model was sent came from that cache on most calls. Tool
+calls that a server fails to recognise, replies that are cut off and broken streams are handled, so that a small quirk
+in an engine doesn't end your session.
+
+## During a conversation
 
 | Command | What it does |
 | --- | --- |
-| `/mode [name]` | Show the permission mode, or change it: `default`, `accept_edits`, `plan`, `full_access`. |
-| `/plan` | Switch to plan mode. |
-| `/compact [focus]` | Replace the conversation with a summary now, optionally saying what it must keep. |
-| `/rewind [n]` | List your requests, or go back to just before request `n`, putting back the files Betty's tools changed (`--keep-files` leaves them). |
-| `/undo` | Go back to just before your last request, putting files back. |
-| `/effort [level]` | Show the model's effort levels, or change the level. |
-| `/todos`, `/tools`, `/skills`, `/jobs` | Show the todo list, the tools, the skills found, the background commands. |
-| `/context`, `/sandbox`, `/session` | How full the context is, what the sandbox allows, where the session is saved. |
-| `/goal [text\|off]` | Work until the goal is met, judged after each turn (at most 10 turns); show or clear it. |
-| `/notebook` | Show the model's working notes for this session. |
-| `/server [start\|stop\|status]` | Look after the model server, for a profile with a `[server]` table. |
-| `/quit` | End the session. |
+| `/mode [name]` | Show how much Betty may do without asking, or change it: `default`, `accept_edits`, `plan`, `full_access`. |
+| `/plan` | Look and plan first. |
+| `/goal [text\|off]` | Work until the goal is met, judged after each turn (at most 10 turns). |
+| `/undo`, `/rewind [n]` | Go back to before your last request, or before request `n`, and put back the files that Betty's tools changed. |
+| `/compact [focus]` | Replace the conversation so far with a summary, to make room. |
+| `/effort [level]` | How hard the model should think, for models with levels. |
+| `/server [start\|stop\|status]` | Look after the model server. |
+| `/help` | All the commands. |
 
-Put `@path/to/picture.png` in a request to attach a picture. Press Ctrl-C to stop a turn; press it again while it is
-stopping to end the session (background commands, the browser and VMs are stopped first); a third press leaves at
-once.
+Put `@path/to/picture.png` in a request to show the model a picture. Ctrl-C stops a turn; a second one ends the
+session. `betty ask --resume last` carries on where you left off.
 
-To check how well a server keeps to its API, and whether the sandbox works on your machine:
+## Guides
 
-```sh
-betty check -p llama-cpp
-betty sandbox
-```
+| To | Read |
+| --- | --- |
+| Set up an engine and choose a model | [engines.md](docs/engines.md) |
+| Write a profile for your model, and have Betty start its server | [models.md](docs/models.md) |
+| Set rules, folders and defaults | [settings.md](docs/settings.md) |
+| Know what is protected | [permissions-and-sandbox.md](docs/permissions-and-sandbox.md) |
+| See every tool | [tools.md](docs/tools.md), [checks.md](docs/checks.md), [pages.md](docs/pages.md), [web.md](docs/web.md), [vms.md](docs/vms.md), [python-and-serial.md](docs/python-and-serial.md), [memory.md](docs/memory.md) |
+| Add skills, hooks and MCP servers | [skills-and-hooks.md](docs/skills-and-hooks.md), [mcp.md](docs/mcp.md) |
+| Build an app on Betty | [protocol.md](docs/protocol.md): one JSON object per line, both ways |
+| Understand or change the code | [architecture.md](docs/architecture.md), [SPEC.md](docs/SPEC.md), [decisions](docs/decisions/README.md) |
 
-`docs/models.md` explains profiles, the checks and how to add your own engine, `docs/settings.md` explains the
-settings files, and `docs/compatibility.md` lists the engines tried so far. You can also watch the loop work with no
-server at all: this runs a whole turn against a scripted model that reads a file, fixes a typo and checks its work,
-asking you before each change:
+## Where it stands
 
-```sh
-cargo run -- script examples/scripts/read-and-fix.json
-```
+Betty is young: the first line was written in December 2026, this is version 0.1.0, and details still change. What to
+know before you rely on it:
 
-## Building it
+- **Linux only for now.** It may build on a Mac, but nobody has checked, and the sandbox needs Linux. Windows isn't
+  planned.
+- **You build it yourself.** There are no ready-made downloads yet.
+- **The terminal view is plain.** It prints line by line, without colours or panels.
+- **Next up** are helpers that work on other computers at the same time, and `betty bench` for comparing models.
 
-`BUILDING.md` walks through building Betty from source, step by step, including what to do when a step fails. In
-short, with Rust 1.88 or newer installed:
+## Contributing
 
-```sh
-cargo build --release
-cargo test
-```
+Bug reports, engine results, better documentation and code are all welcome. **You may use AI tools, as long as you say
+so.** [CONTRIBUTING.md](CONTRIBUTING.md) has the few rules there are. If you find a way around the sandbox or the
+approvals, please report it privately, as [SECURITY.md](SECURITY.md) describes.
 
-The program ends up at `target/release/betty`. `docs/architecture.md` explains how the code fits together.
+## The name
 
-## Why it exists
-
-Betty's authors spent months running coding agents on local models, mostly through Claude Code. Claude
-Code works well, but it is proprietary, so it can't be shipped with an open app or changed to fit small models. Its
-opening prompt is also written for a large cloud model: about 17,000 tokens that a local model has to read before it
-can say a word. Betty is our own harness, built from what those months of experiments taught us, with the same
-abilities and a much lighter footprint.
-
-## What it will do
-
-The short version: everything Claude Code does for a coding session (milestone 3 brings most of that), everything the
-original Shannon app added on top of it (page tools, web search, throwaway virtual machines, a Python session that keeps its state, serial ports, checks
-of the model's work, long-running goals), lasting memory across sessions, and a sandbox that is on by default. It
-talks to any model server that speaks an open API, such as llama.cpp's server, vLLM, Ollama or Strata, and it can
-also talk to cloud APIs if you choose. Read `docs/SPEC.md` for the full list and the reasons behind each choice.
-
-## Systems
-
-Betty is developed on Linux, and Linux is where it is tested first. Mac support is planned for later. Windows is not
-a target.
+Betty is named after Betty Shannon, a mathematician at Bell Labs who worked alongside Claude Shannon. In 1950 they
+built Theseus, a mechanical mouse that found its way through a maze by trying, remembered what worked, and then went
+straight there. [It was Betty who did the
+wiring.](https://www.scientificamerican.com/blog/voices/betty-shannon-unsung-mathematical-genius/)
 
 ## Licence
 
-MIT. See `LICENSE`.
+Betty is under the [Apache License 2.0](LICENSE). Use it for anything, commercial products included. In return, the
+credit stays with the code: if you pass on Betty, or something made from its code, include the licence and what the
+[NOTICE](NOTICE) file says about where it came from, and mark the files that you changed.
+
+If you build something on Betty, a visible credit with a link to this page is appreciated too.

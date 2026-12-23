@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 604" role="img" aria-labelledby="t d">
+<title id="t">Betty at work in a terminal</title>
+<desc id="d">A model writes a small Python module and its tests. Betty asks before the first file is written. The tests fail, the model finds a bug of its own, fixes it, and all 12 tests pass.</desc>
+<style>
+.l{animation:24s linear infinite both}
+@keyframes k0{0%,1.25%{opacity:0}1.75%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k0{animation-name:k0}@keyframes k1{0%,5.83%{opacity:0}6.33%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k1{animation-name:k1}@keyframes k2{0%,10.83%{opacity:0}11.33%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k2{animation-name:k2}@keyframes k3{0%,12.08%{opacity:0}12.58%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k3{animation-name:k3}@keyframes k4{0%,15.83%{opacity:0}16.33%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k4{animation-name:k4}@keyframes k5{0%,18.33%{opacity:0}18.83%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k5{animation-name:k5}@keyframes k6{0%,28.33%{opacity:0}28.83%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k6{animation-name:k6}@keyframes k7{0%,29.58%{opacity:0}30.08%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k7{animation-name:k7}@keyframes k8{0%,32.50%{opacity:0}33.00%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k8{animation-name:k8}@keyframes k9{0%,33.75%{opacity:0}34.25%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k9{animation-name:k9}@keyframes k10{0%,38.33%{opacity:0}38.83%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k10{animation-name:k10}@keyframes k11{0%,40.83%{opacity:0}41.33%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k11{animation-name:k11}@keyframes k12{0%,47.50%{opacity:0}48.00%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k12{animation-name:k12}@keyframes k13{0%,53.33%{opacity:0}53.83%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k13{animation-name:k13}@keyframes k14{0%,54.58%{opacity:0}55.08%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k14{animation-name:k14}@keyframes k15{0%,59.17%{opacity:0}59.67%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k15{animation-name:k15}@keyframes k16{0%,61.25%{opacity:0}61.75%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k16{animation-name:k16}@keyframes k17{0%,66.67%{opacity:0}67.17%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k17{animation-name:k17}@keyframes k18{0%,69.17%{opacity:0}69.67%,97.08%{opacity:1}99.17%,100%{opacity:0}}.k18{animation-name:k18}@keyframes ans{0%,26.25%{opacity:0}26.46%,97.08%{opacity:1}99.17%,100%{opacity:0}}.ans{animation-name:ans}@keyframes cur{0%,18.75%{opacity:0}18.83%,20.83%{opacity:1}20.92%,22.50%{opacity:0}22.58%,24.58%{opacity:1}24.67%,100%{opacity:0}}.cur{opacity:0;animation-name:cur}
+@media (prefers-reduced-motion:reduce){.l{animation:none}}
+text{font:14px ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;white-space:pre}
+</style>
+<rect width="1000" height="604" rx="14" fill="#11161b"/>
+<path d="M0 14A14 14 0 0 1 14 0H986A14 14 0 0 1 1000 14V38H0Z" fill="#1b232b"/>
+<circle cx="26" cy="19" r="5" fill="#dd8449"/>
+<text x="42" y="24" fill="#a9b5c0" style="font-size:13px">~/wordstats</text>
+<text class="l k0" x="28" y="74"><tspan fill="#f0a06b">$ </tspan><tspan fill="#f4ede4">betty ask -p strata "Create a small Python module wordstats.py with a function top_words(text, n) …</tspan></text>
+<text class="l k0" x="28" y="94"><tspan fill="#f4ede4">  Run the tests with python3 -m unittest and make sure they pass."</tspan></text>
+<text class="l k1" x="28" y="114"><tspan fill="#8491a0">[betty 0.1.0 · model: Qwen 4 35B-A3B · 24 tools · opening prompt about 3228 tokens]</tspan></text>
+<text class="l k2" x="28" y="134"><tspan fill="#5fd4e6">→ bash </tspan><tspan fill="#8491a0">{"command":"pwd &amp;&amp; ls -la &amp;&amp; python3 --version"}</tspan></text>
+<text class="l k3" x="28" y="154"><tspan fill="#8fdc9d">  ok </tspan><tspan fill="#f4ede4">~/wordstats (+4 lines) [7 ms]</tspan></text>
+<text class="l k4" x="28" y="174"><tspan fill="#5fd4e6">→ write </tspan><tspan fill="#8491a0">{"path":"~/wordstats/wordstats.py", …}</tspan></text>
+<text class="l k5" x="28" y="194"><tspan fill="#ffc857">┌ Allow? </tspan><tspan fill="#f4ede4">write ~/wordstats/wordstats.py (48 lines)</tspan></text>
+<text class="l k5" x="28" y="214"><tspan fill="#ffc857">│ </tspan><tspan fill="#8fdc9d">+ def tokenize(text):</tspan></text>
+<text class="l k5" x="28" y="234"><tspan fill="#ffc857">│ </tspan><tspan fill="#8fdc9d">+     """Return the words of ``text`` in lower case, punctuation removed."""</tspan></text>
+<text class="l k5" x="28" y="254"><tspan fill="#ffc857">│ </tspan><tspan fill="#8fdc9d">+     return _WORD_RE.findall(text or "")</tspan></text>
+<text class="l k5" x="28" y="274"><tspan fill="#ffc857">│ </tspan><tspan fill="#8491a0">y = yes   a = yes, and allow changes to files in the project for the rest of this session …   n = no</tspan></text>
+<text class="l k5" x="28" y="294"><tspan fill="#ffc857">└ </tspan></text>
+<rect class="l cur" x="45" y="282" width="8" height="16" fill="#f4ede4"/><text class="l ans" x="45" y="294" fill="#f4ede4">a</text>
+<text class="l k6" x="28" y="314"><tspan fill="#8491a0">[mode: accept edits]</tspan></text>
+<text class="l k7" x="28" y="334"><tspan fill="#8fdc9d">  ok </tspan><tspan fill="#f4ede4">Created ~/wordstats/wordstats.py (48 lines). [0 ms]</tspan></text>
+<text class="l k8" x="28" y="354"><tspan fill="#5fd4e6">→ write </tspan><tspan fill="#8491a0">{"path":"~/wordstats/test_wordstats.py", …}</tspan></text>
+<text class="l k9" x="28" y="374"><tspan fill="#8fdc9d">  ok </tspan><tspan fill="#f4ede4">Created ~/wordstats/test_wordstats.py (98 lines). [0 ms]</tspan></text>
+<text class="l k10" x="28" y="394"><tspan fill="#5fd4e6">→ bash </tspan><tspan fill="#8491a0">{"command":"cd ~/wordstats &amp;&amp; python3 -m unittest 2&gt;&amp;1 | head -80 …"}</tspan></text>
+<text class="l k11" x="28" y="414"><tspan fill="#8fdc9d">  ok </tspan><tspan fill="#f4ede4">.</tspan><tspan fill="#ff8c7a">F</tspan><tspan fill="#f4ede4">..</tspan><tspan fill="#ff8c7a">F</tspan><tspan fill="#f4ede4">..</tspan><tspan fill="#ff8c7a">FF</tspan><tspan fill="#f4ede4">..</tspan><tspan fill="#ff8c7a">F</tspan><tspan fill="#f4ede4"> (+224 lines) [56 ms]</tspan></text>
+<text class="l k12" x="28" y="434"><tspan fill="#f4ede4">Found a real bug in my module (I never actually lower-cased) plus two wrong expectations in my own tests.</tspan></text>
+<text class="l k12" x="28" y="454"><tspan fill="#f4ede4">Fixing both:</tspan></text>
+<text class="l k13" x="28" y="474"><tspan fill="#5fd4e6">→ edit </tspan><tspan fill="#8491a0">{"path":"~/wordstats/wordstats.py", …  return _WORD_RE.findall((text or \"\").lower())"}</tspan></text>
+<text class="l k14" x="28" y="494"><tspan fill="#8fdc9d">  ok </tspan><tspan fill="#f4ede4">Changed ~/wordstats/wordstats.py at line 17. … [0 ms]</tspan></text>
+<text class="l k15" x="28" y="514"><tspan fill="#5fd4e6">→ bash </tspan><tspan fill="#8491a0">{"command":"cd ~/wordstats &amp;&amp; python3 -m unittest -v 2&gt;&amp;1 | tail -30"}</tspan></text>
+<text class="l k16" x="28" y="534"><tspan fill="#8fdc9d">  ok </tspan><tspan fill="#f4ede4">test_all_words_counted (test_wordstats.TopWordsTests.test_all_words_counted) ... ok (+16 lines) [43 ms]</tspan></text>
+<text class="l k17" x="28" y="554"><tspan fill="#f4ede4">Done — both files are in `~/wordstats` and the suite passes (`python3 -m unittest` → </tspan><tspan fill="#8fdc9d">**Ran 12 tests, OK**</tspan><tspan fill="#f4ede4">).</tspan></text>
+<text class="l k18" x="28" y="574"><tspan fill="#8491a0">[turn over after 7 model call(s): Done]</tspan></text>
+</svg>

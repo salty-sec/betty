@@ -14,7 +14,7 @@ under salty-sec and go public once they are polished.
 | Capability bar | Everything Claude Code does, written as our own code. Claude Code is proprietary, so it can't ship with Shannon or be built on. |
 | Models | Local models first. Cloud APIs (Anthropic Messages, OpenAI-style) as an option. |
 | Compatibility | Open standards on every side: an OpenAI-compatible API for engines, MCP for tools, an open protocol so any app or editor can drive it. Nothing tied to one vendor. |
-| Licence | MIT. |
+| Licence | Apache License 2.0, with a `NOTICE` file. It was MIT until 2026-12-23; [decision 0015](decisions/0015-apache-2-0-with-a-notice.md) says why it changed. |
 | Platforms | Linux first, Mac nice to have, no Windows. Betty is a tool for testing optimization. |
 | Shannon's shell | Try Tauri in place of Electron. |
 | Subagents | Only when another machine is free to take them. On a lone device, none. |

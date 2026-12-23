@@ -1,0 +1,30 @@
+name: Something doesn't work
+description: Betty did something wrong, or an engine doesn't work with it.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Found a way around the sandbox or the approvals? Please [report it privately](https://github.com/salty-sec/betty/security) instead.
+        Issues are public, so look through what you paste for keys, names and addresses.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The command you ran, and what Betty printed.
+    validations:
+      required: true
+  - type: textarea
+    id: engine
+    attributes:
+      label: Engine and model
+      description: Which server and version, which model, how you started it, and what `betty check` says.
+  - type: textarea
+    id: system
+    attributes:
+      label: Your system
+      description: Your Linux and its version, how you built Betty (`git rev-parse --short HEAD`), and what `betty sandbox` says if it is about commands.
+  - type: input
+    id: ai
+    attributes:
+      label: AI tools
+      description: If one helped you to find this or to write it, say which. That is fine, we just like to know.

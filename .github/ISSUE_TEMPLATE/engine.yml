@@ -1,0 +1,27 @@
+name: I tried an engine or a model
+description: Tell us how `betty check` went, good or bad.
+body:
+  - type: input
+    id: engine
+    attributes:
+      label: Engine and version
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Its name and which file or quantisation of it.
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: What `betty check` printed
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: How you started the server, on what hardware, and how a real session went
