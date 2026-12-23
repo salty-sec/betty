@@ -301,15 +301,15 @@ answer, and runs the command again if the server goes away. Since it isn't Betty
 
 ### What happens when the server goes away
 
-A request only waits for the server when it couldn't reach it at all, or the server answered "503, not ready" (what
-llama.cpp's server says while it loads), and never once any of the reply has arrived, so nothing you have seen is
-ever repeated.
+A request waits for the server when it couldn't reach it, when the server answered "503, not ready" (what llama.cpp's
+server says while it loads), or when the server went away partway through its reply. The request is then sent again, and
+the reply begins afresh: the piece you saw before the crash isn't part of the conversation.
 
 - **Betty started the server and it exited** (a crash, or the kernel ending it for want of memory). Betty says so,
   starts it again, waits up to `start_timeout` for it to answer, and sends the request again. This holds whichever run
   of Betty started it: this session, another one, or `betty server start` last week. When several sessions use the same
   server, the first to notice starts it, and the others wait for that one. With `restart = false`
-  the request fails instead, saying how the server ended. If the server goes away twice while one request is being
+  the request fails instead, saying how the server ended. If the server goes away three times while one request is being
   sent, Betty stops trying, because the request itself may be what stops it (one too large for its memory).
 - **Betty started the server and it is running but not answering.** It may still be loading, or be busy; Betty
   waits up to `start_timeout`.

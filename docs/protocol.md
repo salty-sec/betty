@@ -99,6 +99,9 @@ failing, and these events say how that goes, so an app can show it.
 {"type":"server","state":"ready","message":"The model server is ready (after 41 seconds)."}
 ```
 
+When the server went away partway through a reply, the reply begins again from its first word once the server is ready:
+drop the `text` and `thinking` that came since the last `step`.
+
 `state` is `starting` (Betty is starting it, or starting it again), `waiting` (it is loading, or went away and may come
 back; repeated every 15 seconds or so while the wait goes on), `ready` (it answers again) or `failed` (it couldn't be
 started when the session began; `message` says why, with the end of its log). After `failed` the session goes on, and

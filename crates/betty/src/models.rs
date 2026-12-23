@@ -3,7 +3,7 @@
 
 use betty_core::time::utc_now;
 use betty_models::{
-    Api, Client, Profile,
+    Api, Client, Profile, ServerConfig,
     conformance::{self, Outcome},
     profile::{PROJECT_FOLDER, builtin_names, user_profile_folder},
     set_server_commands,
@@ -303,7 +303,13 @@ pub async fn server(
     if !json && !profile.source.is_empty() && profile.source != "built in" {
         eprintln!("betty: using the profile in {}", profile.source);
     }
+    if action == ServerAction::Status && profile.server.is_none() {
+        // Looking is all right wherever it is.
+        profile.server = Some(ServerConfig::default());
+        profile.server_allowed = true;
+    }
     profile.look_after_server(false);
+    let local = profile.is_local();
     let client = match Client::new(profile) {
         Ok(c) => c.with_notices(std::sync::Arc::new(|_, message: String| eprintln!("{message}"))),
         Err(e) => {
@@ -335,6 +341,7 @@ pub async fn server(
                         "stopped": s.stopped,
                         "can_start": s.can_start,
                         "can_stop": s.can_stop,
+                        "local": local,
                         "log": s.log,
                     })
                 );

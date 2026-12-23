@@ -1617,9 +1617,10 @@ mod tests {
     /// A stand-in model server: answers `/health` and `/v1/models`, and a fixed chat completion. Its first argument
     /// is the port; its second, seconds to wait before listening (a slow start); its third, seconds to answer
     /// everything with 503 after it starts listening (a model loading, the way llama.cpp's server does it); its
-    /// fourth, seconds for `/health` to answer 200 and say that it's loading (the way others do it).
+    /// fourth, seconds for `/health` to answer 200 and say that it's loading (the way others do it). Asked to "crash
+    /// once" or to "crash always", it does, partway through its reply.
     const FAKE: &str = r#"
-import json, sys, time
+import json, os, sys, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 port = int(sys.argv[1])
 time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 0)
@@ -1650,9 +1651,17 @@ class H(BaseHTTPRequestHandler):
         else:
             self.reply(404, {"error": "no such page"})
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.loading():
             return
+        if b"crash always" in body or b"crash once" in body and not os.path.exists("crashed"):
+            open("crashed", "w").close()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices": [{"index": 0, "delta": {"content": "hel"}}]}\n\n')
+            self.wfile.flush()
+            os._exit(1)
         self.reply(200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
                          "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}})
 print("listening on", port, flush=True)
@@ -1709,7 +1718,11 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     }
 
     async fn ask(c: &Client) -> Result<String, betty_core::ModelError> {
-        let messages = vec![Message::user("hi")];
+        ask_it(c, "hi").await
+    }
+
+    async fn ask_it(c: &Client, what: &str) -> Result<String, betty_core::ModelError> {
+        let messages = vec![Message::user(what)];
         let req = Request {
             system: "",
             messages: &messages,
@@ -2286,6 +2299,31 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         tokio::time::sleep(Duration::from_millis(200)).await;
         let e = ask(&c).await.unwrap_err();
         assert!(e.unreachable() && e.to_string().contains("restart = false"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_that_a_crash_cut_off_is_asked_for_again() {
+        if !have_python() || !cfg!(target_os = "linux") {
+            return;
+        }
+        let (dir, port) = setup("partway");
+        let (c, notices) = client(starting(&dir, port, &start_line(port)));
+        // The whole reply comes, not the piece from before the crash with it.
+        assert_eq!(ask_it(&c, "crash once").await.unwrap(), "hello");
+        let said = notices.lock().unwrap().join("\n");
+        assert!(said.contains("restarting it"), "{said}");
+        // A request that brings the server down every time isn't sent for ever.
+        let e = ask_it(&c, "crash always").await.unwrap_err();
+        assert!(
+            e.unreachable()
+                && e.to_string()
+                    .contains("the request itself may be what stops the server"),
+            "{e}"
+        );
+        // The next one works.
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        let _ = c.server().unwrap().shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
