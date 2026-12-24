@@ -4,15 +4,19 @@
 //! its own, so stopping it (a time limit, the person pressing Ctrl-C, `bash_stop`) stops everything it started, not
 //! just the shell.
 
-use crate::{args, sandbox::Sandbox};
+use crate::{args, place, sandbox::Sandbox};
 use betty_core::{BoxFuture, Tool, ToolCtx, ToolKind, ToolOutput, ToolSpec};
+use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fs::File,
+    io::Write as _,
+    path::PathBuf,
     process::Stdio,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -25,20 +29,138 @@ use tokio::{
 const DEFAULT_TIMEOUT: u64 = 120;
 /// The longest limit a foreground command may ask for.
 const MAX_TIMEOUT: u64 = 600;
-/// The most output kept for one background command; older output is dropped first.
+/// The most output of one command kept in memory; older output is dropped first, once it is all in a file.
 const MAX_JOB_OUTPUT: usize = 1024 * 1024;
+/// Output longer than this goes into a file as well as it arrives, before any of it is dropped.
+const TO_FILE: usize = 256 * 1024;
+/// The most output put in a file for one command, so that one that never stops printing can't fill the disk.
+const MAX_FILE: usize = 64 * 1024 * 1024;
+/// The room left, in characters, for the lines that say how a command ended and where all of its output is.
+const NOTE_ROOM: usize = 900;
 
-/// Output as it arrives from both stdout and stderr, in arrival order.
+/// Where the output that is too long to show is kept: a folder of the session's own in the temporary folder, made
+/// when it is first needed and removed with the session.
+#[derive(Debug)]
+struct Kept {
+    folder: PathBuf,
+    next: Mutex<u32>,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let n = SESSIONS.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name = format!("command-output-{}-{n}-{now:x}", std::process::id());
+        Kept {
+            folder: crate::paths::real(&std::env::temp_dir()).join(name),
+            next: Mutex::new(0),
+        }
+    }
+}
+
+impl Kept {
+    /// A new file for one command's output. Commands may write in the temporary folder, so the file is made without
+    /// following any link one of them may have put there, and only ever written through the handle from then on.
+    fn file(&self) -> std::io::Result<(PathBuf, File)> {
+        let n = {
+            let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            *next += 1;
+            *next
+        };
+        let path = self.folder.join(format!("{n}.txt"));
+        let file = place::create(&path)?;
+        // Output can hold what only its owner should read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok((path, file))
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if *self.next.lock().unwrap_or_else(|e| e.into_inner()) > 0 {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+}
+
+/// The file that holds all of a command's output, as far as it could be written.
+#[derive(Debug)]
+struct Copy {
+    path: PathBuf,
+    /// None once writing it failed.
+    file: Option<File>,
+    written: usize,
+    /// Some of the output isn't in it: it reached [`MAX_FILE`], or the disk is full.
+    short: bool,
+}
+
+/// Output as it arrives, stdout and stderr together.
 #[derive(Default, Debug)]
 struct Output {
     text: String,
-    /// Characters dropped from the front because the buffer was full.
+    /// Bytes dropped from the front because the buffer was full.
     dropped: usize,
+    kept: Arc<Kept>,
+    copy: Option<Copy>,
 }
 
 impl Output {
+    fn new(kept: &Arc<Kept>) -> Arc<Mutex<Output>> {
+        Arc::new(Mutex::new(Output {
+            kept: kept.clone(),
+            ..Output::default()
+        }))
+    }
+
+    /// Put everything so far in a file, if it isn't in one yet. Nothing has been dropped at that point.
+    fn keep_in_file(&mut self) {
+        if self.copy.is_none()
+            && self.dropped == 0
+            && let Ok((path, file)) = self.kept.file()
+        {
+            self.copy = Some(Copy {
+                path,
+                file: Some(file),
+                written: 0,
+                short: false,
+            });
+            let text = std::mem::take(&mut self.text);
+            self.copy_on(&text);
+            self.text = text;
+        }
+    }
+
+    fn copy_on(&mut self, chunk: &str) {
+        let Some(copy) = self.copy.as_mut() else { return };
+        let mut end = chunk.len().min(MAX_FILE.saturating_sub(copy.written));
+        while !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        let ok = copy
+            .file
+            .as_mut()
+            .is_some_and(|f| f.write_all(&chunk.as_bytes()[..end]).is_ok());
+        if ok {
+            copy.written += end;
+        } else {
+            copy.file = None;
+        }
+        copy.short |= !ok || end < chunk.len();
+    }
+
     fn push(&mut self, chunk: &str) {
+        self.copy_on(chunk);
         self.text.push_str(chunk);
+        if self.text.len() > TO_FILE {
+            self.keep_in_file();
+        }
         if self.text.len() > MAX_JOB_OUTPUT {
             let mut cut = self.text.len() - MAX_JOB_OUTPUT;
             while !self.text.is_char_boundary(cut) {
@@ -48,6 +170,72 @@ impl Output {
             self.dropped += cut;
         }
     }
+}
+
+/// What a command printed from byte `from` on (counted from its first), in at most `room` characters. When there is
+/// more than that, the start and the end are shown, and a line between them says how much was left out and which file
+/// has all of it.
+fn show(output: &mut Output, from: usize, room: usize) -> String {
+    let mut start = from.saturating_sub(output.dropped).min(output.text.len());
+    while !output.text.is_char_boundary(start) {
+        start += 1;
+    }
+    let lost = output.dropped.saturating_sub(from);
+    let text = tidy(&output.text[start..]);
+    let text = text.trim_end();
+    let total = text.chars().count();
+    let room = room.saturating_sub(NOTE_ROOM).max(NOTE_ROOM);
+    if lost == 0 && total <= room {
+        return text.to_string();
+    }
+    output.keep_in_file();
+    // What was dropped came first, so only the end is left to show then.
+    let head = if lost == 0 { room / 2 } else { 0 };
+    let tail = (room - head).min(total);
+    let first: String = text.chars().take(head).collect();
+    let last: String = text.chars().skip(total - tail).collect();
+    // Cut at the ends of lines where there are any near.
+    let first = first.rfind('\n').map_or(first.as_str(), |at| &first[..at]);
+    let last = last.find('\n').map_or(last.as_str(), |at| &last[at + 1..]);
+    let whole = match &output.copy {
+        Some(copy) if copy.short => format!(
+            "The first {} MB of the output is in {}",
+            copy.written.div_ceil(1024 * 1024),
+            copy.path.display()
+        ),
+        Some(copy) => format!("All of the output is in {}", copy.path.display()),
+        None => "It couldn't be kept in a file, so run the command again with less output to see it".into(),
+    };
+    let left_out = text.len() - first.len() - last.len() + lost;
+    let how = if output.copy.is_some() {
+        ": use grep or read on it"
+    } else {
+        ""
+    };
+    format!("{first}\n\n[... about {left_out} characters left out here. {whole}{how} ...]\n\n{last}")
+        .trim_start()
+        .to_string()
+}
+
+/// Output as a terminal would leave it: without colour codes and the like, and with a line that was drawn over again
+/// and again (a progress bar) as it last stood.
+fn tidy(text: &str) -> String {
+    static CODES: LazyLock<Regex> = LazyLock::new(|| {
+        // Control sequences (colours, moving the cursor); titles and links, up to their end; and the short ones.
+        Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]")
+            .expect("a valid pattern")
+    });
+    if !text.contains(['\x1b', '\r']) {
+        return text.to_string();
+    }
+    let text = CODES.replace_all(text, "");
+    text.split('\n')
+        .map(|line| {
+            let line = line.trim_end_matches('\r');
+            line.rsplit('\r').next().unwrap_or(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// How long a command asked to stop gets to finish cleanly before it is killed.
@@ -215,11 +403,14 @@ impl Drop for Running {
     }
 }
 
-fn spawn(sandbox: &Sandbox, script: &str, ctx: &ToolCtx) -> std::io::Result<tokio::process::Child> {
+/// Start a command, with one pipe for both its stdout and its stderr, so that what it prints comes back in the order
+/// it was printed. The second value is the end to read.
+fn spawn(sandbox: &Sandbox, script: &str, ctx: &ToolCtx) -> std::io::Result<(tokio::process::Child, Reader)> {
+    let (reader, writer) = std::io::pipe()?;
     let mut cmd = sandbox.command(script, &ctx.cwd);
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
         .kill_on_drop(true)
         // Tools that page or colour their output behave better told there is no terminal.
         .env("PAGER", "cat")
@@ -228,7 +419,26 @@ fn spawn(sandbox: &Sandbox, script: &str, ctx: &ToolCtx) -> std::io::Result<toki
         .env("NO_COLOR", "1");
     #[cfg(unix)]
     cmd.process_group(0);
-    cmd.spawn()
+    // Betty's own copies of the writing end go with `cmd`, so the reader comes to an end when the command does.
+    Ok((cmd.spawn()?, listen(reader)?))
+}
+
+#[cfg(unix)]
+type Reader = tokio::net::unix::pipe::Receiver;
+
+#[cfg(unix)]
+fn listen(reader: std::io::PipeReader) -> std::io::Result<Reader> {
+    tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())
+}
+
+#[cfg(not(unix))]
+type Reader = tokio::fs::File;
+
+#[cfg(not(unix))]
+fn listen(reader: std::io::PipeReader) -> std::io::Result<Reader> {
+    Ok(tokio::fs::File::from_std(File::from(
+        std::os::windows::io::OwnedHandle::from(reader),
+    )))
 }
 
 async fn pump(mut from: impl AsyncRead + Unpin, into: Arc<Mutex<Output>>) {
@@ -271,11 +481,25 @@ struct Job {
     group: Arc<Group>,
     /// Asks the task waiting for the command to stop it.
     stop: Arc<Notify>,
+    /// It has been asked to.
+    stopping: bool,
 }
 
 impl Job {
     fn running(&self) -> bool {
         self.status.lock().is_ok_and(|s| s.is_none())
+    }
+
+    /// How it ended, or that it hasn't: `still` is how to say so.
+    fn state(&self, still: &str) -> String {
+        let ended = self.status.lock().ok().and_then(|s| s.clone());
+        ended.unwrap_or_else(|| {
+            if self.stopping {
+                "being stopped".into()
+            } else {
+                format!("{still} {} s", self.started.elapsed().as_secs())
+            }
+        })
     }
 
     /// Ask the command to stop: SIGTERM now, and the task waiting for it sends SIGKILL after the grace period if it
@@ -291,7 +515,8 @@ impl Job {
 /// The background commands of one session. When the session ends, every one still running is stopped.
 #[derive(Default)]
 pub struct Jobs {
-    jobs: Mutex<BTreeMap<String, Job>>,
+    /// By number: 1 is `job1`.
+    jobs: Mutex<BTreeMap<u32, Job>>,
     next: Mutex<u32>,
 }
 
@@ -302,9 +527,9 @@ impl Jobs {
             .lock()
             .map(|jobs| {
                 jobs.iter()
-                    .map(|(id, j)| {
+                    .map(|(n, j)| {
                         (
-                            id.clone(),
+                            format!("job{n}"),
                             j.command.clone(),
                             j.status.lock().is_ok_and(|s| s.is_none()),
                         )
@@ -356,6 +581,17 @@ impl Jobs {
 pub struct Shell {
     pub sandbox: Arc<Sandbox>,
     pub jobs: Jobs,
+    kept: Arc<Kept>,
+}
+
+impl Shell {
+    pub fn new(sandbox: Arc<Sandbox>) -> Shell {
+        Shell {
+            sandbox,
+            jobs: Jobs::default(),
+            kept: Arc::default(),
+        }
+    }
 }
 
 /// `bash`: run a command.
@@ -389,6 +625,9 @@ impl Tool for Bash {
     fn subject(&self, args: &Value) -> Option<String> {
         args::opt_text(args, "command").map(|c| c.trim().to_string())
     }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        &[("cmd", "command"), ("run_in_background", "background")]
+    }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let command = match args::text(args, "command") {
@@ -415,13 +654,12 @@ impl Tool for Bash {
 
 impl Bash {
     async fn foreground(&self, command: &str, limit: Duration, ctx: &ToolCtx) -> ToolOutput {
-        let mut child = match spawn(&self.0.sandbox, command, ctx) {
-            Ok(c) => c,
+        let (child, reader) = match spawn(&self.0.sandbox, command, ctx) {
+            Ok(started) => started,
             Err(e) => return ToolOutput::err(format!("Couldn't start the command: {e}")),
         };
-        let output = Arc::new(Mutex::new(Output::default()));
-        let out_task = child.stdout.take().map(|s| tokio::spawn(pump(s, output.clone())));
-        let err_task = child.stderr.take().map(|s| tokio::spawn(pump(s, output.clone())));
+        let output = Output::new(&self.0.kept);
+        let reading = tokio::spawn(pump(reader, output.clone()));
         // From here on, a cancelled call (Ctrl-C) stops the command's whole group when this is dropped.
         let mut running = Running::new(child);
         let started = Instant::now();
@@ -430,16 +668,14 @@ impl Bash {
         if status.is_err() {
             running.stop().await;
         }
-        // Wait briefly for the last of the output to be read. The whole group has gone by now, so the pipes close at
+        // Wait briefly for the last of the output to be read. The whole group has gone by now, so the pipe closes at
         // once unless something escaped the group; the wait is kept short so that the grace period and this together
         // stay inside the two seconds left before the loop's own limit.
-        let drain_until = Instant::now() + Duration::from_secs(1);
-        for task in [out_task, err_task].into_iter().flatten() {
-            let left = drain_until.saturating_duration_since(Instant::now());
-            let _ = tokio::time::timeout(left, task).await;
-        }
-        let text = output.lock().map(|o| o.text.clone()).unwrap_or_default();
-        let mut text = text.trim_end().to_string();
+        let _ = tokio::time::timeout(Duration::from_secs(1), reading).await;
+        let mut text = output
+            .lock()
+            .map(|mut o| show(&mut o, 0, ctx.max_output))
+            .unwrap_or_default();
         let sandbox_note = sandbox_refusal_note(&text, &self.0.sandbox);
         match status {
             Err(_) => {
@@ -474,23 +710,19 @@ impl Bash {
     }
 
     fn background(&self, command: &str, ctx: &ToolCtx) -> ToolOutput {
-        let mut child = match spawn(&self.0.sandbox, command, ctx) {
-            Ok(c) => c,
+        let (child, reader) = match spawn(&self.0.sandbox, command, ctx) {
+            Ok(started) => started,
             Err(e) => return ToolOutput::err(format!("Couldn't start the command: {e}")),
         };
-        let id = {
+        let number = {
             let mut next = self.0.jobs.next.lock().unwrap_or_else(|e| e.into_inner());
             *next += 1;
-            format!("job{next}")
+            *next
         };
-        let output = Arc::new(Mutex::new(Output::default()));
+        let id = format!("job{number}");
+        let output = Output::new(&self.0.kept);
         let status = Arc::new(Mutex::new(None));
-        if let Some(s) = child.stdout.take() {
-            tokio::spawn(pump(s, output.clone()));
-        }
-        if let Some(s) = child.stderr.take() {
-            tokio::spawn(pump(s, output.clone()));
-        }
+        let reading = tokio::spawn(pump(reader, output.clone()));
         let mut running = Running::new(child);
         let group = running.group.clone();
         let stop = Arc::new(Notify::new());
@@ -515,13 +747,15 @@ impl Bash {
                 },
                 Err(e) => format!("couldn't be waited for: {e}"),
             };
+            // Said to have ended only once the last of its output has been read, as for a command in the foreground.
+            let _ = tokio::time::timeout(Duration::from_secs(1), reading).await;
             if let Ok(mut s) = st.lock() {
                 *s = Some(done);
             }
         });
         if let Ok(mut jobs) = self.0.jobs.jobs.lock() {
             jobs.insert(
-                id.clone(),
+                number,
                 Job {
                     command: command.to_string(),
                     started: Instant::now(),
@@ -530,6 +764,7 @@ impl Bash {
                     status,
                     group,
                     stop,
+                    stopping: false,
                 },
             );
         }
@@ -576,6 +811,29 @@ fn sandbox_refusal_note(output: &str, sandbox: &Sandbox) -> String {
     }
 }
 
+/// The number of the job a call means: `job3`, or just `3`. None when no id was given, and what to tell the model when
+/// it isn't one.
+fn job_number(args: &Value) -> Result<Option<u32>, ToolOutput> {
+    let id = match args.get("id") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(other) => other.to_string(),
+    };
+    match id.strip_prefix("job").unwrap_or(&id).parse() {
+        Ok(n) => Ok(Some(n)),
+        Err(_) => Err(no_job(&id)),
+    }
+}
+
+fn no_job(id: &str) -> ToolOutput {
+    ToolOutput::err(format!(
+        "There is no background command {id:?}. bash_output without an id lists them."
+    ))
+}
+
+const JOB_NAMES: &[(&str, &str)] = &[("job_id", "id"), ("job", "id"), ("bash_id", "id"), ("shell_id", "id")];
+
 /// `bash_output`: what a background command has printed since last asked.
 pub struct BashOutput(pub Arc<Shell>);
 
@@ -595,66 +853,56 @@ impl Tool for BashOutput {
     fn changes_things(&self) -> bool {
         false
     }
-    fn call<'a>(&'a self, args: &'a Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        let out = self.read(args::opt_text(args, "id"));
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        JOB_NAMES
+    }
+    fn may_repeat(&self) -> bool {
+        true
+    }
+    fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        let out = match job_number(args) {
+            Ok(Some(n)) => self.read(n, ctx.max_output),
+            Ok(None) => self.list(),
+            Err(e) => e,
+        };
         Box::pin(async move { out })
     }
 }
 
 impl BashOutput {
-    fn read(&self, id: Option<&str>) -> ToolOutput {
+    fn list(&self) -> ToolOutput {
+        let Ok(jobs) = self.0.jobs.jobs.lock() else {
+            return ToolOutput::err("internal error");
+        };
+        if jobs.is_empty() {
+            return ToolOutput::ok("No background commands have been started.");
+        }
+        let list: Vec<String> = jobs
+            .iter()
+            .map(|(n, j)| format!("job{n}: {} ({})", j.command, j.state("running for")))
+            .collect();
+        ToolOutput::ok(list.join("\n"))
+    }
+
+    fn read(&self, number: u32, room: usize) -> ToolOutput {
         let Ok(mut jobs) = self.0.jobs.jobs.lock() else {
             return ToolOutput::err("internal error");
         };
-        let Some(id) = id else {
-            if jobs.is_empty() {
-                return ToolOutput::ok("No background commands have been started.");
-            }
-            let list: Vec<String> = jobs
-                .iter()
-                .map(|(id, j)| {
-                    let state = j
-                        .status
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.clone())
-                        .unwrap_or_else(|| format!("running for {} s", j.started.elapsed().as_secs()));
-                    format!("{id}: {} ({state})", j.command)
-                })
-                .collect();
-            return ToolOutput::ok(list.join("\n"));
+        let Some(job) = jobs.get_mut(&number) else {
+            return no_job(&format!("job{number}"));
         };
-        let Some(job) = jobs.get_mut(id) else {
-            return ToolOutput::err(format!("There is no background command {id:?}."));
-        };
-        let (new, dropped) = match job.output.lock() {
-            Ok(o) => {
-                let start = job.shown.saturating_sub(o.dropped).min(o.text.len());
-                let mut start = start;
-                while !o.text.is_char_boundary(start) {
-                    start += 1;
-                }
-                let lost = o.dropped.saturating_sub(job.shown);
+        // Asked before the output is read, so that a command said to have finished has nothing more to show.
+        let state = job.state("still running after");
+        let new = match job.output.lock() {
+            Ok(mut o) => {
+                let new = show(&mut o, job.shown, room);
                 job.shown = o.dropped + o.text.len();
-                (o.text[start..].to_string(), lost)
+                new
             }
-            Err(_) => (String::new(), 0),
+            Err(_) => String::new(),
         };
-        let state = job
-            .status
-            .lock()
-            .ok()
-            .and_then(|s| s.clone())
-            .unwrap_or_else(|| format!("still running ({} s so far)", job.started.elapsed().as_secs()));
-        let mut text = if new.trim().is_empty() {
-            "(nothing new)".to_string()
-        } else {
-            new.trim_end().to_string()
-        };
-        if dropped > 0 {
-            text = format!("[{dropped} characters of older output were dropped]\n{text}");
-        }
-        ToolOutput::ok(format!("{text}\n[{id}: {state}]"))
+        let text = if new.trim().is_empty() { "(nothing new)" } else { &new };
+        ToolOutput::ok(format!("{text}\n[job{number}: {state}]"))
     }
 }
 
@@ -676,19 +924,24 @@ impl Tool for BashStop {
     fn changes_things(&self) -> bool {
         false
     }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        JOB_NAMES
+    }
     fn call<'a>(&'a self, args: &'a Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        let out = match args::text(args, "id") {
+        let out = match job_number(args) {
             Err(e) => e,
-            Ok(id) => match self.0.jobs.jobs.lock() {
-                Ok(mut jobs) => match jobs.get_mut(id) {
-                    None => ToolOutput::err(format!("There is no background command {id:?}.")),
+            Ok(None) => ToolOutput::err("The \"id\" argument is missing."),
+            Ok(Some(n)) => match self.0.jobs.jobs.lock() {
+                Ok(mut jobs) => match jobs.get_mut(&n) {
+                    None => no_job(&format!("job{n}")),
                     Some(job) => {
                         let running = job.running();
                         job.stop();
+                        job.stopping = running;
                         if running {
-                            ToolOutput::ok(format!("Stopped {id}."))
+                            ToolOutput::ok(format!("Stopped job{n}."))
                         } else {
-                            ToolOutput::ok(format!("{id} had already finished."))
+                            ToolOutput::ok(format!("job{n} had already finished."))
                         }
                     }
                 },

@@ -1450,6 +1450,18 @@ impl Tool for DenyGuard {
     fn subject(&self, args: &Value) -> Option<String> {
         self.inner.subject(args)
     }
+    fn target(&self, args: &Value, cwd: &std::path::Path) -> Option<PathBuf> {
+        self.inner.target(args, cwd)
+    }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        self.inner.other_names()
+    }
+    fn waits_for_person(&self) -> bool {
+        self.inner.waits_for_person()
+    }
+    fn may_repeat(&self) -> bool {
+        self.inner.may_repeat()
+    }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> betty_core::BoxFuture<'a, betty_core::ToolOutput> {
         Box::pin(async move {
             let call = ToolCall::new(ctx.call_id.clone(), self.inner.spec().name, args.clone());

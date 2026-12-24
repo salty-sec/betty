@@ -11,7 +11,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// What every tool call is given.
 #[derive(Clone, Debug)]
@@ -19,7 +22,9 @@ pub struct ToolCtx {
     /// The working folder. Relative paths and commands start here.
     pub cwd: PathBuf,
     /// The longest tool output handed back to the model, in characters. Longer output is cut in the middle, keeping
-    /// the start and the end, because that is where commands usually say what they did and how it ended.
+    /// the start and the end, because that is where commands usually say what they did and how it ended. The loop
+    /// lowers it for a call when the context has less room left, so a tool that can stop at a good place (the end of
+    /// a line, a whole page) goes by this rather than being cut.
     pub max_output: usize,
     /// How long one tool call may run before the loop stops waiting for it.
     pub timeout: Duration,
@@ -28,6 +33,9 @@ pub struct ToolCtx {
     pub turn: u32,
     /// The call's id, filled in by the loop for every call.
     pub call_id: String,
+    /// The file the call was approved to change ([`Tool::target`]), filled in by the loop. A tool that changes a
+    /// file changes this one and no other, wherever the path in its arguments leads by the time it runs.
+    pub target: Option<PathBuf>,
 }
 
 impl Default for ToolCtx {
@@ -38,6 +46,7 @@ impl Default for ToolCtx {
             timeout: Duration::from_secs(600),
             turn: 0,
             call_id: String::new(),
+            target: None,
         }
     }
 }
@@ -118,6 +127,27 @@ pub trait Tool: Send + Sync {
     fn subject(&self, _args: &Value) -> Option<String> {
         None
     }
+    /// The file a call would change, with every link on the way to it followed. The loop works it out once, has the
+    /// approver judge that file, and hands the same one to the tool ([`ToolCtx::target`]), so nothing that happens
+    /// to the path in between can send the change somewhere else. None for a tool that doesn't change a file.
+    /// A tool that wraps another must pass on what the other one says here and in the three methods below.
+    fn target(&self, _args: &Value, _cwd: &Path) -> Option<PathBuf> {
+        None
+    }
+    /// Other names models give the arguments (`file_path` for `path`), each with the name meant. The loop puts the
+    /// right name in before anything else looks at the call, unless the right one was given as well.
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+    /// The tool waits for a person's answer, so the time limit on tool calls doesn't hold for it: they may be away.
+    fn waits_for_person(&self) -> bool {
+        false
+    }
+    /// Making the same call again is how the tool is used (looking at a job that is still running), so the loop
+    /// doesn't take it for a model going in circles.
+    fn may_repeat(&self) -> bool {
+        false
+    }
     /// Run the call. `args` is always a JSON object here: calls whose arguments didn't parse never reach a tool.
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput>;
 }
@@ -165,6 +195,12 @@ pub enum Decision {
 /// don't settle on to the person.
 pub trait Approver: Send + Sync {
     fn decide<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, Decision>;
+
+    /// The same, for a call that changes the file `target` ([`Tool::target`]), which is what the loop asks. An
+    /// approver that goes by where a change lands judges this file, not the path in the arguments.
+    fn decide_on<'a>(&'a self, call: &'a ToolCall, _target: Option<&'a Path>) -> BoxFuture<'a, Decision> {
+        self.decide(call)
+    }
 
     /// A refusal that holds for any call, including the ones that only look and so never wait for
     /// [`decide`](Approver::decide): a person's deny rule (`read(.env)`), say. The loop asks this for every call,

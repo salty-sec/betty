@@ -6,6 +6,7 @@
 //! - [`files`]: `read`, `write` and `edit`, with read-before-change, a check that nothing changed on disk since,
 //!   and what they share.
 //! - [`rewind`]: what each request changed, commands' changes included, so that going back can put the files back.
+//! - [`place`]: changing a file at exactly the path that was judged, whatever has become of the path since.
 //! - [`search`]: `glob` and `grep`, walking the project the way git sees it.
 //! - [`shell`]: `bash`, with background commands (`bash_output`, `bash_stop`).
 //! - [`sandbox`]: the sandbox commands run in, and the helper (`betty sandbox-exec`) that builds it.
@@ -35,6 +36,7 @@ pub mod localnet;
 pub mod mcp_servers;
 pub mod paths;
 pub mod permissions;
+pub mod place;
 pub mod python;
 pub mod readonly;
 pub mod rewind;
@@ -98,10 +100,7 @@ pub fn toolbox(opts: ToolboxOptions) -> Toolbox {
     let sandbox = Arc::new(Sandbox::new(opts.sandbox, opts.helper, opts.sandbox_enabled));
     let mode = ModeCell::new(opts.mode, Some(sandbox.clone()));
     let files = Arc::new(files::Files::default());
-    let shell = Arc::new(shell::Shell {
-        sandbox: sandbox.clone(),
-        jobs: shell::Jobs::default(),
-    });
+    let shell = Arc::new(shell::Shell::new(sandbox.clone()));
     let todo = Arc::new(talk::TodoTool::default());
     let (skills, problems) = skills::discover(&opts.skill_folders);
     let _ = &opts.project;

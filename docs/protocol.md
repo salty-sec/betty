@@ -65,8 +65,10 @@ while the approval waits, it comes with `allowed` false and `reason` `stopped`, 
 ran, `wait_ms` (the time around it spent on hooks and waiting for an approval, when there was any), and `images` (how
 many pictures came back with it, when there were any). A call that was refused or couldn't run also ends with a
 `tool_result`, with `ok` false and the explanation in `output`. When the model makes the same call (same tool, same
-arguments, word for word) a third and fourth time in one request, its `output` ends with a note suggesting another
-approach; a fifth time, it isn't run, and the `output` says so (`Limits::repeat_note` and `repeat_skip`).
+arguments, word for word) a third time in one request with no change to a file in between, its `output` ends with a
+note suggesting another approach; from the fifth time on, a call that could show nothing new isn't run, and the
+`output` says so (`Limits::repeat_note` and `repeat_skip`). The arguments in these events have the names the tool gives
+them, whatever the model called them.
 
 **`question`**: the model asked the person a question (the `ask_user` tool): `id`, `question`, and the `options` on
 offer, with `multiple` true when more than one may be picked. The app answers with an `answer` message.

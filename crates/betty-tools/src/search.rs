@@ -31,6 +31,9 @@ fn walker(root: &Path) -> ignore::Walk {
         .git_exclude(true)
         .require_git(false)
         .filter_entry(|e| e.file_name() != ".git")
+        // The order folders come off the disk differs from one machine to the next, and a search that stops at its
+        // limit would find different things.
+        .sort_by_file_name(|a, b| a.cmp(b))
         .build()
 }
 
@@ -39,16 +42,35 @@ fn walker(root: &Path) -> ignore::Walk {
 /// (`*.rs`) matches at any depth, as people expect.
 fn glob_matcher(pattern: &str) -> Result<GlobMatcher, ToolOutput> {
     let pattern = pattern.trim_start_matches("./");
-    let pattern = if pattern.contains('/') {
-        pattern.to_string()
+    if pattern.contains('/') {
+        compile(pattern)
     } else {
-        format!("**/{pattern}")
-    };
-    GlobBuilder::new(&pattern)
+        compile(&format!("**/{pattern}"))
+    }
+}
+
+fn compile(pattern: &str) -> Result<GlobMatcher, ToolOutput> {
+    GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
         .map(|g| g.compile_matcher())
         .map_err(|e| ToolOutput::err(format!("{pattern:?} isn't a valid glob pattern: {e}")))
+}
+
+/// A pattern that says where it starts (`/work/src/**/*.rs`, `~/notes/*.md`, `../other/*`), as that folder and the
+/// rest of the pattern. None for one that starts from the folder searched.
+fn rooted(root: &Path, pattern: &str) -> Option<(PathBuf, String)> {
+    if !["/", "~/", "../"].iter().any(|start| pattern.starts_with(start)) {
+        return None;
+    }
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let plain = parts
+        .iter()
+        .take(parts.len() - 1)
+        .take_while(|p| !p.contains(['*', '?', '[', '{']))
+        .count();
+    let folder = format!("{}/", parts[..plain].join("/"));
+    Some((paths::resolve(root, &folder), parts[plain..].join("/")))
 }
 
 /// A path found in a search, for the model: relative to the working folder when it is under it, otherwise as it was
@@ -90,21 +112,34 @@ impl Tool for GlobTool {
 }
 
 fn glob(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
-    let pattern = args::text(args, "pattern")?;
-    let shown_root = args::opt_text(args, "path").unwrap_or(".");
+    let pattern = args::text(args, "pattern")?.trim();
+    let shown_root = args::only_text(args, "path")?.unwrap_or(".");
     let root = paths::resolve(cwd, shown_root);
     if !root.is_dir() {
         return Err(ToolOutput::err(format!("{shown_root} isn't a folder.")));
     }
-    let matcher = glob_matcher(pattern)?;
+    let (root, matcher) = match rooted(&root, pattern) {
+        Some((folder, rest)) => (folder, compile(&rest)?),
+        None => (root, glob_matcher(pattern)?),
+    };
+    // For saying why nothing was found.
+    let folders = glob_matcher(pattern.trim_end_matches('/')).ok();
+    let mut folder = None;
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in walker(&root).flatten() {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
         let Ok(rel) = entry.path().strip_prefix(&root) else {
             continue;
         };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            if folder.is_none()
+                && !rel.as_os_str().is_empty()
+                && entry.file_type().is_some_and(|t| t.is_dir())
+                && (matcher.is_match(rel) || folders.as_ref().is_some_and(|m| m.is_match(rel)))
+            {
+                folder = Some(shown_path(cwd, entry.path()));
+            }
+            continue;
+        }
         if matcher.is_match(rel) {
             let mtime = entry
                 .metadata()
@@ -115,7 +150,15 @@ fn glob(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
         }
     }
     if found.is_empty() {
-        return Ok(ToolOutput::ok(format!("No files match {pattern} in {shown_root}.")));
+        let hint = match folder {
+            Some(f) => format!("{f} is a folder, and only files are listed: {f}/** finds what is in it."),
+            None => {
+                "The pattern starts from the folder searched, and files .gitignore leaves out aren't listed.".into()
+            }
+        };
+        return Ok(ToolOutput::ok(format!(
+            "No files match {pattern} in {shown_root}. {hint}"
+        )));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let total = found.len();
@@ -161,6 +204,13 @@ impl Tool for GrepTool {
     fn changes_things(&self) -> bool {
         false
     }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("output_mode", "output"),
+            ("include", "glob"),
+            ("case_insensitive", "ignore_case"),
+        ]
+    }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         let (args, cwd) = (args.clone(), ctx.cwd.clone());
         Box::pin(blocking(move || grep(&args, &cwd)))
@@ -181,20 +231,33 @@ fn grep(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
         .size_limit(50 * 1024 * 1024)
         .build()
         .map_err(|e| ToolOutput::err(format!("The pattern isn't a valid regular expression: {e}")))?;
-    let shown_root = args::opt_text(args, "path").unwrap_or(".");
+    let shown_root = args::only_text(args, "path")?.unwrap_or(".");
     let root = paths::resolve(cwd, shown_root);
     if !root.exists() {
         return Err(ToolOutput::err(format!("{shown_root} doesn't exist.")));
     }
-    let filter = args::opt_text(args, "glob").map(glob_matcher).transpose()?;
-    let mode = match args::opt_text(args, "output") {
-        Some("files") => Mode::Files,
+    // The glob, and the folder its paths are taken from.
+    let filter = match args::only_text(args, "glob")?.map(str::trim) {
+        None => None,
+        Some(glob) => Some(match rooted(&root, glob) {
+            Some((folder, rest)) => (folder, compile(&rest)?),
+            None => (root.clone(), glob_matcher(glob)?),
+        }),
+    };
+    let mode = match args::only_text(args, "output")? {
+        None | Some("lines" | "content") => Mode::Lines,
+        Some("files" | "files_with_matches") => Mode::Files,
         Some("count") => Mode::Count,
-        _ => Mode::Lines,
+        Some(other) => {
+            return Err(ToolOutput::err(format!(
+                "output is {other:?}, but it must be lines, files or count."
+            )));
+        }
     };
     let context = args::opt_u64(args, "context").unwrap_or(0).min(20) as usize;
     let limit = args::opt_u64(args, "limit").map_or(MAX_RESULTS, |l| (l as usize).clamp(1, 2_000));
 
+    let mut too_big: Vec<String> = Vec::new();
     let files: Vec<PathBuf> = if root.is_file() {
         vec![root.clone()]
     } else {
@@ -204,9 +267,15 @@ fn grep(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
             .filter(|e| {
                 filter
                     .as_ref()
-                    .is_none_or(|m| e.path().strip_prefix(&root).is_ok_and(|rel| m.is_match(rel)))
+                    .is_none_or(|(from, m)| e.path().strip_prefix(from).is_ok_and(|rel| m.is_match(rel)))
             })
-            .filter(|e| e.metadata().is_ok_and(|m| m.len() <= MAX_GREP_FILE))
+            .filter(|e| {
+                let small = e.metadata().is_ok_and(|m| m.len() <= MAX_GREP_FILE);
+                if !small {
+                    too_big.push(shown_path(cwd, e.path()));
+                }
+                small
+            })
             .map(|e| e.path().to_path_buf())
             .collect()
     };
@@ -250,6 +319,9 @@ fn grep(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
             }
             Mode::Lines => {
                 let mut last_shown: Option<usize> = None;
+                if context > 0 && !out.is_empty() {
+                    out.push("--".into());
+                }
                 for &hit in &hits {
                     if results >= limit {
                         truncated = true;
@@ -265,17 +337,41 @@ fn grep(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
                         if last_shown.is_some_and(|l| i <= l) {
                             continue;
                         }
-                        let sep = if i == hit { ':' } else { '-' };
-                        let line: String = line.chars().take(500).collect();
-                        out.push(format!("{name}{sep}{}{sep}{line}", i + 1));
+                        // A match close after another is shown with it, and counted when its turn comes.
+                        let sep = if hits.binary_search(&i).is_ok() { ':' } else { '-' };
+                        out.push(format!("{name}{sep}{}{sep}{}", i + 1, around(line, &re)));
                         last_shown = Some(i);
                     }
                 }
             }
         }
     }
+    let skipped = match too_big.len() {
+        0 => String::new(),
+        n => {
+            let some = too_big.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            let more = if n > 5 {
+                format!(" and {} more", n - 5)
+            } else {
+                String::new()
+            };
+            format!(
+                "\n[not searched, being over {} MB: {some}{more}. Give one as path to search it]",
+                MAX_GREP_FILE / (1024 * 1024)
+            )
+        }
+    };
     if out.is_empty() {
-        return Ok(ToolOutput::ok(format!("No matches for {pattern:?} in {shown_root}.")));
+        let hint = if pattern.contains("\\n") {
+            " Lines are searched one at a time, so a pattern can't reach across a line break."
+        } else if root.is_dir() {
+            " Files .gitignore leaves out aren't searched; give one as path to search it."
+        } else {
+            ""
+        };
+        return Ok(ToolOutput::ok(format!(
+            "No matches for {pattern:?} in {shown_root}.{hint}{skipped}"
+        )));
     }
     let mut text = out.join("\n");
     if truncated {
@@ -285,5 +381,25 @@ fn grep(args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
     } else if mode == Mode::Lines {
         text.push_str(&format!("\n[{results} matching lines in {matched_files} files]"));
     }
+    text.push_str(&skipped);
     Ok(ToolOutput::ok(text))
+}
+
+/// The most of one line `grep` shows, in characters.
+const MAX_SHOWN: usize = 500;
+
+/// A line as `grep` shows it: whole when it is short, and otherwise the part around the first match in it, with what
+/// was left out marked.
+fn around(line: &str, re: &Regex) -> String {
+    let total = line.chars().count();
+    if total <= MAX_SHOWN {
+        return line.to_string();
+    }
+    let at = re.find(line).map_or(0, |m| line[..m.start()].chars().count());
+    // A little of what comes before the match, and no less than a full measure at the end of the line.
+    let from = at.saturating_sub(MAX_SHOWN / 5).min(total - MAX_SHOWN);
+    let part: String = line.chars().skip(from).take(MAX_SHOWN).collect();
+    let before = if from > 0 { "[...]" } else { "" };
+    let after = if from + MAX_SHOWN < total { "[...]" } else { "" };
+    format!("{before}{part}{after}")
 }

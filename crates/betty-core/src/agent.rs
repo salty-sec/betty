@@ -17,12 +17,13 @@ use crate::{
     model::{Delta, Model, ModelError, Request, Stop, ToolSpec},
     prompt::rough_tokens,
     session::SessionLog,
-    tool::{Approver, Decision, DenyAll, Tool, ToolCtx, ToolOutput, clip_middle},
+    tool::{Approver, Decision, DenyAll, Tool, ToolCtx, ToolKind, ToolOutput, clip_middle},
 };
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// What a tool call that was stopped partway is answered with.
@@ -115,10 +116,12 @@ pub struct Limits {
     /// The most times hooks may send the model back to work in one turn.
     pub max_hook_continues: u32,
     /// When the model makes the same tool call (same tool, same arguments, word for word) this many times in one
-    /// request, the call still runs but its result says so, suggesting another approach. 0: never.
+    /// request, with no change to a file in between, the call still runs but its result says so, suggesting another
+    /// approach. 0: never.
     pub repeat_note: u32,
     /// When the model makes the same tool call this many times in one request, it isn't run again; its result says
-    /// why. 0: never.
+    /// why. Only a call that could show nothing new is held back: no file was changed and nothing else that changes
+    /// things ran since it was last made, and it said the same the last two times. 0: never.
     pub repeat_skip: u32,
 }
 
@@ -138,6 +141,26 @@ impl Default for Limits {
             repeat_skip: 5,
         }
     }
+}
+
+/// How often one call has been made in the current request, and what happened around it.
+#[derive(Clone, Debug, Default)]
+struct Repeat {
+    times: u32,
+    /// `files_changed` and `others_ran` as they stood when the call last finished.
+    files_changed: u64,
+    others_ran: u64,
+    /// A hash of what the call said last, and whether that was what it had said the time before.
+    said: Option<u64>,
+    same_again: bool,
+}
+
+/// What the loop does about a call the model has made before.
+#[derive(Clone, Copy, Debug, Default)]
+struct Repeated {
+    times: u32,
+    /// Running it again could show nothing new.
+    pointless: bool,
 }
 
 /// One agent: a model, its tools, and one conversation.
@@ -198,7 +221,10 @@ pub struct Agent {
     /// well past it, so a conversation that trimming can't bring under `trim_at` isn't trimmed again on every step.
     trimmed_to: Option<u64>,
     /// How many times each tool call (by tool and arguments, word for word) has been made in the current turn.
-    repeats: HashMap<(String, String), u32>,
+    repeats: HashMap<(String, String), Repeat>,
+    /// How many calls have changed a file so far, and how many of any other kind that may change things have run.
+    files_changed: u64,
+    others_ran: u64,
     /// A carried-on conversation was repaired before a log was attached; the log is told when it is.
     repaired_unlogged: bool,
     /// Notices raised before the `ready` event, sent straight after it, so an app always hears `ready` first.
@@ -256,6 +282,8 @@ impl Agent {
             compact_futile: false,
             trimmed_to: None,
             repeats: HashMap::new(),
+            files_changed: 0,
+            others_ran: 0,
             repaired_unlogged: false,
             early_notices: Vec::new(),
         }
@@ -714,7 +742,12 @@ impl Agent {
             for (i, call) in calls.iter().enumerate() {
                 let repeat = self.count_repeat(call);
                 match self.run_call(call, cut_off.then_some(max_tokens), repeat, cancel).await {
-                    CallOutcome::Finished { out, .. } => self.push_result(call, out),
+                    CallOutcome::Finished { out, ran, said, .. } => {
+                        if ran {
+                            self.note_result(call, !out.is_error, said);
+                        }
+                        self.push_result(call, out);
+                    }
                     CallOutcome::Stopped { started } => {
                         let note = if started {
                             STOPPED_WHILE_RUNNING
@@ -790,34 +823,94 @@ impl Agent {
         Ok(reply.text.trim().to_string())
     }
 
-    /// Count one more making of this call in the current turn, and return how many times it has now been made.
-    fn count_repeat(&mut self, call: &ToolCall) -> u32 {
-        let n = self.repeats.entry((call.name.clone(), call.args_text())).or_insert(0);
-        *n += 1;
-        *n
+    fn tool(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        let index = self.specs.iter().position(|s| s.name == name)?;
+        self.tools.get(index)
     }
 
-    async fn run_call(&self, call: &ToolCall, cut_off: Option<u32>, repeat: u32, cancel: &Cancel) -> CallOutcome {
+    /// Count one more making of this call in the current turn. A change to a file starts the count again: running
+    /// the tests after each fix is the same call every time, and is how the work is done.
+    fn count_repeat(&mut self, call: &ToolCall) -> Repeated {
+        if self.tool(&call.name).is_some_and(|t| t.may_repeat()) {
+            return Repeated::default();
+        }
+        let entry = self.repeats.entry((call.name.clone(), call.args_text())).or_default();
+        if entry.files_changed != self.files_changed {
+            *entry = Repeat {
+                files_changed: self.files_changed,
+                ..Repeat::default()
+            };
+        }
+        entry.times += 1;
+        Repeated {
+            times: entry.times,
+            pointless: entry.same_again && entry.others_ran == self.others_ran,
+        }
+    }
+
+    /// Note that a call ran, for telling whether making it again could show anything new. `said` is a hash of its
+    /// result as the tool gave it.
+    fn note_result(&mut self, call: &ToolCall, worked: bool, said: u64) {
+        if let Some(tool) = self.tool(&call.name).filter(|t| t.changes_things()) {
+            if tool.kind() == ToolKind::Edit {
+                self.files_changed += u64::from(worked);
+            } else {
+                self.others_ran += 1;
+            }
+        }
+        if let Some(entry) = self.repeats.get_mut(&(call.name.clone(), call.args_text())) {
+            entry.files_changed = self.files_changed;
+            entry.others_ran = self.others_ran;
+            entry.same_again = entry.said == Some(said);
+            entry.said = Some(said);
+        }
+    }
+
+    /// The call with its arguments under the names the tool gives them ([`Tool::other_names`]), for a model that
+    /// calls them something else. The conversation keeps the call as the model wrote it.
+    fn with_right_names(&self, call: &ToolCall) -> ToolCall {
+        let mut call = call.clone();
+        let names = self.tool(&call.name).map_or(&[][..], |t| t.other_names());
+        if let Some(args) = call.args.as_object_mut() {
+            for (other, right) in names {
+                if !args.contains_key(*right)
+                    && let Some(v) = args.remove(*other)
+                {
+                    args.insert((*right).to_string(), v);
+                }
+            }
+        }
+        call
+    }
+
+    async fn run_call(&self, call: &ToolCall, cut_off: Option<u32>, repeat: Repeated, cancel: &Cancel) -> CallOutcome {
+        let call = &self.with_right_names(call);
         self.sink.emit(Event::ToolCall {
             id: call.id.clone(),
             name: call.name.clone(),
             args: call.args.clone(),
         });
         let t0 = Instant::now();
-        let skip = self.limits.repeat_skip > 0 && repeat >= self.limits.repeat_skip;
+        let skip = self.limits.repeat_skip > 0 && repeat.times >= self.limits.repeat_skip && repeat.pointless;
         let mut outcome = if skip {
             // The model is going in circles: running the same call again would cost time and show it nothing new.
             CallOutcome::Finished {
                 out: ToolOutput::err(format!(
-                    "This exact call has now been made {repeat} times in this request, so it was skipped rather than \
-                     run again. Try a different approach."
+                    "This exact call has now been made {} times in this request and nothing has changed since the last \
+                     one, so it was skipped rather than run again. Try a different approach.",
+                    repeat.times
                 )),
                 ran_ms: 0,
+                ran: false,
+                said: 0,
             }
         } else {
             self.decide_and_run(call, cut_off, cancel).await
         };
-        if let CallOutcome::Finished { out, ran_ms } = &mut outcome {
+        if let CallOutcome::Finished { out, ran_ms, said, .. } = &mut outcome {
+            let mut hash = DefaultHasher::new();
+            out.text.hash(&mut hash);
+            *said = hash.finish();
             if !skip {
                 let note = tokio::select! {
                     biased;
@@ -831,11 +924,11 @@ impl Agent {
                         clip_middle(note.trim(), HOOK_NOTE_MAX)
                     );
                 }
-                if self.limits.repeat_note > 0 && repeat >= self.limits.repeat_note {
+                if self.limits.repeat_note > 0 && repeat.times >= self.limits.repeat_note {
                     out.text = format!(
-                        "{}\n\n[You have made this exact call {repeat} times in this request. If it isn't working, \
-                         try a different approach.]",
-                        out.text
+                        "{}\n\n[You have made this exact call {} times in this request without changing a file in \
+                         between. If it isn't working, try a different approach.]",
+                        out.text, repeat.times
                     );
                 }
             }
@@ -857,6 +950,8 @@ impl Agent {
         let refused = |text: String| CallOutcome::Finished {
             out: ToolOutput::err(text),
             ran_ms: 0,
+            ran: false,
+            said: 0,
         };
         if call.args_broken() {
             let text = match cut_off {
@@ -919,6 +1014,9 @@ impl Agent {
             return refused(text);
         }
 
+        // Where the change would land, worked out once: the approver judges this file, and the tool changes it and no
+        // other, whatever has become of the path by then.
+        let target = tool.target(&call.args, &self.ctx.cwd);
         if tool.changes_things() {
             self.sink.emit(Event::ApprovalNeeded {
                 id: call.id.clone(),
@@ -928,7 +1026,7 @@ impl Agent {
             let decision = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
-                d = self.approver.decide(call) => Some(d),
+                d = self.approver.decide_on(call, target.as_deref()) => Some(d),
             };
             let Some(decision) = decision else {
                 // An app shows a card for every `approval_needed`; this closes it.
@@ -958,10 +1056,18 @@ impl Agent {
             }
         }
 
-        let timeout = self.ctx.timeout;
+        // A person may be away for longer than any tool should run, and their answer still counts then.
+        let timeout = if tool.waits_for_person() {
+            Duration::MAX
+        } else {
+            self.ctx.timeout
+        };
+        let max_output = self.output_limit();
         let ctx = ToolCtx {
             turn: self.turns,
             call_id: call.id.clone(),
+            target,
+            max_output,
             ..self.ctx.clone()
         };
         let started = Instant::now();
@@ -978,10 +1084,12 @@ impl Agent {
             },
         };
         let ran_ms = started.elapsed().as_millis() as u64;
-        let text = clip_middle(&out.text, self.output_limit());
+        let text = clip_middle(&out.text, max_output);
         CallOutcome::Finished {
             out: ToolOutput { text, ..out },
             ran_ms,
+            ran: true,
+            said: 0,
         }
     }
 
@@ -1600,8 +1708,14 @@ impl Agent {
 }
 
 enum CallOutcome {
-    /// The call ended with this output. `ran_ms` is how long the tool itself ran (0 when it never started).
-    Finished { out: ToolOutput, ran_ms: u64 },
+    /// The call ended with this output. `ran_ms` is how long the tool itself ran (0 when it never started), `ran`
+    /// whether it started at all, and `said` a hash of the output before any notes were added to it.
+    Finished {
+        out: ToolOutput,
+        ran_ms: u64,
+        ran: bool,
+        said: u64,
+    },
     /// The person stopped the turn: before the tool started, or while it ran.
     Stopped { started: bool },
 }

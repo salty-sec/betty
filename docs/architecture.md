@@ -116,10 +116,12 @@ tools add (`notice`, `mode_changed`, `approval_request`, `question`, `plan_ready
 6. if the reply called no tools, asks the hooks whether the model is really finished (a `finish` hook can send it back
    to work, a few times at most), and otherwise ends the turn (`done`, or `length` if the reply hit the limit);
 7. otherwise runs each tool call in order. A call whose arguments didn't parse, or that names a tool that doesn't
-   exist, gets an error result explaining what went wrong. The same call made a third time in one request gets a
-   note suggesting another approach, and a fifth time isn't run. Next the `before_tool` hooks can block it. A call to
+   exist, gets an error result explaining what went wrong. The same call made a third time in one request, with no
+   change to a file in between, gets a note suggesting another approach, and a fifth time isn't run if it could show
+   nothing new. Next the `before_tool` hooks can block it. A call to
    a tool that changes things then waits for the approver (in `betty ask`, the permission policy, which may ask the
-   person). Each running tool is told the turn and the call's id, held to a time limit, and has its output cut in the
+   person); for a change to a file, the real path is worked out once, judged, and handed to the tool. Each running tool
+   is told the turn and the call's id, held to a time limit (unless it waits for the person), and has its output cut in the
    middle if it is too long, or longer than half the room left in the context; the `after_tool` hooks can add a short
    note to it;
 8. adds every result (with any pictures) to the conversation and goes back to step 2, up to a set number of model
@@ -144,7 +146,7 @@ it to ask, for example, whether a goal has been met.
   scripted model in `betty_core::script` implements it for tests.
 - **`Tool`**: a spec (name, description, argument schema), whether it changes things, what kind of thing it does
   (reads, edits files, runs commands, reaches the network, talks to the person, other), the subject a permission rule
-  matches (a command, a path), and `call(args, ctx)`. The real tools are in `betty-tools` and `betty-mcp`.
+  matches (a command, a path), the file a change would land in, and `call(args, ctx)`. The real tools are in `betty-tools` and `betty-mcp`.
 - **`Approver`**: says yes or no, with a reason, to a call that changes things. `betty_tools::permissions::Policy`
   is one, built from the mode and the rules, which passes what they don't settle to a `Prompter` (the person).
 - **`Questioner`**: answers the model's questions (the terminal, or an app over JSON lines).
