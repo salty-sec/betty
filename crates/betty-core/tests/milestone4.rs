@@ -142,7 +142,7 @@ async fn a_session_killed_mid_tool_carries_on_with_every_call_answered() {
     {
         // What a log looks like when Betty was killed while the tool ran: the reply with its call, then nothing.
         let mut log = SessionLog::open(&path).unwrap();
-        log.header(std::path::Path::new("/w"), "m");
+        log.header(std::path::Path::new("/w"), "m", None);
         log.message(&Message::user("read it"));
         log.message(&reply_with_calls(&["c1"]));
     }
@@ -516,7 +516,7 @@ fn a_log_reopened_after_a_torn_line_starts_on_a_fresh_line() {
     )
     .unwrap();
     let mut log = SessionLog::open(&path).unwrap();
-    log.header(std::path::Path::new("/new"), "m");
+    log.header(std::path::Path::new("/new"), "m", None);
     log.message(&Message::user("again"));
     drop(log);
     let saved = load(&path).unwrap();

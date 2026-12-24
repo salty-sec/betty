@@ -234,6 +234,7 @@ async fn a_background_command_and_everything_it_started_stop_when_asked() {
         questioner: Arc::new(NoOneToAsk),
         plan_reviewer: Arc::new(Plan),
         skill_folders: vec![],
+        git: None,
     });
     assert!(matches!(k.sandbox.start().await, Status::Ready { .. }));
     let c = ToolCtx {
@@ -279,6 +280,7 @@ async fn starting_in_full_access_and_leaving_it_finds_the_sandbox_working() {
         questioner: Arc::new(NoOneToAsk),
         plan_reviewer: Arc::new(Plan),
         skill_folders: vec![],
+        git: None,
     });
     assert_eq!(k.sandbox.start().await, Status::Off);
     k.mode.set(Mode::Default);

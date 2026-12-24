@@ -27,7 +27,11 @@
 //! Each record is written with a single write, so a crash leaves at most one torn line, at the end; a log opened to
 //! carry on after such a line starts its own records on a fresh line.
 
-use crate::{event::Event, message::Message, time::utc_now};
+use crate::{
+    event::{Event, Worktree},
+    message::Message,
+    time::utc_now,
+};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -79,11 +83,14 @@ impl SessionLog {
     }
 
     /// The `session` record. The agent writes it when it is given the log.
-    pub fn header(&mut self, cwd: &Path, model: &str) {
+    pub fn header(&mut self, cwd: &Path, model: &str, worktree: Option<&Worktree>) {
         let (_, stamp) = utc_now();
-        let record = json!({ "t": 0, "session": {
+        let mut record = json!({ "t": 0, "session": {
             "format": LOG_FORMAT, "id": self.id, "cwd": cwd, "model": model, "started": stamp,
         }});
+        if let Some(w) = worktree {
+            record["session"]["worktree"] = json!(w);
+        }
         self.line(record);
     }
 
@@ -127,6 +134,8 @@ pub struct Saved {
     pub id: String,
     pub cwd: Option<PathBuf>,
     pub model: Option<String>,
+    /// The worktree of its own that the session worked in, when it had one.
+    pub worktree: Option<Worktree>,
     pub messages: Vec<Message>,
     pub events: Vec<Event>,
     /// Lines that couldn't be read (a line cut short by a crash, or a record from a newer Betty).
@@ -141,6 +150,7 @@ pub fn load(path: &Path) -> std::io::Result<Saved> {
         id,
         cwd: None,
         model: None,
+        worktree: None,
         messages: Vec::new(),
         events: Vec::new(),
         skipped: 0,
@@ -161,6 +171,7 @@ pub fn load(path: &Path) -> std::io::Result<Saved> {
             if let Some(model) = s.get("model").and_then(Value::as_str) {
                 saved.model = Some(model.to_string());
             }
+            saved.worktree = s.get("worktree").cloned().and_then(|w| serde_json::from_value(w).ok());
         } else if let Some(m) = record.get("message") {
             match serde_json::from_value::<Message>(m.clone()) {
                 Ok(m) => saved.messages.push(m),

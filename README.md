@@ -94,6 +94,8 @@ there yet, [your result is one of the most useful things you can send](CONTRIBUT
   by content; keep a to-do list; ask you a question when it needs one.
 - **Check itself.** Each edit gets a syntax check, in eight languages. When the model says that it is done, but the
   project's own check, such as `cargo test`, hasn't passed since its last edit, Betty sends it back to run it.
+- **Keep your folder yours.** `betty ask --worktree` works in a copy of the project on a branch of its own, and
+  `betty worktree bring` merges it when you're happy. The model can commit, branch and push, and asks you first.
 - **Plan first.** In plan mode it only looks, then shows you a plan to accept.
 - **Keep going.** `/goal` works on, turn after turn, until the goal is judged met. It stops when the work goes in
   circles.
@@ -129,7 +131,7 @@ A local model has to read the whole opening prompt before it can say a word, so 
 
 | | |
 | --- | --- |
-| Opening prompt | about 3,200 tokens, with all 24 tools on offer |
+| Opening prompt | about 3,300 tokens, with all 25 tools on offer |
 | Memory | about 11 MB while it waits for you |
 | Program | one file of about 10 MB, with nothing else to install |
 
@@ -165,6 +167,7 @@ session. `betty ask --resume last` carries on where you left off.
 | Write a profile for your model, and have Betty start its server | [models.md](docs/models.md) |
 | Set rules, folders and defaults | [settings.md](docs/settings.md) |
 | Know what is protected | [permissions-and-sandbox.md](docs/permissions-and-sandbox.md) |
+| Work with git, and in worktrees | [git.md](docs/git.md) |
 | See every tool | [tools.md](docs/tools.md), [checks.md](docs/checks.md), [pages.md](docs/pages.md), [web.md](docs/web.md), [vms.md](docs/vms.md), [python-and-serial.md](docs/python-and-serial.md), [memory.md](docs/memory.md) |
 | Add skills, hooks and MCP servers | [skills-and-hooks.md](docs/skills-and-hooks.md), [mcp.md](docs/mcp.md) |
 | Build an app on Betty | [protocol.md](docs/protocol.md): one JSON object per line, both ways |

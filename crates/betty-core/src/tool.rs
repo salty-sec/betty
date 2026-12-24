@@ -84,6 +84,8 @@ pub enum ToolKind {
     Edit,
     /// Runs commands.
     Execute,
+    /// Runs git on the project's repository, outside the sandbox. Asks, unless it only looks.
+    Repository,
     /// Reaches out to the network.
     Network,
     /// Talks to the person or changes how Betty works (a question, leaving plan mode). Never blocked by a mode.

@@ -553,7 +553,9 @@ fn sandbox_refusal_note(output: &str, sandbox: &Sandbox) -> String {
         || lower.contains("temporary failure in name resolution");
     let refused = lower.contains("connection refused") || lower.contains("could not connect to server");
     let mut notes = Vec::new();
-    if files {
+    if files && lower.contains(".git/") {
+        notes.push("the .git folder is read-only (the git tool runs the git commands that change it)");
+    } else if files {
         notes.push("writing outside the project and the temporary folder is refused");
     }
     if (net || refused) && !sandbox.policy().network {

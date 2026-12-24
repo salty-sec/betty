@@ -21,8 +21,9 @@ parts they share. `docs/models.md` describes them from the user's side; the next
 **`betty-tools`** holds Betty's own tools and everything that decides when they may run: the file tools (with the
 read-before-change guard and the record of old content that lets a rewind put files back), search, commands (with
 background jobs), the todo list, questions, plan mode and skills; the permission modes and rules (`permissions`,
-which is an approver); the sandbox and its helper; hooks run as commands; and the settings files. `tools.md`,
-`permissions-and-sandbox.md`, `settings.md` and `skills-and-hooks.md` describe them from the user's side.
+which is an approver); the sandbox and its helper; git (`git` runs it safely, `git_tool` is the
+model's tool, `worktrees` makes, merges and removes the ones sessions work in); hooks run as commands; and the settings files. `tools.md`,
+`permissions-and-sandbox.md`, `git.md`, `settings.md` and `skills-and-hooks.md` describe them from the user's side.
 
 **`betty-mcp`** holds the MCP client (each tool from an MCP server becomes a Betty tool), the MCP server (Betty's
 tools for other programs) and `registry`, which looks servers up in an MCP registry and turns an entry into a command or
@@ -68,7 +69,8 @@ checks (`conformance`) run fixed requests through the same client against a live
 
 `betty ask` builds a session in this order:
 
-1. It reads the settings (the user's, then the project's, taking only the stricter parts of a project the user hasn't
+1. It works out which log is being carried on, if one is, and goes to the session's worktree if it has one (`place`).
+   Then it reads the settings (the user's, then the project's, taking only the stricter parts of a project the user hasn't
    said they trust).
 2. It starts the reader of standard input and picks the person's side: the terminal, JSON lines for an app, or nobody
    (run from a script, where approvals are refused and questions go unanswered).

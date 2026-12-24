@@ -63,6 +63,7 @@ fn kit(dir: &Path, mode: Mode, plan: PlanAnswer) -> betty_tools::Toolbox {
         questioner: Arc::new(NoOneToAsk),
         plan_reviewer: Arc::new(Plan(plan)),
         skill_folders: vec![dir.join(".betty/skills")],
+        git: None,
     })
 }
 
@@ -369,6 +370,7 @@ async fn questions_go_to_the_questioner() {
         questioner: answers.clone(),
         plan_reviewer: Arc::new(Plan(PlanAnswer::Go(Mode::Default))),
         skill_folders: vec![],
+        git: None,
     });
     let out = call(
         &k,
@@ -597,6 +599,7 @@ async fn full_access_switches_the_sandbox_off_and_back() {
         questioner: Arc::new(NoOneToAsk),
         plan_reviewer: Arc::new(Plan(PlanAnswer::Go(Mode::Default))),
         skill_folders: vec![],
+        git: None,
     });
     assert!(k.sandbox.wanted());
     k.mode.set(Mode::FullAccess);
@@ -618,6 +621,7 @@ async fn an_unavailable_sandbox_is_said_plainly_and_commands_ask() {
         questioner: Arc::new(NoOneToAsk),
         plan_reviewer: Arc::new(Plan(PlanAnswer::Go(Mode::Default))),
         skill_folders: vec![],
+        git: None,
     });
     let status = k.sandbox.start().await;
     if let betty_tools::sandbox::Status::Unavailable { why } = status {

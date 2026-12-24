@@ -43,6 +43,8 @@ The loop then sends every call to a tool that changes things to the permission p
      commands that only look (in plan mode too); an allow rule still allows.
    - **A change to a file** inside the project runs in the accept-edits mode and asks in the default mode. A change
      to a file outside the project always asks.
+   - **A git command** that changes the repository (the `git` tool) asks, since it runs outside the sandbox. In a
+     worktree of the session's own, adding and committing run without asking in the accept-edits mode. See `git.md`.
    - **Anything else** that changes things, such as a tool from an MCP server, asks.
 
 `docs/decisions/0007-sandboxed-commands-run-without-asking.md` explains why commands inside the sandbox don't ask in
@@ -99,7 +101,8 @@ deny = ["bash(rm -rf *)", "bash(curl *)", "mcp__github__delete_*"]
 ```
 
 A rule is a tool's name, optionally followed by a pattern in brackets that the call must match. `*` matches any run
-of characters, slashes and spaces included. For `bash` the pattern is matched against the command; for `read`,
+of characters, slashes and spaces included. For `bash` and `git` the pattern is matched against the command (deny and ask rules
+for `bash` hold for `git` too); for `read`,
 `write` and `edit`, against the file's path relative to the project (or its full path, outside the project). A rule
 with no pattern matches every call to that tool, and the tool's name can have a `*` in it too. Deny rules hold for
 every tool, the ones that only look (`read`, `glob`, `grep`, an MCP server's tools that only read) included; `glob`
@@ -218,8 +221,8 @@ read or change that file, and in the sandbox it is covered the way sockets are, 
   home folder, and (because `/proc` still shows the whole system) other programs' details, such as their command
   lines. Hiding chosen folders from commands would be a small addition to the helper, and isn't done yet.
 - **Git that writes.** Because `.git` is read-only, `git add`, `git commit`, `git checkout` and the like fail inside
-  the sandbox (git that only looks, such as `git status`, works). The person runs them, or switches to full access
-  for them.
+  the sandbox (git that only looks, such as `git status`, works). The model has the `git` tool for them, which asks
+  first and runs git itself outside the sandbox, but no hooks (see `git.md`).
 - **Folders that don't exist yet.** Only folders that exist can be made read-only: a command can create `.git`,
   `.betty` or `.claude` where there was none, such as `.betty/settings.toml` in a project that had no `.betty`
   folder. A project's settings only loosen anything when the person trusts the project (see

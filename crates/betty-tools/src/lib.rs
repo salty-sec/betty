@@ -10,6 +10,9 @@
 //! - [`sandbox`]: the sandbox commands run in, and the helper (`betty sandbox-exec`) that builds it.
 //! - [`localnet`]: the private `localhost` that the sandboxed commands of one session share.
 //! - [`readonly`]: telling whether a command only looks.
+//! - [`git`]: running git without running what a repository names, and how a working folder stands.
+//! - [`git_tool`]: `git`, for the commands that change the repository, which can't run in the sandbox.
+//! - [`worktrees`]: a folder and a branch of its own for a session.
 //! - [`permissions`]: the permission modes, the person's rules, and the approver built from them.
 //! - [`talk`]: the todo list, questions for the person, and leaving plan mode.
 //! - [`skills`]: skills in the open Agent Skills format, loaded through the `skill` tool.
@@ -24,6 +27,8 @@
 
 pub mod args;
 pub mod files;
+pub mod git;
+pub mod git_tool;
 pub mod hooks;
 pub mod localnet;
 pub mod mcp_servers;
@@ -38,6 +43,7 @@ pub mod settings;
 pub mod shell;
 pub mod skills;
 pub mod talk;
+pub mod worktrees;
 
 use betty_core::{Questioner, Tool};
 use permissions::{Mode, ModeCell};
@@ -58,6 +64,15 @@ pub struct ToolboxOptions {
     pub plan_reviewer: Arc<dyn talk::PlanReviewer>,
     /// The folders skills are looked for in (usually [`skills::skill_folders`]).
     pub skill_folders: Vec<PathBuf>,
+    /// Offer the `git` tool. The repository the session starts in, when it starts in one, is where git keeps it.
+    pub git: Option<GitOption>,
+}
+
+/// What the `git` tool is made with.
+#[derive(Clone, Debug, Default)]
+pub struct GitOption {
+    /// The repository that was there when the session began ([`git::Git::common`]).
+    pub known: Option<PathBuf>,
 }
 
 /// A session's tools, and the shared parts a front end needs to reach (the mode, the sandbox, the todo list, the
@@ -105,6 +120,9 @@ pub fn toolbox(opts: ToolboxOptions) -> Toolbox {
             reviewer: opts.plan_reviewer,
         }),
     ];
+    if let Some(git) = opts.git {
+        tools.push(Arc::new(git_tool::GitTool::new(sandbox.clone(), git.known)));
+    }
     // The skill tool lists the skills in its description, so it is only offered when there are some.
     if !skills.is_empty() {
         tools.push(Arc::new(skills::SkillTool { skills: skills.clone() }));

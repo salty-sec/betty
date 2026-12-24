@@ -469,7 +469,7 @@ pub fn hide_variables(names: &[String]) {
 
 /// The variables taken out of every command's environment: those [`hide_variables`] named, and any whose name ends
 /// in `_API_KEY`, the usual name for a model service's key.
-fn secret_variables() -> Vec<String> {
+pub(crate) fn secret_variables() -> Vec<String> {
     let mut names: Vec<String> = HIDDEN.lock().map(|h| h.clone()).unwrap_or_default();
     for (k, _) in std::env::vars_os() {
         if let Some(k) = k.to_str()

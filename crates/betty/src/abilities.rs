@@ -31,6 +31,8 @@ use std::{
 /// What the abilities are made from.
 pub struct Options<'a> {
     pub project: &'a Path,
+    /// The folder whose lasting notes are used: the project, or for a worktree, the folder it was made from.
+    pub notes: &'a Path,
     pub settings: &'a Settings,
     pub trusted: bool,
     pub sandbox: Arc<Sandbox>,
@@ -231,7 +233,7 @@ impl Abilities {
 
         let mut opening = None;
         if !disabled("memory") {
-            let memory = Arc::new(Memory::new(Memory::default_user_dir(), o.project));
+            let memory = Arc::new(Memory::new(Memory::default_user_dir(), o.notes));
             opening = memory.opening_text();
             tools.push(Arc::new(MemoryTool(memory)));
         }
