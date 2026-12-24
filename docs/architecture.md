@@ -94,12 +94,12 @@ tools add (`notice`, `mode_changed`, `approval_request`, `question`, `plan_ready
 
 1. sends a `ready` event the first time (which model, which tools, how big the opening prompt is), then
    `turn_start`, and adds the user's words (and any pictures) to the conversation;
-2. makes room if the conversation has grown past the limits: first it trims old tool output, oldest first, in one
+2. takes in what was sent to the model since the last step (the `Mail` trait), then makes room if the conversation has grown past the limits: first it trims old tool output, oldest first, in one
    sweep down to well under the trimming level, so the server's cache breaks once and the next sweep waits until the
    conversation has grown again; then, if that isn't enough, it compacts, asking the model for a summary at the end of
    the conversation the server has already read (with the same turn start as the last request, so the server reads
-   only the request for the summary), and replacing the conversation with that summary and the request being worked
-   on, word for word and with its pictures. A quarter of the context (between 1,024 and 6,144 tokens) is set aside for
+   only the request for the summary), and replacing the conversation with that summary, the request being worked on and
+   what was sent to the model since, word for word and with their pictures. A quarter of the context (between 1,024 and 6,144 tokens) is set aside for
    the summary, since a model that thinks spends its thinking from the same room: a small context is compacted earlier
    for it, and when the conversation leaves less, a copy with its older results and steps cut is sent instead. A model
    that spends it all on thinking is asked once more with twice the room. If there is still no summary, the older part
@@ -150,6 +150,8 @@ it to ask, for example, whether a goal has been met.
 - **`Approver`**: says yes or no, with a reason, to a call that changes things. `betty_tools::permissions::Policy`
   is one, built from the mode and the rules, which passes what they don't settle to a `Prompter` (the person).
 - **`Questioner`**: answers the model's questions (the terminal, or an app over JSON lines).
+- **`Mail`**: where the loop looks, between steps, for what was sent to the model while it works. In `betty ask --jsonl`
+  that is the `message` lines an app writes.
 - **`Hooks`**: before and after tool calls, on finishing, and after compaction. `betty_tools::hooks::CommandHooks`
   runs the person's commands at those points.
 - **`Sink`**: hears every event. The terminal prints them; `--jsonl` writes them as JSON lines; tests collect them.

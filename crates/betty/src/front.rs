@@ -7,8 +7,8 @@
 //!   line. When standard input isn't a terminal (Betty was run from a script), nobody can be asked: approvals are
 //!   refused (unless `--yes`), questions go unanswered, plans aren't approved, and the model is told so.
 //! - **JSON lines** (`--jsonl`), for apps such as Shannon. Every event goes out as a JSON object on standard output,
-//!   and the app sends JSON objects back on standard input: requests, approvals, answers, plan go-aheads and
-//!   stops. `docs/protocol.md` describes them.
+//!   and the app sends JSON objects back on standard input: requests, messages for the model while it works,
+//!   approvals, answers, plan go-aheads and stops. `docs/protocol.md` describes them.
 //!
 //! One task reads standard input for the whole session and hands each line on, so the request loop and the prompts
 //! never compete for it. A stop (`{"type": "cancel"}`) is acted on as soon as it is read, even mid-turn.
@@ -24,12 +24,12 @@ use std::{
     io::Write,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, Notify, mpsc},
 };
 
 /// Something the person or the app sent, other than a stop or a reply to a prompt.
@@ -39,6 +39,38 @@ pub enum Incoming {
     Text(String),
     /// A JSON request from an app: `{"type": "request", ...}` or `{"type": "command", ...}`.
     Json(Value),
+    /// Messages for the model (`{"type": "message", ...}`) that no turn took in, for the next one to start with.
+    Messages(Vec<Value>),
+}
+
+/// The messages an app has sent for the model, until a turn takes them in or the next one starts with them.
+#[derive(Default)]
+struct Waiting {
+    messages: Mutex<VecDeque<Value>>,
+    /// How many of them start no turn by themselves, because the last one failed.
+    left: AtomicUsize,
+    came: Notify,
+}
+
+impl Waiting {
+    fn put(&self, message: Value) {
+        if let Ok(mut m) = self.messages.lock() {
+            m.push_back(message);
+        }
+        self.came.notify_one();
+    }
+
+    fn take(&self) -> Vec<Value> {
+        self.left.store(0, Ordering::SeqCst);
+        self.messages
+            .lock()
+            .map(|mut m| m.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn len(&self) -> usize {
+        self.messages.lock().map(|m| m.len()).unwrap_or(0)
+    }
 }
 
 /// Standard input, read by one task for the whole session.
@@ -47,6 +79,7 @@ pub struct Input {
     /// Requests typed ahead while a prompt was waiting, kept for after it (see [`Input::line`]).
     held: Mutex<VecDeque<Incoming>>,
     replies: AsyncMutex<mpsc::UnboundedReceiver<Value>>,
+    messages: Arc<Waiting>,
     /// The switch for the turn that is running, so a stop read from input reaches it.
     pub current: Arc<Mutex<Cancel>>,
 }
@@ -58,6 +91,8 @@ impl Input {
         let (rep_tx, rep_rx) = mpsc::unbounded_channel();
         let current = Arc::new(Mutex::new(Cancel::new()));
         let stop = current.clone();
+        let messages = Arc::new(Waiting::default());
+        let came = messages.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -81,6 +116,7 @@ impl Input {
                         "approval" | "answer" | "plan" => {
                             let _ = rep_tx.send(v);
                         }
+                        "message" => came.put(v),
                         _ => {
                             let _ = req_tx.send(Incoming::Json(v));
                         }
@@ -101,6 +137,7 @@ impl Input {
             requests: AsyncMutex::new(req_rx),
             held: Mutex::new(VecDeque::new()),
             replies: AsyncMutex::new(rep_rx),
+            messages,
             current,
         })
     }
@@ -110,7 +147,35 @@ impl Input {
         if let Some(held) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
             return Some(held);
         }
-        self.requests.lock().await.recv().await
+        let mut requests = self.requests.lock().await;
+        loop {
+            if self.messages.len() > self.messages.left.load(Ordering::SeqCst) {
+                return Some(Incoming::Messages(self.messages()));
+            }
+            tokio::select! {
+                biased;
+                _ = self.messages.came.notified() => {}
+                request = requests.recv() => {
+                    // The last lines before input ended may have been messages.
+                    if request.is_none() {
+                        let messages = self.messages();
+                        return (!messages.is_empty()).then_some(Incoming::Messages(messages));
+                    }
+                    return request;
+                }
+            }
+        }
+    }
+
+    /// A turn failed. The messages that came during it start no turn of their own, which would only fail the same way:
+    /// they go to the model with whatever is sent next.
+    pub fn leave_messages(&self) {
+        self.messages.left.store(self.messages.len(), Ordering::SeqCst);
+    }
+
+    /// The messages for the model that have come since the last look.
+    pub fn messages(&self) -> Vec<Value> {
+        self.messages.take()
     }
 
     /// The next line typed after the prompt was shown, for a prompt at the terminal; None when input has ended.
@@ -126,7 +191,7 @@ impl Input {
         loop {
             match requests.recv().await? {
                 Incoming::Text(t) => return Some(t),
-                Incoming::Json(_) => continue,
+                Incoming::Json(_) | Incoming::Messages(_) => continue,
             }
         }
     }

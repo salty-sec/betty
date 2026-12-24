@@ -8,6 +8,7 @@
 //! go in one user message straight after them, which says which call each picture came from. Anthropic Messages
 //! carries them inside the tool result itself.
 
+use crate::told;
 use betty_core::{Image, Message};
 use serde_json::{Value, json};
 
@@ -85,11 +86,30 @@ pub fn user_content(m: &Message, vision: bool, text: impl Fn(&str) -> Value, par
 /// follow in a message of their own, see [`flush_tool_run`]) or there are none, and with notes in their place when it
 /// can't.
 pub fn tool_output(output: &str, images: &[Image], vision: bool) -> String {
+    let output = told::unmarked(output);
     if vision || images.is_empty() {
-        output.to_string()
+        output.into_owned()
     } else {
-        output_with_notes(output, images)
+        output_with_notes(&output, images)
     }
+}
+
+/// For chat completions and Responses: the pictures that came with a message sent while the model worked, as a user
+/// message of their own to send after it. None when there are none, or when the model can't read them (their notes
+/// are in the message then).
+pub fn with_message(
+    m: &Message,
+    vision: bool,
+    text: impl Fn(&str) -> Value,
+    part: impl Fn(&Image) -> Value,
+) -> Option<Value> {
+    let images = m.images();
+    if !vision || images.is_empty() {
+        return None;
+    }
+    let mut parts = vec![text("With the message that was sent to you while you were working:")];
+    parts.extend(images.into_iter().map(part));
+    Some(json!({"role": "user", "content": parts}))
 }
 
 /// For chat completions and Responses: the end of a run of tool results. When the model can read pictures, the

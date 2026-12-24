@@ -14,6 +14,8 @@ use std::{
 enum Reply {
     Says(&'static str),
     Calls(Vec<(&'static str, Value)>),
+    /// The server turns the request down, once there is a file here.
+    Refuses(PathBuf),
 }
 
 /// A fake OpenAI chat-completions server. Returns its address and the request bodies it was sent.
@@ -50,6 +52,16 @@ fn fake_server(replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<Value>>>) {
             n += 1;
             let mut events = Vec::new();
             match replies.next().unwrap_or(Reply::Says("(the script has ended)")) {
+                Reply::Refuses(when) => {
+                    while !when.exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno"
+                    );
+                    continue;
+                }
                 Reply::Says(text) => {
                     events.push(json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]}));
                     events.push(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}));
@@ -792,5 +804,169 @@ fn mcp_answers_initialize_and_lists_the_tools() {
     assert!(
         !names.contains(&"ask_user"),
         "questions belong to a conversation with a person"
+    );
+}
+
+/// `betty ask --jsonl` kept open: lines go in one at a time, and events are read as they come.
+struct Live {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+    events: Vec<Value>,
+}
+
+impl Live {
+    fn start(place: &Place, url: &str) -> Live {
+        let mut child = place
+            .betty()
+            .args(["ask", "--url", url, "--model", "m", "--jsonl", "--yes", "--no-sandbox"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Live {
+            input: child.stdin.take().unwrap(),
+            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            events: Vec::new(),
+        }
+    }
+    fn send(&mut self, line: Value) {
+        writeln!(self.input, "{line}").unwrap();
+    }
+    fn until(&mut self, kind: &str) -> Value {
+        for line in self.lines.by_ref() {
+            let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            self.events.push(v.clone());
+            if v["type"] == kind {
+                return v;
+            }
+        }
+        panic!("no {kind} came: {:#?}", self.events);
+    }
+    fn end(mut self) -> Vec<Value> {
+        drop(self.input);
+        for line in self.lines.by_ref() {
+            self.events.push(serde_json::from_str(&line.unwrap()).unwrap());
+        }
+        self.child.wait().unwrap();
+        self.events
+    }
+}
+
+fn message(id: &str, text: &str) -> Value {
+    json!({"type": "message", "id": id, "text": text})
+}
+
+#[test]
+fn a_message_reaches_the_model_while_it_works() {
+    let place = Place::new("message-mid-turn");
+    let (url, seen) = fake_server(vec![
+        Reply::Calls(vec![(
+            "bash",
+            json!({"command": "until [ -e go ]; do sleep 0.05; done; echo worked"}),
+        )]),
+        Reply::Says("Handed over."),
+        Reply::Says("Blue it is."),
+    ]);
+    let mut live = Live::start(&place, &url);
+    live.send(request("build it"));
+    assert_eq!(live.until("ready")["takes_messages"], true);
+    live.until("tool_call");
+    // The command runs until there is a file called go, so this comes in the middle of it.
+    live.send(message("8", "stop there and hand it over"));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::fs::write(place.project().join("go"), "").unwrap();
+    let read = live.until("message_read");
+    assert_eq!(
+        (read["id"].as_str(), read["while_working"].as_bool()),
+        (Some("8"), Some(true))
+    );
+    assert_eq!(live.until("turn_end")["steps"], 2);
+
+    // With no turn running, messages start one: together, when there are several.
+    live.send(message("9", "/make it blue"));
+    let read = live.until("message_read");
+    assert_eq!(
+        (read["id"].as_str(), read["while_working"].as_bool()),
+        (Some("9"), Some(false))
+    );
+    assert_eq!(live.until("turn_start")["text"], "/make it blue");
+    live.until("turn_end");
+    let events = live.end();
+    assert_eq!(of_type(&events, "turn_start").len(), 2);
+    assert!(of_type(&events, "error").is_empty(), "{events:#?}");
+
+    let seen = seen.lock().unwrap();
+    let second = seen[1]["messages"].as_array().unwrap();
+    let result = second.last().unwrap();
+    assert_eq!(result["role"], "tool");
+    let text = result["content"].as_str().unwrap();
+    assert!(
+        text.contains("worked") && text.contains("stop there and hand it over"),
+        "{text}"
+    );
+    // What the server had read is what it is sent again.
+    let first = seen[0]["messages"].as_array().unwrap();
+    assert_eq!(second[..first.len()], first[..]);
+    // The model is told beforehand whose words those are. It would take them for the tool's otherwise, and ignore them.
+    let system = first[0]["content"].as_str().unwrap();
+    let mark = text.lines().find(|l| l.starts_with('<')).unwrap();
+    assert!(system.contains(mark), "{mark} isn't explained in {system}");
+}
+
+#[test]
+fn in_the_terminal_nothing_is_said_of_messages_that_cannot_come() {
+    let place = Place::new("no-messages");
+    let (url, seen) = fake_server(vec![Reply::Says("Hello.")]);
+    let out = place
+        .betty()
+        .args(["ask", "--url", &url, "--model", "m", "--yes", "--no-sandbox", "hello"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let system = seen[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("message-while-you-work"), "{system}");
+}
+
+#[test]
+fn messages_sent_just_before_input_ends_are_not_lost() {
+    let place = Place::new("message-at-the-end");
+    let (url, seen) = fake_server(vec![Reply::Says("One."), Reply::Says("Two.")]);
+    let lines = [message("1", "first"), message("2", "second")];
+    let (events, err, code) = place.ask(&url, &["--yes"], &lines);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(of_type(&events, "message_read").len(), 2, "{events:#?}");
+    let all = serde_json::to_string(&*seen.lock().unwrap()).unwrap();
+    assert!(all.contains("first") && all.contains("second"));
+}
+
+#[test]
+fn a_message_that_came_during_a_failed_turn_goes_with_the_next_thing_sent() {
+    let place = Place::new("message-and-an-error");
+    let go = place.root.join("go");
+    let (url, seen) = fake_server(vec![Reply::Refuses(go.clone()), Reply::Says("Going on.")]);
+    let mut live = Live::start(&place, &url);
+    live.send(request("build it"));
+    live.until("turn_start");
+    live.send(message("1", "and in blue"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(live.until("turn_end")["reason"], "error");
+    // It starts no turn, which would only fail too.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    live.send(request("carry on"));
+    assert_eq!(live.until("message_read")["id"], "1");
+    assert_eq!(live.until("turn_end")["reason"], "done");
+    let events = live.end();
+    assert_eq!(of_type(&events, "turn_start").len(), 2);
+    let all = seen.lock().unwrap()[1]["messages"].to_string();
+    assert!(
+        all.find("carry on").unwrap() < all.find("and in blue").unwrap(),
+        "{all}"
     );
 }

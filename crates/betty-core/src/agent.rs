@@ -13,6 +13,7 @@ use crate::{
     cancel::Cancel,
     event::{Discard, EndReason, Event, PROTOCOL_VERSION, Sink, Worktree},
     hooks::{HookVerdict, Hooks, NoHooks},
+    mail::{Mail, Told},
     message::{IMAGE_CHARS, Message, Origin, Part, ToolCall, close_open_calls},
     model::{Delta, Model, ModelError, Request, Stop, ToolSpec},
     prompt::rough_tokens,
@@ -63,6 +64,11 @@ briefly, then write the summary.";
 /// What the conversation continues from when its older part was left out without a summary.
 const LEFT_OUT_INTRO: &str = "The earlier part of this conversation was left out to make room, and there is no \
 summary of it. Check the files and the state of the work before relying on memory.";
+
+/// The most a summary carries, in characters, of what was said to the model while it worked, and of one message. The
+/// newest are kept: a long turn in a team can bring a great many.
+const TOLD_MAX: usize = 12_000;
+const TOLD_ONE_MAX: usize = 6_000;
 
 /// What the summary is introduced with when it replaces the conversation.
 const SUMMARY_INTRO: &str = "This conversation continues from an earlier part that was replaced by a summary to make \
@@ -199,6 +205,10 @@ pub struct Agent {
     /// The person's request for the current turn, exactly as it came (text and pictures), so a summary made partway
     /// through the turn carries it word for word however many times the conversation is compacted.
     open_request: Vec<Part>,
+    /// What was said to the model since then, while it worked on that request. A summary carries it the same way.
+    told: Vec<Vec<Part>>,
+    /// Where messages for the model come from while it works.
+    mail: Option<Arc<dyn Mail>>,
     /// The turn in which compacting by itself last failed. It isn't tried again in that turn, so a model that can't
     /// write a summary doesn't cost an extra call on every step.
     compact_failed: Option<u32>,
@@ -274,6 +284,8 @@ impl Agent {
             requests: Vec::new(),
             turn_start: 0,
             open_request: Vec::new(),
+            told: Vec::new(),
+            mail: None,
             compact_failed: None,
             compactions: 0,
             since_compaction: 0,
@@ -334,6 +346,12 @@ impl Agent {
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Where to look, between steps, for messages that came while the model worked.
+    pub fn with_mail(mut self, mail: Arc<dyn Mail>) -> Self {
+        self.mail = Some(mail);
         self
     }
 
@@ -566,6 +584,7 @@ impl Agent {
             efforts: self.model.efforts(),
             effort: self.model.effort().filter(|e| !e.is_empty()),
             worktree: self.worktree.clone(),
+            takes_messages: self.mail.is_some(),
         });
         if !self.duplicate_tools.is_empty() {
             self.sink.emit(Event::Notice {
@@ -608,6 +627,7 @@ impl Agent {
         self.announce();
         self.turns += 1;
         self.open_request = content.clone();
+        self.told.clear();
         let request = Message::user_parts(content);
         self.sink.emit(Event::TurnStart {
             turn: self.turns,
@@ -621,10 +641,19 @@ impl Agent {
         self.repeats.clear();
         self.push(request);
         let mut hook_continues = 0;
+        let mut last_step = self.limits.max_steps;
+        let mut step = 0;
 
-        for step in 1..=self.limits.max_steps {
+        while step < last_step {
+            step += 1;
             if cancel.is_cancelled() {
                 return Ok(self.end(step - 1, EndReason::Cancelled));
+            }
+
+            // What was said to the model during the last step. Whoever said it is watching, so the turn gets its
+            // full number of steps again: "hand it over now" is no use to a model with one step left.
+            if self.read_mail() {
+                last_step = (step - 1).saturating_add(self.limits.max_steps);
             }
 
             // Make room first if the conversation has grown past the limits: trim old output, then compact. A
@@ -765,7 +794,33 @@ impl Agent {
                 }
             }
         }
-        Ok(self.end(self.limits.max_steps, EndReason::MaxSteps))
+        Ok(self.end(step, EndReason::MaxSteps))
+    }
+
+    /// Give the model what was said to it while it worked. Whether there was anything.
+    ///
+    /// It joins the conversation before the next request is made, so it is after everything the server has read.
+    fn read_mail(&mut self) -> bool {
+        let came = self.mail.as_ref().map(|m| m.take()).unwrap_or_default();
+        let any = !came.is_empty();
+        for Told { id, content } in came {
+            let message = Message::User {
+                content: content.clone(),
+                origin: Some(Origin::WhileWorking),
+            };
+            self.sink.emit(Event::MessageRead {
+                id,
+                text: message.user_text(),
+                while_working: true,
+            });
+            self.told.push(content);
+            self.push(message);
+        }
+        if any {
+            // It may ask for something to be run again, which is then no repetition.
+            self.repeats.clear();
+        }
+        any
     }
 
     /// Ask the model one question to the side of the conversation, and return its answer's text.
@@ -1369,7 +1424,9 @@ impl Agent {
         while tokens > limit {
             let next =
                 |m: &[Message], from: usize, f: fn(&Message) -> bool| m.iter().skip(from).position(f).map(|p| p + from);
-            let cut = if let Some(cut) = next(&messages, 1, |m| matches!(m, Message::User { .. })) {
+            let cut = if let Some(cut) = next(&messages, 1, |m| {
+                matches!(m, Message::User { .. }) && !m.came_while_working()
+            }) {
                 0..cut
             } else if let Some(cut) = next(&messages, 2, |m| matches!(m, Message::Assistant { .. })) {
                 // One long turn: its request stays, and its oldest steps (a reply and its results) go.
@@ -1557,12 +1614,13 @@ impl Agent {
         let mut kept = self.history[cut..].to_vec();
         let kept_size: u64 = kept.iter().enumerate().map(|(k, m)| size(m, cut + k)).sum();
         clip_results(&mut kept, self.limits.trim_keep.max(200), kept_size, Some(budget));
-        // The request being worked on is repeated in full when it is in the part left out, so it isn't listed as well.
+        // The request being worked on is repeated in full when it is in the part left out, and so is what came after
+        // it, so they aren't listed as well.
         let in_turn = mid_turn && cut > self.turn_start;
         let left_out = self.history[..cut].iter().enumerate();
         let done = what_was_done(
             left_out
-                .filter(|(k, _)| !in_turn || *k != self.turn_start)
+                .filter(|(k, m)| !in_turn || (*k != self.turn_start && !m.came_while_working()))
                 .map(|(_, m)| m),
         );
         let keeps_turn = self.turn_start.checked_sub(cut).map(|at| at + 1);
@@ -1592,13 +1650,32 @@ impl Agent {
             // The request being worked on: the summary alone may not carry its exact words.
             let request = Message::user_parts(self.open_request.clone());
             text.push_str(&format!(
-                "\n\nThe request being worked on when the summary was made, in the user's words:\n\n{}\n\n\
-                 Carry on with it from where the summary leaves off.",
+                "\n\nThe request being worked on when the summary was made, in the user's words:\n\n{}\n\n",
                 request.user_text()
             ));
+            // So may what came after it, which can change the request ("stop there and hand it over").
+            let told: Vec<&Vec<Part>> = self
+                .told
+                .iter()
+                .filter(|t| {
+                    !kept_messages
+                        .iter()
+                        .any(|m| m.came_while_working() && matches!(m, Message::User { content, .. } if content == *t))
+                })
+                .collect();
+            let words = what_was_told(&told);
+            if words.is_empty() {
+                text.push_str("Carry on with it from where the summary leaves off.");
+            } else {
+                text.push_str(&format!(
+                    "What was sent to you after it, while you were working, oldest first:\n\n{words}\n\n\
+                     Carry on from where the summary leaves off. Where these differ from the request, the latest counts."
+                ));
+            }
             pictures = self
                 .open_request
                 .iter()
+                .chain(told.into_iter().flatten())
                 .filter(|p| matches!(p, Part::Image(_)))
                 .cloned()
                 .collect();
@@ -1778,6 +1855,25 @@ enum Asked {
     Answered(crate::Reply),
     Failed(ModelError),
     Stopped,
+}
+
+/// What was said to the model while it worked, word for word, for a summary to carry: the newest that fit.
+fn what_was_told(told: &[&Vec<Part>]) -> String {
+    let mut room = TOLD_MAX;
+    let mut words = Vec::new();
+    for t in told.iter().rev() {
+        let text = clip_middle(Message::user_parts(t.to_vec()).user_text().trim(), TOLD_ONE_MAX);
+        let size = text.chars().count();
+        if size > room {
+            break;
+        }
+        room -= size;
+        if !text.is_empty() {
+            words.push(text);
+        }
+    }
+    words.reverse();
+    words.join("\n\n")
 }
 
 /// The requests and tool calls in `messages`, as a short list: what stands in for a part of the conversation that was

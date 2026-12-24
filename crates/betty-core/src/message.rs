@@ -140,6 +140,8 @@ pub enum Origin {
     /// A question put to the model to the side of the conversation (whether a goal has been met, say). It is sent
     /// once and never kept in the conversation.
     Aside,
+    /// Something said to the model while it was working on a request (see [`crate::mail`]).
+    WhileWorking,
 }
 
 /// One entry in the conversation.
@@ -205,6 +207,17 @@ impl Message {
     /// The person's own request (a user message Betty didn't add).
     pub fn is_request(&self) -> bool {
         matches!(self, Message::User { origin: None, .. })
+    }
+
+    /// Something said to the model while it was working on a request.
+    pub fn came_while_working(&self) -> bool {
+        matches!(
+            self,
+            Message::User {
+                origin: Some(Origin::WhileWorking),
+                ..
+            }
+        )
     }
 
     /// A tool result with no pictures.

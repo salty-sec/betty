@@ -20,6 +20,7 @@ use crate::{
     pictures,
     profile::{Profile, merge},
     sse::SseEvent,
+    told,
 };
 use betty_core::{Message, ModelError, Request, Stop};
 use serde_json::{Map, Value, json};
@@ -87,6 +88,22 @@ pub fn input(req: &Request<'_>, vision: bool) -> Vec<Value> {
             pictures::flush_tool_run(vision, &mut tool_run, &mut out, text_part, image_part);
         }
         match m {
+            Message::User { .. } if m.came_while_working() => {
+                let words = told::marked(m, vision);
+                let field = |v: &Value| {
+                    if v["type"] == "function_call_output" {
+                        Some("output")
+                    } else {
+                        (v["role"] == "user").then_some("content")
+                    }
+                };
+                if !told::add_to_last(&mut out, field, &words, text_part) {
+                    out.push(json!({"role": "user", "content": words}));
+                }
+                if let Some(pictures) = pictures::with_message(m, vision, text_part, image_part) {
+                    out.push(pictures);
+                }
+            }
             Message::User { .. } => {
                 let content = pictures::user_content(m, vision, text_part, image_part);
                 out.push(json!({"role": "user", "content": content}));

@@ -29,9 +29,11 @@ Each line is one record with a `t` field (seconds since the log was opened) and 
   `compacted` (replaced by a summary), `redone` (a rewind was taken back, so what it cut off is there again), `trimmed` (old tool output shortened to make room, so a carried-on session sees
   the same shortened output) or `repaired` (see below).
 
-A user message can carry an `origin` field when the person didn't write it: `hook` for a message a hook sent the
-model back to work with, `summary` for the summary that replaced a compacted conversation. Servers see these as
-ordinary user messages; Betty keeps the difference so that a rewind goes back to the person's own requests.
+A user message can carry an `origin` field when it isn't one of the person's requests: `hook` for a message a hook sent
+the model back to work with, `while_working` for something an app sent while the model was at work, `summary` for the
+summary that replaced a compacted conversation. Betty keeps the difference so that a rewind goes back to the person's
+own requests. Servers see these as ordinary user messages, except that what came while the model worked is sent at the
+end of the tool result it follows (`decisions/0020-messages-while-the-model-works.md`).
 
 An example, shortened:
 
