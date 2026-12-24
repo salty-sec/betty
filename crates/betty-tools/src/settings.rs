@@ -40,6 +40,16 @@ pub struct Settings {
     pub vms: VmSettings,
     pub python: PythonSettings,
     pub serial: SerialSettings,
+    /// Whether copies are kept so that a rewind can put files back (user settings only).
+    pub rewind: RewindSettings,
+}
+
+/// Keeping copies of files for `/rewind` (`docs/rewind.md`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RewindSettings {
+    /// Keep them (on unless set to false).
+    pub files: Option<bool>,
 }
 
 /// Which tools are offered.

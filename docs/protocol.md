@@ -85,8 +85,19 @@ characters that saved (`chars_saved`).
 and the `summary` itself. When the model wrote no summary, `summary` lists the requests and tool calls of the part that
 was left out, and a `notice` says so.
 
-**`rewound`**: the conversation was cut back to just before one of the person's requests: `request` (counting from 1)
-and `messages_removed`.
+**`rewound`**: the conversation was cut back to just before one of the person's requests: `request` (counting from 1,
+among those the conversation still held), how many went, counted from the end (`requests_removed`), and
+`messages_removed`. An app that shows requests from before a compaction has to go by `requests_removed`.
+
+**`files_put_back`** follows it, unless the files were to be left alone: `files`, each with its `path` and `how` (`put_back`
+to what it held, `removed` because it was new, or `brought_back` because it had been deleted), `left`, each file that was
+left as it is with its `path` and `why`, and `cannot`, sentences about what can't be undone. See `rewind.md`.
+
+**`rewind_plan`** answers `/rewind N --look` with the same three lists for what would happen, `request` and
+`requests_removed`, and the request's `text`. When it can't be done, `error` says why.
+
+**`redone`** answers `/redo`: the last rewind was taken back. `requests` says how many requests are in the conversation
+again, and `files` and `left` are as above.
 
 **`notice`**: something the person should know that isn't an error, in `message`: the sandbox's state when the
 session starts, an MCP server that couldn't be reached, a hook that failed, parts of a project's settings that were

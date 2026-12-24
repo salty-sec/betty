@@ -3,7 +3,7 @@
 //! For people, the model's words go to standard output and everything else (tool calls, results, costs) goes to
 //! standard error, so `betty script demo.json > answer.txt` keeps just the answer.
 
-use betty_core::{Event, Sink, tool::clip_middle};
+use betty_core::{Event, LeftAlone, PutBack, Sink, tool::clip_middle};
 use std::{
     io::Write,
     sync::atomic::{AtomicBool, Ordering},
@@ -158,8 +158,41 @@ impl Sink for Terminal {
             Event::Rewound {
                 request,
                 messages_removed,
+                ..
             } => {
                 eprintln!("[went back to before request {request}; {messages_removed} message(s) removed]");
+            }
+            Event::RewindPlan {
+                request,
+                text,
+                files,
+                left,
+                cannot,
+                error,
+                ..
+            } => {
+                if !error.is_empty() {
+                    return eprintln!("{error}");
+                }
+                let short: String = text.chars().take(100).collect();
+                eprintln!("/rewind {request} would take back: {short}");
+                show_files("Would put back", &files, &left);
+                for c in cannot {
+                    eprintln!("{c}");
+                }
+            }
+            Event::FilesPutBack { files, left, cannot } => {
+                if files.is_empty() && left.is_empty() {
+                    eprintln!("No files had to be put back.");
+                }
+                show_files("Files put back", &files, &left);
+                for c in cannot {
+                    eprintln!("{c}");
+                }
+            }
+            Event::Redone { requests, files, left } => {
+                eprintln!("[took the rewind back; {requests} request(s) are in the conversation again]");
+                show_files("Files changed again", &files, &left);
             }
             Event::EffortChanged { level } => {
                 if level.is_empty() {
@@ -172,5 +205,23 @@ impl Sink for Terminal {
             // The terminal's prompts print questions, approval requests and plans themselves.
             Event::Question { .. } | Event::ApprovalRequest { .. } | Event::PlanReady { .. } => {}
         }
+    }
+}
+
+/// What a rewind does to the files, a line for what is put back and one for each file that is left alone.
+fn show_files(what: &str, files: &[PutBack], left: &[LeftAlone]) {
+    if !files.is_empty() {
+        let files: Vec<String> = files
+            .iter()
+            .map(|f| match f.how.as_str() {
+                "removed" => format!("{} (removed)", f.path),
+                "brought_back" => format!("{} (brought back)", f.path),
+                _ => f.path.clone(),
+            })
+            .collect();
+        eprintln!("{what}: {}.", files.join(", "));
+    }
+    for l in left {
+        eprintln!("Left as it is: {}, because {}.", l.path, l.why);
     }
 }

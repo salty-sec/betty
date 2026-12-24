@@ -220,42 +220,6 @@ async fn edit_keeps_windows_line_ends() {
 }
 
 #[tokio::test]
-async fn files_can_be_put_back_as_they_were_before_a_turn() {
-    let d = Dir::new("undo");
-    std::fs::write(d.path().join("keep.txt"), "original").unwrap();
-    let k = kit(d.path(), Mode::Default, PlanAnswer::Go(Mode::Default));
-    call(&k, "read", json!({"path": "keep.txt"}), &ctx(d.path(), 1)).await;
-    call(
-        &k,
-        "write",
-        json!({"path": "keep.txt", "content": "turn one"}),
-        &ctx(d.path(), 1),
-    )
-    .await;
-    call(
-        &k,
-        "write",
-        json!({"path": "keep.txt", "content": "turn two"}),
-        &ctx(d.path(), 2),
-    )
-    .await;
-    call(
-        &k,
-        "write",
-        json!({"path": "new/made.txt", "content": "new"}),
-        &ctx(d.path(), 2),
-    )
-    .await;
-    assert_eq!(k.files.checkpoints.changed_since(2).len(), 2);
-    let restored = k.files.checkpoints.restore_since(2);
-    assert_eq!(restored.len(), 2);
-    assert_eq!(std::fs::read_to_string(d.path().join("keep.txt")).unwrap(), "turn one");
-    assert!(!d.path().join("new/made.txt").exists());
-    k.files.checkpoints.restore_since(1);
-    assert_eq!(std::fs::read_to_string(d.path().join("keep.txt")).unwrap(), "original");
-}
-
-#[tokio::test]
 async fn glob_and_grep_skip_what_gitignore_leaves_out() {
     let d = Dir::new("search");
     std::fs::create_dir_all(d.path().join("src")).unwrap();

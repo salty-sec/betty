@@ -19,7 +19,7 @@ behind Shannon v2, and it is why the whole loop can be tested without a GPU.
 parts they share. `docs/models.md` describes them from the user's side; the next section describes how they work.
 
 **`betty-tools`** holds Betty's own tools and everything that decides when they may run: the file tools (with the
-read-before-change guard and the record of old content that lets a rewind put files back), search, commands (with
+read-before-change guard), the record of what each call changed that lets a rewind put files back (`rewind`), search, commands (with
 background jobs), the todo list, questions, plan mode and skills; the permission modes and rules (`permissions`,
 which is an approver); the sandbox and its helper; git (`git` runs it safely, `git_tool` is the
 model's tool, `worktrees` makes, merges and removes the ones sessions work in); hooks run as commands; and the settings files. `tools.md`,
@@ -74,13 +74,14 @@ checks (`conformance`) run fixed requests through the same client against a live
    said they trust).
 2. It starts the reader of standard input and picks the person's side: the terminal, JSON lines for an app, or nobody
    (run from a script, where approvals are refused and questions go unanswered).
-3. It builds the toolbox (`betty_tools::toolbox`): the sandbox, the mode, the file record, the background jobs, the
+3. It builds the toolbox (`betty_tools::toolbox`): the sandbox, the mode, the background jobs, the
    todo list and the tools that share them, in a fixed order. Then milestone 4's tools and hooks
    (`crates/betty/src/abilities.rs`), each only where it can work here, and the lasting notes' indexes at the end of
    the system prompt. Then it connects to the MCP servers and adds their tools after Betty's own.
 4. It builds the permission policy from the mode, the rules and the whole tool list, and checks that the sandbox
    works, so the first notice can say how commands will run.
-5. It builds the agent with the tools, the policy as its approver, the hooks, the limits (with trimming and
+5. It wraps the tools, the hooks and the sink, so that what each request changes is noted (`rewind`), and builds the
+   agent with them, the policy as its approver, the limits (with trimming and
    compaction from the settings) and the session log (a new one, or the one being carried on).
 6. It runs turns, and the commands between them (`/mode`, `/compact`, `/rewind` and the rest), until input ends.
 

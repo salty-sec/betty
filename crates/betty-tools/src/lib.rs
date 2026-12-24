@@ -4,7 +4,8 @@
 //! that touch files and run commands live. A tour:
 //!
 //! - [`files`]: `read`, `write` and `edit`, with read-before-change, a check that nothing changed on disk since,
-//!   and the record of old content that lets a rewind put files back.
+//!   and what they share.
+//! - [`rewind`]: what each request changed, commands' changes included, so that going back can put the files back.
 //! - [`search`]: `glob` and `grep`, walking the project the way git sees it.
 //! - [`shell`]: `bash`, with background commands (`bash_output`, `bash_stop`).
 //! - [`sandbox`]: the sandbox commands run in, and the helper (`betty sandbox-exec`) that builds it.
@@ -36,6 +37,7 @@ pub mod paths;
 pub mod permissions;
 pub mod python;
 pub mod readonly;
+pub mod rewind;
 pub mod sandbox;
 pub mod search;
 pub mod serial;

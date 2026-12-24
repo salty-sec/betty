@@ -9,8 +9,8 @@ use crate::{
     show,
 };
 use betty_core::{
-    Agent, Cancel, EndReason, Event, HookList, Hooks, Image, Limits, NoOneToAsk, Part, Questioner, ServerState,
-    SessionLog, Sink, Tool, ToolCall, ToolCtx,
+    Agent, Cancel, EndReason, Event, HookList, Hooks, Image, Limits, NoOneToAsk, Part, Questioner, Rewound,
+    ServerState, SessionLog, Sink, Tool, ToolCall, ToolCtx,
     prompt::{PromptSources, assemble},
     session::load,
     time::utc_now,
@@ -23,6 +23,7 @@ use betty_tools::{
     hooks::CommandHooks,
     mcp_servers::Servers,
     permissions::{Mode, NoOneToApprove, Policy, Prompter},
+    rewind::{FollowedHooks, FollowedSink, Rewind, follow},
     sandbox::{SandboxPolicy, Status},
     settings,
     skills::skill_folders,
@@ -136,6 +137,10 @@ struct Session {
     goal: Option<String>,
     /// The worktree the session works in, when it has one of its own.
     worktree: Option<Worktree>,
+    /// What each request changed in the files.
+    rewind: Option<Arc<Rewind>>,
+    /// The last rewind and the turn count then, for `/redo`: it can be taken back until something else is asked.
+    undone: Option<(Rewound, u32)>,
     /// Set when the person asked to quit (a second Ctrl-C, or SIGTERM or SIGHUP): the session ends cleanly.
     quit: Arc<Quit>,
 }
@@ -383,6 +388,33 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         kit = Some((k, policy));
     }
 
+    // Follow what the tools change, so that a rewind can put it back.
+    let mut rewind = None;
+    if kit.is_some()
+        && s.rewind.files != Some(false)
+        && let Some(data) = betty_tools::git::data_dir()
+    {
+        match Rewind::new(&cwd, &data, planned_log.as_ref().map(|p| p.with_extension("changes"))) {
+            Ok(r) => rewind = Some(r),
+            Err(e) => notices.push(format!(
+                "no copies of files are kept, so /rewind can't put them back: {e}"
+            )),
+        }
+    }
+    let look_only: Vec<String> = tools
+        .iter()
+        .filter(|t| !t.changes_things())
+        .map(|t| t.spec().name)
+        .collect();
+    let mut heard = sink.clone();
+    if let Some(r) = &rewind {
+        tools = follow(r, tools);
+        heard = Arc::new(FollowedSink {
+            sink: sink.clone(),
+            rewind: r.clone(),
+        });
+    }
+
     let share = |v: Option<f64>, default: f64| match v {
         Some(x) if x <= 0.0 => None,
         Some(x) => Some(x.min(0.99)),
@@ -394,7 +426,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             cwd: cwd.clone(),
             ..ToolCtx::default()
         })
-        .with_sink(sink.clone())
+        .with_sink(heard)
         .with_worktree(place.worktree.as_ref().map(|w| betty_core::Worktree {
             name: w.name.clone(),
             branch: w.branch.clone(),
@@ -419,7 +451,16 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             for h in abilities.iter().flat_map(|a| a.hooks.iter()) {
                 list.push(h.clone() as Arc<dyn Hooks>);
             }
-            agent = agent.with_hooks(Arc::new(list));
+            let mut all: Arc<dyn Hooks> = Arc::new(list);
+            if let Some(r) = &rewind {
+                all = Arc::new(FollowedHooks {
+                    hooks: all,
+                    rewind: r.clone(),
+                    own: !s.hooks.is_empty(),
+                    look_only,
+                });
+            }
+            agent = agent.with_hooks(all);
             Some(k)
         }
         None => None,
@@ -433,6 +474,9 @@ pub async fn ask(args: AskArgs) -> ExitCode {
                 Ok(saved) => {
                     let n = saved.messages.len();
                     agent.restore(saved.messages);
+                    if let Some(r) = &rewind {
+                        r.carried_on(&agent.request_turns());
+                    }
                     if saved.skipped > 0 {
                         notices.push(format!(
                             "{} line(s) of the saved session couldn't be read",
@@ -539,6 +583,8 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         mcp_tools,
         goal: None,
         worktree: place.worktree,
+        rewind,
+        undone: None,
         quit,
     };
     session.agent.announce();
@@ -573,6 +619,9 @@ async fn end_session(session: &Session) {
         && let Some(Err(e)) = keeper.shutdown().await
     {
         let _ = writeln!(std::io::stderr(), "betty: couldn't stop the model server: {e}");
+    }
+    if let Some(r) = &session.rewind {
+        r.end();
     }
     if let Some(w) = &session.worktree {
         // Out of it first, since it may go.
@@ -889,8 +938,9 @@ const HELP: &str = "Commands:
   /plan               switch to plan mode: look and plan, change nothing until you approve the plan
   /compact [focus]    replace the conversation with a summary now (optionally saying what to keep)
   /rewind [n]         list your requests, or go back to just before request n, putting files back too
-                      (add --keep-files to leave the files as they are)
+                      (-1 is the last one; --look only says what would happen; --keep-files leaves the files alone)
   /undo               go back to just before your last request, putting files back
+  /redo               take the last /rewind or /undo back, until you ask for something else
   /effort [level]     show the effort levels, or change the level
   /todos              show the model's todo list
   /context            how full the context is
@@ -945,6 +995,7 @@ async fn command(session: &mut Session, line: &str, input: &Input) -> Flow {
             }
         }
         "rewind" | "undo" => rewind(session, name, rest),
+        "redo" => redo(session),
         "goal" => match rest {
             "" => match &session.goal {
                 Some(g) => session.say(&format!("Goal: {g}")),
@@ -1119,11 +1170,16 @@ fn rewind(session: &mut Session, name: &str, rest: &str) {
         session.say("There is no request to go back to.");
         return;
     }
-    let keep_files = rest.contains("--keep-files");
-    let number = rest.split_whitespace().find_map(|w| w.parse::<usize>().ok());
+    let (keep_files, look) = (rest.contains("--keep-files"), rest.contains("--look"));
+    let number = rest.split_whitespace().find_map(|w| w.parse::<i64>().ok());
     let n = match (name, number) {
         ("undo", _) => requests.len(),
-        (_, Some(n)) => n,
+        // Counted from the end.
+        (_, Some(n)) if n < 0 => requests
+            .len()
+            .checked_sub(n.unsigned_abs() as usize)
+            .map_or(0, |n| n + 1),
+        (_, Some(n)) => n as usize,
         (_, None) => {
             let list: Vec<String> = requests
                 .iter()
@@ -1140,45 +1196,79 @@ fn rewind(session: &mut Session, name: &str, rest: &str) {
             return;
         }
     };
-    match session.agent.rewind(n) {
-        Err(e) => session.say(&format!("Couldn't go back: {e}.")),
-        Ok(back) => {
-            let mut text = String::new();
-            if let Some(k) = &session.tools
-                && !keep_files
-            {
-                let restored = k.files.checkpoints.restore_since(back.turn);
-                let mut put_back = Vec::new();
-                for r in &restored {
-                    let shown = betty_tools::paths::relative_to(session.agent.cwd(), &r.path);
-                    match &r.error {
-                        Some(e) => text.push_str(&format!("Couldn't put back {shown}: {e}\n")),
-                        None if r.removed => put_back.push(format!("{shown} (removed: it was new)")),
-                        None => put_back.push(shown),
-                    }
-                }
-                if put_back.is_empty() {
-                    text.push_str("No files had been changed by Betty's file tools since then.\n");
-                } else {
-                    text.push_str(&format!("Files put back: {}.\n", put_back.join(", ")));
-                }
-                text.push_str(
-                    "(Changes made by commands can't be put back; check with git if commands changed files.)\n",
-                );
-            }
-            let request: String = back
-                .request
-                .iter()
-                .filter_map(|p| match p {
-                    Part::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            text.push_str(&format!("The request that was taken back:\n{request}"));
-            session.say(&text);
-        }
+    if look {
+        let turns = session.agent.request_turns();
+        let at = n.checked_sub(1).and_then(|i| turns.get(i));
+        let plan = at
+            .zip(session.rewind.as_ref())
+            .map(|((turn, _), r)| r.plan(*turn))
+            .unwrap_or_default();
+        session.sink.emit(Event::RewindPlan {
+            request: n,
+            requests_removed: at.map_or(0, |_| requests.len() + 1 - n),
+            text: at.map(|(_, text)| text.clone()).unwrap_or_default(),
+            files: plan.files,
+            left: plan.left,
+            cannot: plan.cannot,
+            error: if at.is_none() {
+                "That request isn't in the conversation any more: a summary took its place.".into()
+            } else {
+                String::new()
+            },
+        });
+        return;
     }
+    let back = match session.agent.rewind(n) {
+        Err(e) => return session.say(&format!("Couldn't go back: {e}.")),
+        Ok(back) => back,
+    };
+    match &session.rewind {
+        Some(r) if !keep_files => {
+            let plan = r.go_back(back.turn);
+            session.sink.emit(Event::FilesPutBack {
+                files: plan.files,
+                left: plan.left,
+                cannot: plan.cannot,
+            });
+        }
+        _ => {}
+    }
+    // An app has it already.
+    if !session.jsonl {
+        let request: Vec<&str> = back
+            .request
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        session.say(&format!(
+            "The request that was taken back:\n{}\n(/redo takes this back.)",
+            request.join("\n")
+        ));
+    }
+    session.undone = Some((back, session.agent.turns()));
+}
+
+fn redo(session: &mut Session) {
+    let undone = session
+        .undone
+        .take()
+        .filter(|(_, turns)| *turns == session.agent.turns());
+    let Some((back, _)) = undone else {
+        return session.say("There is no rewind to take back. That works only until you ask for something else.");
+    };
+    let before = session.agent.requests().len();
+    if !session.agent.redo(back) {
+        return session.say("The conversation has changed since, so the rewind can't be taken back.");
+    }
+    let plan = session.rewind.as_ref().and_then(|r| r.forward()).unwrap_or_default();
+    session.sink.emit(Event::Redone {
+        requests: session.agent.requests().len() - before,
+        files: plan.files,
+        left: plan.left,
+    });
 }
 
 /// A request's parts: its text, and a picture for each `@path` in it that names a picture file.

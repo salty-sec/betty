@@ -233,6 +233,7 @@ read or change that file, and in the sandbox it is covered the way sockets are, 
   on and the kernel is older than 6.12 (or the sandbox is bubblewrap).
 - **Exit codes.** A command ended by a signal reports 128 and the signal's number (143 for `SIGTERM`), as a shell
   does, rather than the signal itself.
-- **Changes made by commands can't be undone** with `/rewind`; only changes made by Betty's own file tools can.
+- **Not everything can be undone.** `/rewind` puts back what commands changed in the project's folder, but not files that
+  git ignores, nor anything outside of it (see `rewind.md`).
 - **Risky work belongs in a VM.** Installing system packages and similar changes belong in a throwaway virtual
   machine, which arrives with milestone 4.

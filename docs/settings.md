@@ -99,6 +99,11 @@ allow_external = false
 width = 1280
 height = 800
 
+[rewind]
+# Keep copies of the project's files, so that /rewind can put them back (on unless set to false; only in your own
+# settings, see rewind.md).
+files = true
+
 [vms]
 # See vms.md. All optional.
 memory_mb = 2048

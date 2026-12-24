@@ -204,6 +204,8 @@ fn a_request_runs_betty_s_own_tools_from_end_to_end() {
     assert!(
         std::fs::read_dir(place.root.join("data/betty/sessions"))
             .unwrap()
+            .flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "jsonl"))
             .count()
             == 1
     );
@@ -424,11 +426,10 @@ fn rewind_puts_files_back_and_resume_carries_the_session_on() {
         "original"
     );
     assert_eq!(of_type(&events, "rewound")[0]["request"], 1);
-    let said: Vec<&str> = of_type(&events, "notice")
-        .iter()
-        .filter_map(|n| n["message"].as_str())
-        .collect();
-    assert!(said.iter().any(|s| s.contains("Files put back: keep.txt")), "{said:?}");
+    assert_eq!(
+        of_type(&events, "files_put_back")[0]["files"],
+        json!([{"path": "keep.txt", "how": "put_back"}])
+    );
 
     // A second session in the same folder carries on the first: here, the conversation as the rewind left it
     // (empty), so ask again and resume after that.
@@ -441,6 +442,67 @@ fn rewind_puts_files_back_and_resume_carries_the_session_on() {
     let sent = seen.lock().unwrap()[0]["messages"].to_string();
     assert!(sent.contains("remember the word giraffe"), "{sent}");
     assert!(sent.contains("Hello again."));
+}
+
+#[test]
+fn a_session_carried_on_goes_back_to_before_what_its_commands_did() {
+    let place = Place::new("rewind-commands");
+    let file = |name: &str| std::fs::read_to_string(place.project().join(name)).ok();
+    std::fs::write(place.project().join("a.txt"), "0\n").unwrap();
+    std::fs::write(place.project().join("b.txt"), "0\n").unwrap();
+    let (url, _) = fake_server(vec![
+        Reply::Calls(vec![(
+            "bash",
+            json!({"command": "echo 1 | tee -a a.txt b.txt; echo new > c.txt"}),
+        )]),
+        Reply::Says("Done."),
+        Reply::Calls(vec![("bash", json!({"command": "echo 2 >> a.txt; rm b.txt"}))]),
+        Reply::Says("Done again."),
+    ]);
+    let (_, err, code) = place.ask(&url, &["--yes"], &[request("one"), request("two")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!((file("a.txt").unwrap().as_str(), file("b.txt")), ("0\n1\n2\n", None));
+
+    // Another process, later. The person has written in one of the files since.
+    std::fs::write(place.project().join("c.txt"), "new\nmine\n").unwrap();
+    let (url, seen) = fake_server(vec![Reply::Says("Hello.")]);
+    let command = |text: &str| json!({"type": "command", "text": text});
+    let (events, err, code) = place.ask(
+        &url,
+        &["--resume", "last"],
+        &[
+            command("/rewind -2 --look"),
+            command("/rewind -1"),
+            command("/redo"),
+            command("/rewind 1"),
+            request("three"),
+            command("/redo"),
+        ],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let plan = of_type(&events, "rewind_plan")[0];
+    assert_eq!(
+        (&plan["request"], &plan["requests_removed"], &plan["text"]),
+        (&json!(1), &json!(2), &json!("one"))
+    );
+    assert_eq!(
+        plan["files"],
+        json!([{"path": "a.txt", "how": "put_back"}, {"path": "b.txt", "how": "brought_back"}])
+    );
+    assert_eq!(plan["left"][0]["path"], "c.txt");
+    assert_eq!(of_type(&events, "files_put_back").len(), 2);
+    assert_eq!(of_type(&events, "redone")[0]["requests"], 1);
+    assert!(
+        said(&events).iter().any(|s| s.contains("no rewind to take back")),
+        "{events:?}"
+    );
+    assert_eq!(
+        (file("a.txt").unwrap(), file("b.txt").unwrap()),
+        ("0\n".into(), "0\n".into())
+    );
+    assert_eq!(file("c.txt").unwrap(), "new\nmine\n");
+    let sent = seen.lock().unwrap()[0]["messages"].to_string();
+    assert!(sent.contains("three") && !sent.contains("Done again"), "{sent}");
 }
 
 /// The project of a [`Place`] as a git repository with one commit.
