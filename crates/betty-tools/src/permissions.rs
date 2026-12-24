@@ -780,10 +780,39 @@ impl Policy {
     }
 }
 
+/// The same call with the file it was found to lead to in place of the path the model wrote. None when that file's
+/// name can't be written in a call.
+fn on_target(call: &ToolCall, target: &Path) -> Option<ToolCall> {
+    let mut call = call.clone();
+    let path = target.to_str()?.to_string();
+    call.args.as_object_mut()?.insert("path".into(), path.into());
+    Some(call)
+}
+
 impl Approver for Policy {
     fn decide<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, Decision> {
+        self.decide_on(call, None)
+    }
+
+    /// A change is judged by the file it was found to lead to, `target`, which is the only one the tool will change.
+    /// Judging the path in the arguments isn't enough: a command running in the background can make a folder on the
+    /// way into a link to somewhere else at any moment, while the person is reading the question, say. The path as
+    /// written is judged as well, for the rules that name it, and the stricter answer holds.
+    fn decide_on<'a>(&'a self, call: &'a ToolCall, target: Option<&'a Path>) -> BoxFuture<'a, Decision> {
         Box::pin(async move {
-            match self.verdict(call) {
+            let (judged, verdict) = match target.map(|t| on_target(call, t)) {
+                None => (call.clone(), self.verdict(call)),
+                Some(None) => return Decision::Deny("the file's name isn't valid text".into()),
+                Some(Some(real)) => {
+                    let verdict = match (self.verdict(&real), self.verdict(call)) {
+                        (Verdict::Deny(why), _) | (_, Verdict::Deny(why)) => Verdict::Deny(why),
+                        (Verdict::Ask(why), _) | (_, Verdict::Ask(why)) => Verdict::Ask(why),
+                        _ => Verdict::Allow,
+                    };
+                    (real, verdict)
+                }
+            };
+            match verdict {
                 Verdict::Allow => Decision::Allow,
                 Verdict::Deny(why) => Decision::Deny(why),
                 Verdict::Ask(why) => {
@@ -791,7 +820,7 @@ impl Approver for Policy {
                     match self.prompter.approve(&request).await {
                         Answer::Once => Decision::Allow,
                         Answer::Session => {
-                            self.allow_for_session(call);
+                            self.allow_for_session(&judged);
                             Decision::Allow
                         }
                         Answer::No(reason) => Decision::Deny(reason),

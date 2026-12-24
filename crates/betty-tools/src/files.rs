@@ -1,14 +1,17 @@
 //! Reading, writing and editing files, with the two guards that make edits safe.
 //!
 //! - **Read before you change.** An existing file can only be edited or overwritten after it has been read in this
-//!   session, so the model never changes a file it hasn't seen.
+//!   session, so the model never changes a file it hasn't seen. To overwrite it whole, all of it must have been read;
+//!   an edit names the exact text it replaces, so having seen part of the file is enough.
 //! - **Nothing changed behind your back.** If a file changed on disk after the model read it (the person saved it in
 //!   their editor, a command rewrote it), the edit is refused and the model is asked to read it again, rather than
 //!   writing over someone else's change.
+//! - **Only what was approved.** A change is made to the file the permission rules judged ([`ToolCtx::target`]),
+//!   through no link at all (see [`place`]).
 //!
 //! What a request changed, so that it can be put back, is noted by [`crate::rewind`], for commands as well.
 
-use crate::{args, paths};
+use crate::{args, paths, place};
 use base64::Engine;
 use betty_core::{BoxFuture, Image, Tool, ToolCtx, ToolKind, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
@@ -16,7 +19,7 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     hash::Hasher,
-    io::{Read as _, Write as _},
+    io::Read as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -26,6 +29,12 @@ use std::{
 const DEFAULT_LINES: usize = 2_000;
 /// Lines longer than this are cut when read, so one minified file can't fill the context.
 const MAX_LINE: usize = 2_000;
+/// The room `read` leaves, in characters, for the note under a page that says how to read on.
+const NOTE_ROOM: usize = 300;
+/// The most lines of a change `edit` shows back, from its start and from its end. The model wrote them, so it only
+/// needs enough to see that they landed where it meant.
+const SHOWN_START: usize = 20;
+const SHOWN_END: usize = 5;
 /// The largest picture `read` hands to the model.
 pub const MAX_IMAGE: u64 = 5 * 1024 * 1024;
 /// The largest text file `read` and `edit` open.
@@ -75,31 +84,95 @@ fn content_hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// What has been seen of one file.
+#[derive(Clone, Debug)]
+struct Seen {
+    stamp: Stamp,
+    /// The lines the model has been shown, as ranges in order that don't touch; None for all of it.
+    lines: Option<Vec<(usize, usize)>>,
+}
+
+/// Ranges of lines with one more added, joined where they meet.
+fn joined(mut ranges: Vec<(usize, usize)>, more: (usize, usize)) -> Vec<(usize, usize)> {
+    ranges.push(more);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1 + 1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
 /// What the session knows about each file a tool has read or written, by its real path (links followed), so two
 /// spellings of one file share what is known about it.
 #[derive(Default, Debug)]
 pub struct FileState {
-    seen: Mutex<HashMap<PathBuf, Stamp>>,
+    seen: Mutex<HashMap<PathBuf, Seen>>,
 }
 
 impl FileState {
-    /// Note that the file was read or written just now, with this content.
+    /// Note that the file was read or written whole just now, with this content.
     pub fn saw(&self, path: &Path, content: &[u8]) {
+        self.note(path, content, |_| None);
+    }
+
+    /// Note that lines `from` to `to` of the `total` in this content were shown. Pages read one after the other add
+    /// up to the whole file, as long as it stays the same.
+    fn saw_lines(&self, path: &Path, content: &[u8], (from, to): (usize, usize), total: usize) {
+        self.note(path, content, |before| {
+            let before = match before {
+                Some(Seen { lines: None, .. }) => return None,
+                Some(Seen { lines: Some(l), .. }) => l.clone(),
+                None => Vec::new(),
+            };
+            let now = joined(before, (from, to));
+            (now != [(1, total)]).then_some(now)
+        });
+    }
+
+    /// Note that the file was changed in place just now, from line `from` on. What had been seen of the lines above
+    /// still holds; the numbers of those below may have moved, so they count as unseen unless all of it was seen.
+    fn changed_from(&self, path: &Path, content: &[u8], from: usize) {
+        let whole = self
+            .seen
+            .lock()
+            .is_ok_and(|s| s.get(path).is_some_and(|s| s.lines.is_none()));
+        let above: Vec<(usize, usize)> = self
+            .seen
+            .lock()
+            .ok()
+            .and_then(|s| s.get(path).and_then(|s| s.lines.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(start, _)| *start < from)
+            .map(|(start, end)| (start, end.min(from - 1)))
+            .collect();
+        self.note(path, content, |_| (!whole).then_some(above));
+    }
+
+    /// Keep what the file is like now, with the lines `lines` works out from what was known of this same content.
+    fn note(&self, path: &Path, content: &[u8], lines: impl FnOnce(Option<&Seen>) -> Option<Vec<(usize, usize)>>) {
         let Ok(meta) = std::fs::metadata(path) else {
             return;
         };
+        let stamp = Stamp::of(&meta, content);
         if let Ok(mut seen) = self.seen.lock() {
-            seen.insert(path.to_path_buf(), Stamp::of(&meta, content));
+            let lines = lines(seen.get(path).filter(|s| s.stamp == stamp));
+            seen.insert(path.to_path_buf(), Seen { stamp, lines });
         }
     }
 
-    /// Whether the model may change the file now: None if it may, or what to tell it if it may not.
-    pub fn check(&self, path: &Path, shown: &str) -> Option<String> {
+    /// Whether the model may change the file now: None if it may, or what to tell it if it may not. `whole`: the
+    /// change replaces everything in it, so everything in it must have been seen.
+    pub fn check(&self, path: &Path, shown: &str, whole: bool) -> Option<String> {
         let Ok(meta) = std::fs::metadata(path) else {
             return None;
         };
-        let then = self.seen.lock().ok()?.get(path).cloned();
-        let Some(then) = then else {
+        let seen = self.seen.lock().ok()?.get(path).cloned();
+        let Some(Seen { stamp: then, lines }) = seen else {
             return Some(format!(
                 "{shown} already exists and hasn't been read in this session. Read it first, so the change is made \
                  to what is really there."
@@ -111,12 +184,19 @@ impl FileState {
             // Everything on the outside matches, so the content decides. A file larger than any text read is only
             // compared on the outside, rather than reading it all on every change.
             || (then.len <= MAX_TEXT && !read_capped(path, MAX_TEXT).is_ok_and(|b| content_hash(&b) == then.hash));
-        changed.then(|| {
-            format!(
+        if changed {
+            return Some(format!(
                 "{shown} has changed on disk since it was last read (someone or something else changed it). Read it \
                  again before changing it."
-            )
-        })
+            ));
+        }
+        let lines = lines.filter(|_| whole)?;
+        let seen: Vec<String> = lines.iter().map(|(from, to)| format!("{from} to {to}")).collect();
+        Some(format!(
+            "Only part of {shown} has been read (lines {}), and this would replace all of it. Use edit to change part \
+             of it, or read the rest first. If none of it is needed, remove it with bash and write it anew.",
+            seen.join(", ")
+        ))
     }
 }
 
@@ -125,6 +205,19 @@ impl FileState {
 pub struct Files {
     pub state: FileState,
 }
+
+/// The names other tools of this kind give their arguments, which models trained on them write out of habit.
+const OTHER_NAMES: &[(&str, &str)] = &[
+    ("file_path", "path"),
+    ("filepath", "path"),
+    ("filename", "path"),
+    ("file", "path"),
+    ("old_string", "old_text"),
+    ("old_str", "old_text"),
+    ("new_string", "new_text"),
+    ("new_str", "new_text"),
+    ("contents", "content"),
+];
 
 fn path_schema() -> Value {
     json!({"type": "string", "description": "The file's path, relative to the working folder or absolute."})
@@ -168,12 +261,17 @@ impl Tool for Read {
         args::opt_text(args, "path").map(str::to_string)
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        let (files, args, cwd) = (self.0.clone(), args.clone(), ctx.cwd.clone());
-        Box::pin(blocking(move || read(&files, &args, &cwd)))
+        let (files, args, cwd, room) = (self.0.clone(), args.clone(), ctx.cwd.clone(), ctx.max_output);
+        Box::pin(blocking(move || read(&files, &args, &cwd, room)))
+    }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        OTHER_NAMES
     }
 }
 
-fn read(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
+/// `room` is the most characters the result may have. A file that doesn't fit is read up to the last line that does,
+/// rather than having its middle cut out, and only the lines shown count as read.
+fn read(files: &Files, args: &Value, cwd: &Path, room: usize) -> Result<ToolOutput, ToolOutput> {
     let shown = args::path(args, "path")?;
     let path = paths::resolve(cwd, shown);
     let meta = std::fs::metadata(&path).map_err(|e| ToolOutput::err(not_found(shown, &e, cwd)))?;
@@ -237,9 +335,9 @@ fn read(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutpu
             bytes.len()
         )));
     }
-    files.state.saw(&real, &bytes);
     let text = String::from_utf8_lossy(&bytes);
     if text.is_empty() {
+        files.state.saw(&real, &bytes);
         return Ok(ToolOutput::ok(format!("{shown} is empty.")));
     }
     // A model may ask for any number; saturating keeps a huge offset or limit from overflowing.
@@ -251,24 +349,36 @@ fn read(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutpu
             "{shown} has {total} lines, so there is nothing from line {offset}."
         )));
     }
-    let mut out = String::new();
+    let room = room.saturating_sub(NOTE_ROOM).max(NOTE_ROOM);
+    let longest = MAX_LINE.min(room / 2);
+    let (mut out, mut used, mut last) = (String::new(), 0, offset - 1);
+    let mut full = false;
     for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.chars().count() > MAX_LINE {
-            let cut: String = line.chars().take(MAX_LINE).collect();
-            out.push_str(&format!(
-                "{:>6}\t{cut} [... line cut at {MAX_LINE} characters]\n",
-                i + 1
-            ));
+        let line = if line.chars().count() > longest {
+            let cut: String = line.chars().take(longest).collect();
+            format!("{:>6}\t{cut} [... line cut at {longest} characters]\n", i + 1)
         } else {
-            out.push_str(&format!("{:>6}\t{line}\n", i + 1));
+            format!("{:>6}\t{line}\n", i + 1)
+        };
+        let length = line.chars().count();
+        full = last >= offset && used + length > room;
+        if full {
+            break;
         }
+        out.push_str(&line);
+        used += length;
+        last = i + 1;
     }
-    let last = (offset - 1).saturating_add(limit).min(total);
-    if offset > 1 || last < total {
+    files.state.saw_lines(&real, &bytes, (offset, last), total);
+    if last < total {
+        let why = if full { ": no more fits in one result" } else { "" };
         out.push_str(&format!(
-            "[lines {offset} to {last} of {total}; use offset and limit to read more]\n"
+            "[lines {offset} to {last} of {total}{why}; to read on, use offset {}]\n",
+            last + 1
         ));
+    } else if offset > 1 {
+        out.push_str(&format!("[lines {offset} to {last} of {total}, the end of the file]\n"));
     }
     Ok(ToolOutput::ok(out))
 }
@@ -303,43 +413,75 @@ impl Tool for Write {
         args::opt_text(args, "path").map(str::to_string)
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        let (files, args, cwd) = (self.0.clone(), args.clone(), ctx.cwd.clone());
-        Box::pin(blocking(move || write(&files, &args, &cwd)))
+        let (files, args, ctx) = (self.0.clone(), args.clone(), ctx.clone());
+        Box::pin(blocking(move || write(&files, &args, &ctx)))
+    }
+    fn target(&self, args: &Value, cwd: &Path) -> Option<PathBuf> {
+        target(args, cwd)
+    }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        OTHER_NAMES
     }
 }
 
-/// Where a change to `shown` really lands, and whether it may land there: the path with every link followed (the
-/// same path the permission rules judged, through [`paths::real`]), which must be a regular file or not exist yet.
-fn change_target(cwd: &Path, shown: &str) -> Result<PathBuf, ToolOutput> {
-    let path = paths::real(&paths::resolve(cwd, shown));
+/// The file a change would really land in: the path with every link followed.
+fn target(args: &Value, cwd: &Path) -> Option<PathBuf> {
+    let path = args::path(args, "path").ok()?;
+    Some(paths::real(&paths::resolve(cwd, path)))
+}
+
+/// The file to change, which must be a regular file or not exist yet: the one the call was approved for, or, where
+/// nothing was asked, the one the path leads to now.
+fn change_target(args: &Value, shown: &str, ctx: &ToolCtx) -> Result<PathBuf, ToolOutput> {
+    let path = match &ctx.target {
+        Some(path) => path.clone(),
+        None => target(args, &ctx.cwd).unwrap_or_default(),
+    };
     match std::fs::symlink_metadata(&path) {
         Ok(m) if m.is_dir() => Err(ToolOutput::err(format!("{shown} is a folder, not a file."))),
-        // Only a chain of links too long to follow (a loop) is still a link here.
+        // Every link was followed, so one here is part of a loop, or has only just been put there.
         Ok(m) if m.file_type().is_symlink() => Err(ToolOutput::err(format!(
-            "{shown} is a symbolic link that leads round in a loop, so it can't be changed."
+            "{shown} is a symbolic link that leads round in a loop, or that appeared just now, so it can't be changed."
         ))),
         Ok(m) if !m.is_file() => Err(ToolOutput::err(not_regular(shown))),
         _ => Ok(path),
     }
 }
 
-fn write(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
+/// The byte order mark some editors on Windows start a text file with.
+const BOM: &str = "\u{feff}";
+
+fn write(files: &Files, args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
     let shown = args::path(args, "path")?;
-    let content = args::text(args, "content")?;
-    let path = change_target(cwd, shown)?;
-    if let Some(why) = files.state.check(&path, shown) {
+    let mut content = args::text(args, "content")?.to_string();
+    let path = change_target(args, shown, ctx)?;
+    if let Some(why) = files.state.check(&path, shown, true) {
         return Err(ToolOutput::err(why));
     }
     let existed = path.exists();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ToolOutput::err(format!("Couldn't make the folder for {shown}: {e}")))?;
+    let mut kept = "";
+    if existed {
+        let old = place::read(&path, MAX_TEXT).map_err(|e| ToolOutput::err(format!("Couldn't read {shown}: {e}")))?;
+        let Ok(old) = String::from_utf8(old) else {
+            return Err(ToolOutput::err(format!(
+                "{shown} isn't UTF-8 text, and writing it here would lose the characters that aren't. Change it with a \
+                 command that keeps its encoding, or remove it with bash first if none of it is needed."
+            )));
+        };
+        // The model is shown neither line ends nor the mark, so it can't be expected to keep them.
+        if mostly_crlf(&old) && !content.contains("\r\n") {
+            content = content.replace('\n', "\r\n");
+            kept = ", keeping its Windows line ends";
+        }
+        if old.starts_with(BOM) && !content.starts_with(BOM) {
+            content.insert_str(0, BOM);
+        }
     }
-    write_regular(&path, content.as_bytes()).map_err(|e| ToolOutput::err(format!("Couldn't write {shown}: {e}")))?;
+    place::write(&path, content.as_bytes()).map_err(|e| ToolOutput::err(format!("Couldn't write {shown}: {e}")))?;
     files.state.saw(&path, content.as_bytes());
     let lines = content.lines().count();
     Ok(ToolOutput::ok(if existed {
-        format!("Replaced {shown} ({lines} lines).")
+        format!("Replaced {shown} ({lines} lines{kept}).")
     } else {
         format!("Created {shown} ({lines} lines).")
     }))
@@ -377,17 +519,23 @@ impl Tool for Edit {
         args::opt_text(args, "path").map(str::to_string)
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        let (files, args, cwd) = (self.0.clone(), args.clone(), ctx.cwd.clone());
-        Box::pin(blocking(move || edit(&files, &args, &cwd)))
+        let (files, args, ctx) = (self.0.clone(), args.clone(), ctx.clone());
+        Box::pin(blocking(move || edit(&files, &args, &ctx)))
+    }
+    fn target(&self, args: &Value, cwd: &Path) -> Option<PathBuf> {
+        target(args, cwd)
+    }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        OTHER_NAMES
     }
 }
 
-fn edit(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
+fn edit(files: &Files, args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
     let shown = args::path(args, "path")?;
-    let old = args::text(args, "old_text")?;
-    let new = args::text(args, "new_text")?;
+    let mut old = args::text(args, "old_text")?.to_string();
+    let mut new = args::text(args, "new_text")?.to_string();
     let all = args::opt_bool(args, "replace_all").unwrap_or(false);
-    let path = change_target(cwd, shown)?;
+    let path = change_target(args, shown, ctx)?;
     if !path.is_file() {
         return Err(ToolOutput::err(format!(
             "{shown} doesn't exist. To make a new file, use write."
@@ -403,18 +551,34 @@ fn edit(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutpu
             "old_text and new_text are the same, so there is nothing to change.",
         ));
     }
-    if let Some(why) = files.state.check(&path, shown) {
+    if let Some(why) = files.state.check(&path, shown, false) {
         return Err(ToolOutput::err(why));
     }
     let bytes =
-        read_capped(&path, MAX_TEXT).map_err(|e| ToolOutput::err(format!("Couldn't read {shown} as text: {e}")))?;
+        place::read(&path, MAX_TEXT).map_err(|e| ToolOutput::err(format!("Couldn't read {shown} as text: {e}")))?;
     let text = String::from_utf8(bytes).map_err(|_| {
         ToolOutput::err(format!(
             "{shown} isn't UTF-8 text, so it can't be edited by replacing text."
         ))
     })?;
 
-    let found = find_matches(&text, old);
+    let mut found = find_matches(&text, &old);
+    let mut note = "";
+    // Text copied from a read with its line numbers still on. Nothing is guessed: without them it has to be in the
+    // file word for word, at exactly the lines they name.
+    if found.is_empty()
+        && let Some((first, bare)) = without_numbers(&old)
+    {
+        found = find_matches(&text, &bare)
+            .into_iter()
+            .filter(|(at, _)| line_at(&text, *at) == first)
+            .collect();
+        if !found.is_empty() {
+            old = bare;
+            new = without_numbers(&new).map_or(new, |(_, bare)| bare);
+            note = " (old_text had line numbers in it, which were left out)";
+        }
+    }
     let count = found.len();
     if count == 0 {
         return Err(ToolOutput::err(no_match(
@@ -423,10 +587,15 @@ fn edit(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutpu
             shown,
         )));
     }
+    if old == new {
+        return Err(ToolOutput::err(
+            "old_text and new_text are the same, so there is nothing to change.",
+        ));
+    }
     if count > 1 && !all {
         let lines: Vec<String> = found
             .iter()
-            .map(|(at, _)| (text[..*at].matches('\n').count() + 1).to_string())
+            .map(|(at, _)| line_at(&text, *at).to_string())
             .take(10)
             .collect();
         return Err(ToolOutput::err(format!(
@@ -463,13 +632,13 @@ fn edit(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutpu
         }
     }
     changed.push_str(&text[kept..]);
-    write_regular(&path, changed.as_bytes()).map_err(|e| ToolOutput::err(format!("Couldn't write {shown}: {e}")))?;
-    files.state.saw(&path, changed.as_bytes());
-    let start_line = text[..found[0].0].matches('\n').count() + 1;
+    place::write(&path, changed.as_bytes()).map_err(|e| ToolOutput::err(format!("Couldn't write {shown}: {e}")))?;
+    let start_line = line_at(&text, found[0].0);
+    files.state.changed_from(&path, changed.as_bytes(), start_line);
     let what = if count > 1 {
-        format!("Replaced {count} matches in {shown}.")
+        format!("Replaced {count} matches in {shown}{note}.")
     } else {
-        format!("Changed {shown} at line {start_line}.")
+        format!("Changed {shown} at line {start_line}{note}.")
     };
     Ok(ToolOutput::ok(format!(
         "{what} The file around the change now reads:\n{}",
@@ -517,38 +686,130 @@ fn mostly_crlf(text: &str) -> bool {
     crlf > 0 && crlf * 2 >= text.matches('\n').count()
 }
 
-/// A few numbered lines around a change, so the model sees the result without reading the file again.
+/// The number of the line that holds the byte at `at`.
+fn line_at(text: &str, at: usize) -> usize {
+    text[..at].matches('\n').count() + 1
+}
+
+/// Text whose every line starts with a line number and a tab, as `read` shows them and counting up by one: the first
+/// number, and the text without them. None when any line doesn't.
+fn without_numbers(text: &str) -> Option<(usize, String)> {
+    let mut first = None;
+    let mut bare = String::with_capacity(text.len());
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let (number, rest) = line.split_once('\t')?;
+        let number: usize = number.trim_start().parse().ok()?;
+        if number != *first.get_or_insert(number) + i {
+            return None;
+        }
+        bare.push_str(rest);
+    }
+    first.map(|n| (n, bare))
+}
+
+/// A few numbered lines around a change, so the model sees the result without reading the file again. A long change
+/// is shown by its start and its end.
 fn snippet(text: &str, start: usize, len: usize) -> String {
     let from = start.saturating_sub(3).max(1);
     let to = start + len + 2;
-    text.lines()
-        .enumerate()
-        .skip(from - 1)
-        .take(to - from + 1)
-        .map(|(i, l)| format!("{:>6}\t{}", i + 1, l.strip_suffix('\r').unwrap_or(l)))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let left_out = (len > SHOWN_START + SHOWN_END + 1).then(|| (start + SHOWN_START, start + len - SHOWN_END));
+    let mut out: Vec<String> = Vec::new();
+    for (i, l) in text.lines().enumerate().skip(from - 1).take(to - from + 1) {
+        let n = i + 1;
+        match left_out {
+            Some((a, b)) if n == a => out.push(format!("[... {} more lines of the change ...]", b - a)),
+            Some((a, b)) if n > a && n < b => {}
+            _ => out.push(format!("{n:>6}\t{}", l.strip_suffix('\r').unwrap_or(l))),
+        }
+    }
+    out.join("\n")
 }
 
-/// Why old_text didn't match, with the likeliest reason when it can be found.
+/// A line with its spacing evened out, and with the quotes, dashes and spaces that word processors put in as the ones
+/// on a keyboard.
+fn plain(line: &str) -> String {
+    line.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201c}' | '\u{201d}' => '"',
+            '\u{2010}'..='\u{2014}' | '\u{2212}' => '-',
+            c => c,
+        })
+        .collect()
+}
+
+/// The most lines of the file shown when `old_text` nearly matched.
+const NEAR_LINES: usize = 15;
+
+/// Why old_text didn't match, with the likeliest reason when it can be found, and what the file has there, so the
+/// model can copy it from the message.
 fn no_match(text: &str, old: &str, shown: &str) -> String {
-    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let first = old.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    let mut msg = format!("old_text wasn't found in {shown}.");
-    if !squash(old).is_empty() && squash(text).contains(&squash(old)) {
-        msg.push_str(" It is there with different spacing or indentation: copy it exactly from the file.");
-    } else if !first.is_empty()
-        && let Some((n, _)) = text.lines().enumerate().find(|(_, l)| l.contains(first))
+    let lines: Vec<&str> = text.lines().collect();
+    let at = |from: usize, count: usize| {
+        let to = (from + count.min(NEAR_LINES)).min(lines.len());
+        let there: Vec<String> = lines[from..to]
+            .iter()
+            .map(|l| l.chars().take(MAX_LINE).collect())
+            .collect();
+        format!("From line {} the file has:\n{}", from + 1, there.join("\n"))
+    };
+    let wanted: Vec<String> = old.trim().lines().map(plain).collect();
+    let have: Vec<String> = lines.iter().map(|l| plain(l)).collect();
+    // The whole of old_text, but for spacing and the shape of quotes and dashes. Its first and last lines may be
+    // parts of lines.
+    let same = |from: usize| {
+        let last = wanted.len() - 1;
+        let there = &have[from..=from + last];
+        if last == 0 {
+            return there[0].contains(&wanted[0]);
+        }
+        there[0].ends_with(&wanted[0]) && there[1..last] == wanted[1..last] && there[last].starts_with(&wanted[last])
+    };
+    if !old.trim().is_empty()
+        && let Some(from) = (0..(have.len() + 1).saturating_sub(wanted.len())).find(|&from| same(from))
     {
-        msg.push_str(&format!(
-            " Its first line appears at line {}, so the lines after it differ from the file. Read the file there \
-             and copy the text exactly.",
-            n + 1
-        ));
-    } else {
-        msg.push_str(" Read the file again to see its current content.");
+        let there: Vec<String> = lines[from..from + wanted.len()]
+            .iter()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let asked: Vec<String> = old
+            .trim()
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let spacing = there.join("\n").contains(&asked.join("\n"));
+        let what = if spacing {
+            "different spacing or indentation"
+        } else {
+            "different quotes, dashes or spaces"
+        };
+        return format!(
+            "old_text wasn't found in {shown}. It is there with {what}: copy it exactly. {}",
+            at(from, wanted.len())
+        );
     }
-    msg
+    let first = old.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if !first.is_empty()
+        && let Some(n) = lines.iter().position(|l| l.contains(first))
+        && wanted.len() > 1
+    {
+        return format!(
+            "old_text wasn't found in {shown}. Its first line appears at line {}, so the lines after it differ from \
+             the file. Copy the text exactly. {}",
+            n + 1,
+            at(n, wanted.len() + 2)
+        );
+    }
+    if !old.contains('\n') && old.contains("\\n") && text.contains(&old.replace("\\n", "\n")) {
+        return format!(
+            "old_text wasn't found in {shown}. It has \\n written as two characters where the file has a new line: \
+             write real line breaks."
+        );
+    }
+    format!("old_text wasn't found in {shown}. Read the file again to see its current content.")
 }
 
 fn not_found(shown: &str, e: &std::io::Error, cwd: &Path) -> String {
@@ -694,39 +955,6 @@ fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     })
 }
 
-/// Write a whole regular file, creating it if need be, without following a symbolic link at the end of the path.
-///
-/// The path given is the real one, every link already followed, which is what the permission rules judged. If a link
-/// has appeared there since (a command running in the background can make one at any moment), writing through it
-/// could reach a file nobody approved, so it is refused instead: on Linux the kernel refuses it as the file is
-/// opened (O_NOFOLLOW), elsewhere it is looked for just before. A pipe or a device is refused too, after opening it
-/// without waiting, and the file is only emptied once it is known to be a regular file.
-pub(crate) fn write_regular(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "it has become a symbolic link since it was checked, so it wasn't written through",
-        ));
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "it isn't a regular file",
-        ));
-    }
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.flush()
-}
-
 /// A NUL byte in the first 8 KB means binary, as git decides.
 pub fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8_192).any(|b| *b == 0)
@@ -735,25 +963,13 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("betty-files-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn writing_never_goes_through_a_link_at_the_end_of_the_path() {
-        let d = folder("nofollow");
-        std::os::unix::fs::symlink(d.join("target.txt"), d.join("link")).unwrap();
-        assert!(write_regular(&d.join("link"), b"x").is_err());
-        assert!(!d.join("target.txt").exists());
-        write_regular(&d.join("plain.txt"), b"first, longer").unwrap();
-        write_regular(&d.join("plain.txt"), b"second").unwrap();
-        assert_eq!(std::fs::read(d.join("plain.txt")).unwrap(), b"second");
-        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

@@ -34,6 +34,15 @@ pub fn opt_text<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     args.get(name).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/// An optional text argument where anything but text is an error, for an argument that narrows what a call does:
+/// leaving it out quietly would do more than was asked.
+pub fn only_text<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, ToolOutput> {
+    match args.get(name) {
+        Some(Value::Null) | None => Ok(None),
+        _ => text(args, name).map(|s| Some(s).filter(|s| !s.is_empty())),
+    }
+}
+
 /// An optional whole number, given as a number or as text.
 pub fn opt_u64(args: &Value, name: &str) -> Option<u64> {
     match args.get(name)? {

@@ -23,6 +23,17 @@ pub enum TodoStatus {
 }
 
 impl TodoStatus {
+    /// The status a model means, however it writes it.
+    fn read(word: &str) -> Option<TodoStatus> {
+        let word = word.trim().to_lowercase().replace(['-', ' '], "_");
+        Some(match word.as_str() {
+            "" | "pending" | "todo" | "to_do" | "open" | "not_started" => TodoStatus::Pending,
+            "in_progress" | "inprogress" | "doing" | "active" | "started" => TodoStatus::InProgress,
+            "done" | "completed" | "complete" | "finished" => TodoStatus::Done,
+            _ => return None,
+        })
+    }
+
     fn mark(self) -> &'static str {
         match self {
             TodoStatus::Pending => "[ ]",
@@ -85,6 +96,9 @@ impl Tool for TodoTool {
     fn kind(&self) -> ToolKind {
         ToolKind::Talk
     }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        &[("todos", "items"), ("tasks", "items")]
+    }
     fn call<'a>(&'a self, args: &'a Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         let out = self.update(args);
         Box::pin(async move { out })
@@ -92,25 +106,28 @@ impl Tool for TodoTool {
 }
 
 impl TodoTool {
+    /// Replace the list. One item that can't be read refuses the whole call and leaves the list as it was, rather
+    /// than dropping the item or guessing where it stands.
     fn update(&self, args: &Value) -> ToolOutput {
-        let Some(items) = args.get("items").and_then(Value::as_array) else {
-            return ToolOutput::err("items must be a list of {text, status}.");
+        let Some(items) = args.get("items").and_then(list) else {
+            return ToolOutput::err("items must be a list of {text, status}. The list was left as it was.");
         };
         let mut list = Vec::new();
-        for item in items {
+        for (n, item) in items.iter().enumerate() {
+            let refused = |why: String| ToolOutput::err(format!("Item {} {why} The list was left as it was.", n + 1));
             let text = item
-                .get("text")
-                .or_else(|| item.get("content"))
-                .and_then(Value::as_str)
+                .as_str()
+                .or_else(|| first_text(item, TEXT_NAMES))
                 .unwrap_or("")
                 .trim();
             if text.is_empty() {
-                continue;
+                return refused("has no text.".into());
             }
-            let status = match item.get("status").and_then(Value::as_str).unwrap_or("pending") {
-                "in_progress" | "in progress" | "doing" | "active" => TodoStatus::InProgress,
-                "done" | "completed" | "complete" | "finished" => TodoStatus::Done,
-                _ => TodoStatus::Pending,
+            let word = item.get("status").and_then(Value::as_str).unwrap_or("");
+            let Some(status) = TodoStatus::read(word) else {
+                return refused(format!(
+                    "has the status {word:?}, but it must be pending, in_progress or done."
+                ));
             };
             list.push(Todo {
                 text: text.to_string(),
@@ -127,6 +144,60 @@ impl TodoTool {
         }
         ToolOutput::ok(out)
     }
+}
+
+/// What models call the text of a step.
+const TEXT_NAMES: &[&str] = &["text", "content", "task", "title", "step", "description"];
+
+/// The first of these keys that holds some text.
+fn first_text<'a>(item: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names
+        .iter()
+        .find_map(|n| item.get(n).and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+}
+
+/// A list, given as one or as JSON text of one, which is how some models send it.
+fn list(value: &Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Array(items) => Some(items.clone()),
+        Value::String(s) => match serde_json::from_str(s) {
+            Ok(Value::Array(items)) => Some(items),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The answers on offer, as the person is to read them. An option may be more than text: a label, with a
+/// description after it.
+fn options(args: &Value) -> Vec<String> {
+    let Some(given) = args.get("options") else {
+        return Vec::new();
+    };
+    let items = list(given).unwrap_or_else(|| match given {
+        // One to a line is another way they come.
+        Value::String(s) => s.lines().map(Value::from).collect(),
+        _ => Vec::new(),
+    });
+    items
+        .iter()
+        .filter_map(|item| {
+            let label = match item {
+                Value::Object(_) => first_text(item, &["label", "text", "title", "name", "option", "value"])
+                    .map_or_else(|| item.to_string(), str::to_string),
+                Value::String(s) => s.clone(),
+                Value::Null => return None,
+                other => other.to_string(),
+            };
+            let label = label.trim();
+            let more = item.get("description").and_then(Value::as_str).unwrap_or("").trim();
+            match (label.is_empty(), more.is_empty()) {
+                (true, _) => None,
+                (_, true) => Some(label.to_string()),
+                _ => Some(format!("{label} ({more})")),
+            }
+        })
+        .collect()
 }
 
 /// `ask_user`: a question for the person, with answers to pick from.
@@ -156,6 +227,12 @@ impl Tool for AskUser {
     fn kind(&self) -> ToolKind {
         ToolKind::Talk
     }
+    fn waits_for_person(&self) -> bool {
+        true
+    }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        &[("choices", "options"), ("multi_select", "multiple")]
+    }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let question = match args::text(args, "question") {
@@ -166,11 +243,7 @@ impl Tool for AskUser {
             let q = Question {
                 id: ctx.call_id.clone(),
                 question,
-                options: args::opt_list(args, "options")
-                    .into_iter()
-                    .map(|o| o.trim().to_string())
-                    .filter(|o| !o.is_empty())
-                    .collect(),
+                options: options(args),
                 multiple: args::opt_bool(args, "multiple").unwrap_or(false),
             };
             match self.0.ask(&q).await {
@@ -225,6 +298,9 @@ impl Tool for ExitPlanMode {
     }
     fn kind(&self) -> ToolKind {
         ToolKind::Talk
+    }
+    fn waits_for_person(&self) -> bool {
+        true
     }
     fn call<'a>(&'a self, args: &'a Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {

@@ -593,7 +593,12 @@ async fn an_unavailable_sandbox_is_said_plainly_and_commands_ask() {
         let asked = Arc::new(Asked::default());
         let p = policy(&k, d.path(), Rules::default(), asked.clone());
         assert!(matches!(p.decide(&bash("make")).await, Decision::Deny(_)));
-        assert!(asked.requests.lock().unwrap()[0].why.contains("couldn't start"));
+        // Which part of it is missing differs from one machine to the next.
+        assert!(
+            asked.requests.lock().unwrap()[0]
+                .why
+                .contains("doesn't fully work here")
+        );
     }
 }
 

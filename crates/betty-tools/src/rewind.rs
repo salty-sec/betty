@@ -12,12 +12,7 @@
 //!
 //! The record of changes is kept beside the session's log (`<session>.changes`, one JSON object per line).
 
-use crate::{
-    args,
-    files::{open_regular, write_regular},
-    paths,
-    readonly::only_looks,
-};
+use crate::{args, files::open_regular, paths, place, readonly::only_looks};
 use betty_core::{
     BoxFuture, Event, HookVerdict, Hooks, LeftAlone, PutBack, Sink, Tool, ToolCall, ToolCtx, ToolKind, ToolOutput,
     ToolSpec,
@@ -734,41 +729,35 @@ impl Rewind {
         Some(plan)
     }
 
+    /// Make what is at `path` what was kept, at that path and through no link (see [`place`]).
     fn put(&self, path: &Path, what: Option<&Kept>) -> std::io::Result<()> {
-        let there = std::fs::symlink_metadata(path).ok();
-        let link = there.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        // A link that is there goes, and what it leads to stays.
+        #[cfg(unix)]
+        match place::remove_link(path) {
+            // The folder it was in is gone too.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
         match what {
-            None if there.is_some() => std::fs::remove_file(path),
-            None => Ok(()),
+            None => match place::remove(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
             Some(Kept::File { hash, mode }) => {
                 let bytes = self
                     .kept(hash)
                     .ok_or_else(|| std::io::Error::other("its copy is no longer there"))?;
-                if link {
-                    std::fs::remove_file(path)?;
-                }
-                if let Some(folder) = path.parent() {
-                    std::fs::create_dir_all(folder)?;
-                }
-                write_regular(path, &bytes)?;
+                place::write(path, &bytes)?;
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))?;
-                }
+                place::permit(path, *mode)?;
                 #[cfg(not(unix))]
                 let _ = mode;
                 Ok(())
             }
             #[cfg(unix)]
             Some(Kept::Link(to)) => {
-                if there.is_some() {
-                    std::fs::remove_file(path)?;
-                }
-                if let Some(folder) = path.parent() {
-                    std::fs::create_dir_all(folder)?;
-                }
-                std::os::unix::fs::symlink(to, path)
+                place::remove(path)?;
+                place::link(Path::new(to), path)
             }
             Some(_) => Err(std::io::Error::other("it isn't a file")),
         }
@@ -940,6 +929,8 @@ impl Followed {
         let subject = self.tool.subject(call);
         let name = self.tool.spec().name;
         match self.tool.kind() {
+            // The file the change was approved for, wherever its path leads by now.
+            ToolKind::Edit if ctx.target.is_some() => Some((Scope::File(ctx.target.clone()?), Did::default())),
             ToolKind::Edit => {
                 let path = subject.or_else(|| args::opt_text(call, "path").map(str::to_string))?;
                 let path = paths::real(&paths::resolve(&ctx.cwd, &path));
@@ -989,6 +980,18 @@ impl Tool for Followed {
     }
     fn subject(&self, args: &Value) -> Option<String> {
         self.tool.subject(args)
+    }
+    fn target(&self, args: &Value, cwd: &Path) -> Option<PathBuf> {
+        self.tool.target(args, cwd)
+    }
+    fn other_names(&self) -> &'static [(&'static str, &'static str)] {
+        self.tool.other_names()
+    }
+    fn waits_for_person(&self) -> bool {
+        self.tool.waits_for_person()
+    }
+    fn may_repeat(&self) -> bool {
+        self.tool.may_repeat()
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         match self.scope(args, ctx) {
