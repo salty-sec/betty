@@ -25,6 +25,7 @@ use crate::{
     pictures,
     profile::{Profile, merge},
     sse::SseEvent,
+    told,
 };
 use betty_core::{Message, ModelError, Request};
 use serde_json::{Map, Value, json};
@@ -158,11 +159,14 @@ pub fn messages(req: &Request<'_>, vision: bool) -> Vec<Value> {
         match m {
             Message::User { .. } => {
                 let images = m.images();
-                if images.is_empty() {
+                let marked = m.came_while_working().then(|| told::marked(m, vision));
+                if let Some(words) = marked.as_ref().filter(|_| images.is_empty() || !vision) {
+                    push("user", vec![json!({"type": "text", "text": words})]);
+                } else if images.is_empty() {
                     push("user", vec![json!({"type": "text", "text": m.user_text()})]);
                 } else if vision {
                     let mut blocks = Vec::new();
-                    let text = m.user_text();
+                    let text = marked.unwrap_or_else(|| m.user_text());
                     if !text.is_empty() {
                         blocks.push(json!({"type": "text", "text": text}));
                     }
@@ -210,6 +214,7 @@ pub fn messages(req: &Request<'_>, vision: bool) -> Vec<Value> {
                 images,
                 ..
             } => {
+                let output = &*told::unmarked(output);
                 let content = if images.is_empty() {
                     json!(output)
                 } else if vision {

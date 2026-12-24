@@ -23,7 +23,9 @@ milestone.
 `model` is a name for people; it is never shown to the model. `opening_tokens` is a rough count (about four
 characters a token) of what the model reads before anything is said: the system prompt and the tool descriptions.
 When the profile gives them, `context` is the server's context window in tokens (so an app can show how full it is),
-`efforts` lists the model's effort levels in the order to show them, and `effort` is the one in use.
+`efforts` lists the model's effort levels in the order to show them, and `effort` is the one in use. `takes_messages`
+is true when the session takes a `message` while the model works (see below); a Betty from before there were such
+messages leaves it out, and an app should then keep what it has to say until the turn ends.
 
 A session that works in a worktree of its own (`betty ask --worktree`, see `git.md`) says so in `worktree`: its `name`,
 its `branch`, the person's folder it was made from (`of`), and the branch that folder was on (`from`, when it was on
@@ -57,6 +59,10 @@ it. The app shows a card and answers with an `approval` message (below).
 `summary` says what will happen, in a line. `detail`, when there is one, is something to look at first: the lines an
 edit removes (`-`) and adds (`+`), or the start of a file being written. `why` says why Betty is asking rather than
 going ahead. `session` says what answering "allow for the session" would allow.
+
+**`message_read`**: the model has been given a `message` the app sent: its `id`, when it had one, the `text`, and
+`while_working`, which is true when it came in between two steps of the turn that is running. When it is false, the
+message is (part of) what starts the next turn, and `turn_start` follows.
 
 **`approval_given`**: the answer: `id`, `allowed`, and `reason` when one was given. When the person stops the turn
 while the approval waits, it comes with `allowed` false and `reason` `stopped`, so every `approval_needed` is closed.
@@ -182,6 +188,19 @@ model is told so.
 **`plan`**: the answer to a `plan_ready`: `{"type":"plan","id":"plan_1","answer":"accept_edits"}`. `answer` is `go`
 (leave plan mode and ask before changes, as in the default mode), `accept_edits` (leave plan mode and let changes to
 files in the project go ahead), or `keep_planning`, with `feedback` saying what to change.
+
+**`message`**: something to tell the model as soon as it can hear it, without stopping what it is doing.
+
+```json
+{"type":"message","id":"8","text":"Stop checking and hand over what you have.","files":["sketch.png"]}
+```
+
+While a turn runs, the model reads the message with its next step, once the reply it is writing and the tools it called
+have finished. Nothing is cut short, and the server doesn't read anything again. When no turn is running, or the one
+that was running ends first, the message starts a turn, as a `request` would; several that wait start one turn
+together. After a turn that ended with an error they wait for the next thing the app sends, and go to the model with it.
+Pictures can come along, as with a request. `id` is the app's own name for the message and may be left out: each message
+is answered with a `message_read` once the model has been given it. Send one only when `ready` had `takes_messages`.
 
 **`cancel`**: stop the turn that is running, at once: `{"type":"cancel"}`. Every tool call the model made still gets
 a result, so the conversation stays valid and the next request works.

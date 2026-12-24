@@ -40,6 +40,7 @@ pub mod server;
 mod setup;
 pub mod sse;
 pub mod text_calls;
+pub mod told;
 
 mod collect;
 mod progress;

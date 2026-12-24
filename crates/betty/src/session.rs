@@ -9,8 +9,8 @@ use crate::{
     show,
 };
 use betty_core::{
-    Agent, Cancel, EndReason, Event, HookList, Hooks, Image, Limits, NoOneToAsk, Part, Questioner, Rewound,
-    ServerState, SessionLog, Sink, Tool, ToolCall, ToolCtx,
+    Agent, Cancel, EndReason, Event, HookList, Hooks, Image, Limits, Mail, NoOneToAsk, Part, Questioner, Rewound,
+    ServerState, SessionLog, Sink, Told, Tool, ToolCall, ToolCtx,
     prompt::{PromptSources, assemble},
     session::load,
     time::utc_now,
@@ -440,6 +440,13 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             compact_at: share(s.context.compact_at, 0.8),
             ..Limits::default()
         });
+    if args.jsonl {
+        agent = agent.with_mail(Arc::new(FromApp {
+            input: input.clone(),
+            cwd: cwd.clone(),
+            sink: sink.clone(),
+        }));
+    }
     let toolbox = match kit {
         Some((k, policy)) => {
             agent = agent.with_approver(Arc::new(policy));
@@ -750,6 +757,31 @@ fn in_a_worktree(w: &Worktree) -> String {
     )
 }
 
+/// What an app sends for the model while it works (`{"type": "message", ...}`), for the turn that is running.
+struct FromApp {
+    input: Arc<Input>,
+    cwd: PathBuf,
+    sink: Arc<dyn Sink>,
+}
+
+impl Mail for FromApp {
+    fn take(&self) -> Vec<Told> {
+        let messages = self.input.messages().into_iter();
+        messages
+            .map(|v| {
+                let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                let mut content = request_parts(text, &self.cwd, &self.sink);
+                content.extend(json_images(&v, &self.cwd, &self.sink).into_iter().map(Part::Image));
+                Told {
+                    id: v.get("id").and_then(Value::as_str).map(String::from),
+                    content,
+                }
+            })
+            .filter(|t| t.content.len() > 1 || t.content != [Part::text("")])
+            .collect()
+    }
+}
+
 fn fresh_cancel(input: &Input) -> Cancel {
     let cancel = Cancel::new();
     if let Ok(mut c) = input.current.lock() {
@@ -782,6 +814,24 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
         let mut may_be_command = true;
         let (text, images) = match incoming {
             Incoming::Text(t) => (t, Vec::new()),
+            // Sent for the model while it worked, but the turn ended before they could be read: they start the next.
+            Incoming::Messages(messages) => {
+                may_be_command = false;
+                let (cwd, mut texts, mut images) = (session.agent.cwd().to_path_buf(), Vec::new(), Vec::new());
+                for v in &messages {
+                    let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    session.sink.emit(Event::MessageRead {
+                        id: v.get("id").and_then(Value::as_str).map(String::from),
+                        text: text.clone(),
+                        while_working: false,
+                    });
+                    images.extend(json_images(v, &cwd, &session.sink));
+                    if !text.is_empty() {
+                        texts.push(text);
+                    }
+                }
+                (texts.join("\n\n"), images)
+            }
             Incoming::Json(v) => {
                 let kind = v.get("type").and_then(Value::as_str).unwrap_or("request");
                 let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -819,6 +869,9 @@ async fn conversation(session: &mut Session, input: &Input, prompt: bool) -> Exi
         let cancel = fresh_cancel(input);
         let ended = session.agent.turn_with(parts, &cancel).await;
         let finished = matches!(ended, Ok(EndReason::Done));
+        if matches!(ended, Ok(EndReason::Error) | Err(_)) {
+            input.leave_messages();
+        }
         last = exit_code(ended);
         if session.goal.is_some() && finished {
             let goal_code = work_towards_goal(session, input).await;

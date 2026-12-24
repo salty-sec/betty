@@ -61,7 +61,8 @@ impl Sink for Terminal {
                     tools.len()
                 );
             }
-            Event::TurnStart { .. } => {}
+            // Only an app sends messages while the model works, and an app reads the events themselves.
+            Event::TurnStart { .. } | Event::MessageRead { .. } => {}
             Event::Text { delta } => {
                 self.end_thinking();
                 print!("{delta}");

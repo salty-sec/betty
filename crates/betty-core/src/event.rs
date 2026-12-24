@@ -78,9 +78,21 @@ pub enum Event {
         /// The worktree of its own that the session works in, when it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<Worktree>,
+        /// A `message` sent while the model works reaches it between steps.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        takes_messages: bool,
     },
     /// A turn began with the user's words.
     TurnStart { turn: u32, text: String },
+    /// The model has been given a message an app sent: between two steps of the turn that is running
+    /// (`while_working`), or as the start of the turn that comes next.
+    MessageRead {
+        /// The app's own name for the message, when it gave one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        text: String,
+        while_working: bool,
+    },
     /// Visible text from the model, as it streams.
     Text { delta: String },
     /// The model's thinking, as it streams (when the server shows it).

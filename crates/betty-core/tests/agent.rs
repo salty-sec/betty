@@ -52,6 +52,7 @@ fn kinds(events: &[Event]) -> Vec<&'static str> {
         .map(|e| match e {
             Event::Ready { .. } => "ready",
             Event::TurnStart { .. } => "turn_start",
+            Event::MessageRead { .. } => "message_read",
             Event::Text { .. } => "text",
             Event::Thinking { .. } => "thinking",
             Event::ToolProgress { .. } => "tool_progress",
