@@ -26,7 +26,7 @@ Each line is one record with a `t` field (seconds since the log was opened) and 
 - **`rewind`** (format 2): the conversation was cut back to its first `keep` messages, when the person went back to an
   earlier request (`/rewind`, `/undo`).
 - **`reset`** (format 2): the conversation was replaced by exactly the `messages` given, with `why` it happened:
-  `compacted` (replaced by a summary), `trimmed` (old tool output shortened to make room, so a carried-on session sees
+  `compacted` (replaced by a summary), `redone` (a rewind was taken back, so what it cut off is there again), `trimmed` (old tool output shortened to make room, so a carried-on session sees
   the same shortened output) or `repaired` (see below).
 
 A user message can carry an `origin` field when the person didn't write it: `hook` for a message a hook sent the
@@ -55,5 +55,5 @@ without a result is given one that says `[the session ended before this finished
 left out, a `notice` says how many calls were affected, and a `reset` with `why` `repaired` is written to the log, so
 the log and the conversation stay the same length and a later rewind cuts in the right place.
 
-The record of how files were before the tools changed them, which lets `/rewind` put files back, is kept in memory
-for the session and isn't in the log yet, so a rewind after resuming puts back only the files changed since.
+What each request changed in the files, which lets `/rewind` put them back, is written beside the log, in
+`SESSION.changes`, and the copies of the files are in `~/.local/share/betty/rewind` (`rewind.md`).

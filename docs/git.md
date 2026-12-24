@@ -124,4 +124,4 @@ Looking never runs a program that the repository names, and leaves the repositor
 
 - Betty doesn't open pull requests. The model can push a branch when you say yes, and you open the request.
 - It doesn't work with submodules, and a worktree doesn't have their files.
-- `/rewind` doesn't take commits back. `git revert` and `git reset` do, and the model can run them when you agree.
+- `/rewind` puts files back, but doesn't take commits back. `git revert` and `git reset` do, and the model can run them when you agree.

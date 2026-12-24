@@ -153,8 +153,42 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         summary: String,
     },
-    /// The conversation was cut back to just before one of the person's requests. `request` counts from 1.
-    Rewound { request: usize, messages_removed: usize },
+    /// The conversation was cut back to just before one of the person's requests. `request` counts from 1, among the
+    /// requests that the conversation still held; `requests_removed` says how many went, counted from the end.
+    Rewound {
+        request: usize,
+        messages_removed: usize,
+        #[serde(default)]
+        requests_removed: usize,
+    },
+    /// What going back to before a request would do, sent when somebody asks to see it first (by the front end that
+    /// has the record of changes, as are the next two).
+    RewindPlan {
+        request: usize,
+        /// How many requests would go, counted from the end.
+        requests_removed: usize,
+        /// The request itself, which would come back for editing.
+        text: String,
+        files: Vec<PutBack>,
+        left: Vec<LeftAlone>,
+        /// What can't be undone, in sentences.
+        cannot: Vec<String>,
+        /// Why it can't be done at all; then the rest is empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        error: String,
+    },
+    /// The files were put back, after `rewound`.
+    FilesPutBack {
+        files: Vec<PutBack>,
+        left: Vec<LeftAlone>,
+        cannot: Vec<String>,
+    },
+    /// The last rewind was taken back: the requests are in the conversation again, and the files as they were.
+    Redone {
+        requests: usize,
+        files: Vec<PutBack>,
+        left: Vec<LeftAlone>,
+    },
     /// The effort level changed (empty means none).
     EffortChanged { level: String },
     /// The permission mode changed: `default`, `accept_edits`, `plan` or `full_access`.
@@ -183,6 +217,22 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         multiple: bool,
     },
+}
+
+/// A file that a rewind puts back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PutBack {
+    /// From the project's folder, or in full when it is outside.
+    pub path: String,
+    /// `put_back` to what it held, `removed` (it was new), or `brought_back` (it had been deleted).
+    pub how: String,
+}
+
+/// A file that a rewind leaves as it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LeftAlone {
+    pub path: String,
+    pub why: String,
 }
 
 fn is_zero(n: &usize) -> bool {

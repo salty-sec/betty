@@ -64,7 +64,7 @@ there. The file is then opened without following a link at the end of the path, 
 check (a command running in the background can make one) is refused rather than written through. Devices, pipes and
 sockets are refused too.
 
-`write` and `edit` share two guards and a record:
+`write` and `edit` share two guards, and can be undone:
 
 - **Read before you change.** An existing file can only be changed after it has been read in this session. A model
   that changes a file it hasn't seen tends to write over what was there.
@@ -72,9 +72,8 @@ sockets are refused too.
   their editor, or a command rewrote it), the change is refused and the model is asked to read it again, rather than
   writing over someone else's work. A change is noticed by the file's length, its inode, the time it last changed and a
   hash of its content, so it is caught even where the file system keeps times only to the second.
-- **Undo.** Before a tool first changes a file in a turn, the file's old content is kept in memory. Going back to an
-  earlier request with `/rewind` or `/undo` puts the files back as they were. Changes made by commands (`git` included) can't be
-  put back this way, because Betty can't see inside a command; the rewind says so.
+- **Undo.** Going back to an earlier request with `/rewind` or `/undo` puts the files back as they were, whether these
+  tools changed them or a command did. `rewind.md` says how, and what can't be undone.
 
 ## Searching
 

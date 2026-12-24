@@ -1,14 +1,12 @@
-//! Reading, writing and editing files, with the two guards that make edits safe, and the record that makes them
-//! undoable.
+//! Reading, writing and editing files, with the two guards that make edits safe.
 //!
 //! - **Read before you change.** An existing file can only be edited or overwritten after it has been read in this
 //!   session, so the model never changes a file it hasn't seen.
 //! - **Nothing changed behind your back.** If a file changed on disk after the model read it (the person saved it in
 //!   their editor, a command rewrote it), the edit is refused and the model is asked to read it again, rather than
 //!   writing over someone else's change.
-//! - **Undo.** Before a tool first changes a file in a turn, its old content is kept ([`Checkpoints`]), so going back
-//!   to an earlier request can put the files back as they were. Changes made by commands aren't recorded: Betty
-//!   can't see inside a command.
+//!
+//! What a request changed, so that it can be put back, is noted by [`crate::rewind`], for commands as well.
 
 use crate::{args, paths};
 use base64::Engine;
@@ -122,97 +120,10 @@ impl FileState {
     }
 }
 
-/// One file's content before a tool first changed it in a turn.
-#[derive(Clone, Debug)]
-struct Change {
-    turn: u32,
-    path: PathBuf,
-    /// None: the file didn't exist.
-    before: Option<Vec<u8>>,
-}
-
-/// The old content of every file the tools changed, by turn, so a rewind can put the files back.
-#[derive(Default, Debug)]
-pub struct Checkpoints {
-    changes: Mutex<Vec<Change>>,
-}
-
-/// What putting one file back did.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Restored {
-    pub path: PathBuf,
-    /// The file was put back to its old content, or removed because it didn't exist before.
-    pub removed: bool,
-    pub error: Option<String>,
-}
-
-impl Checkpoints {
-    /// Keep the file's current content, if this is the first change to it in `turn`.
-    pub fn before_change(&self, turn: u32, path: &Path) {
-        let Ok(mut changes) = self.changes.lock() else {
-            return;
-        };
-        if changes.iter().any(|c| c.turn == turn && c.path == path) {
-            return;
-        }
-        let before = read_capped(path, u64::MAX).ok();
-        changes.push(Change {
-            turn,
-            path: path.to_path_buf(),
-            before,
-        });
-    }
-
-    /// The files changed from `turn` on, oldest change first.
-    pub fn changed_since(&self, turn: u32) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = Vec::new();
-        if let Ok(changes) = self.changes.lock() {
-            for c in changes.iter().filter(|c| c.turn >= turn) {
-                if !out.contains(&c.path) {
-                    out.push(c.path.clone());
-                }
-            }
-        }
-        out
-    }
-
-    /// Put back every file changed from `turn` on, as it was before that turn, and forget those changes.
-    pub fn restore_since(&self, turn: u32) -> Vec<Restored> {
-        let Ok(mut changes) = self.changes.lock() else {
-            return Vec::new();
-        };
-        let mut done: Vec<Restored> = Vec::new();
-        // The earliest change from that turn on holds the content as it was before the turn.
-        let mut first: Vec<Change> = Vec::new();
-        for c in changes.iter().filter(|c| c.turn >= turn) {
-            if !first.iter().any(|f| f.path == c.path) {
-                first.push(c.clone());
-            }
-        }
-        for c in first {
-            let result = match &c.before {
-                Some(bytes) => write_regular(&c.path, bytes),
-                None => match std::fs::remove_file(&c.path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    other => other,
-                },
-            };
-            done.push(Restored {
-                removed: c.before.is_none(),
-                error: result.err().map(|e| e.to_string()),
-                path: c.path,
-            });
-        }
-        changes.retain(|c| c.turn < turn);
-        done
-    }
-}
-
 /// What the file tools share.
 #[derive(Default, Debug)]
 pub struct Files {
     pub state: FileState,
-    pub checkpoints: Checkpoints,
 }
 
 fn path_schema() -> Value {
@@ -392,8 +303,8 @@ impl Tool for Write {
         args::opt_text(args, "path").map(str::to_string)
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        let (files, args, cwd, turn) = (self.0.clone(), args.clone(), ctx.cwd.clone(), ctx.turn);
-        Box::pin(blocking(move || write(&files, &args, &cwd, turn)))
+        let (files, args, cwd) = (self.0.clone(), args.clone(), ctx.cwd.clone());
+        Box::pin(blocking(move || write(&files, &args, &cwd)))
     }
 }
 
@@ -412,7 +323,7 @@ fn change_target(cwd: &Path, shown: &str) -> Result<PathBuf, ToolOutput> {
     }
 }
 
-fn write(files: &Files, args: &Value, cwd: &Path, turn: u32) -> Result<ToolOutput, ToolOutput> {
+fn write(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
     let shown = args::path(args, "path")?;
     let content = args::text(args, "content")?;
     let path = change_target(cwd, shown)?;
@@ -424,7 +335,6 @@ fn write(files: &Files, args: &Value, cwd: &Path, turn: u32) -> Result<ToolOutpu
         std::fs::create_dir_all(parent)
             .map_err(|e| ToolOutput::err(format!("Couldn't make the folder for {shown}: {e}")))?;
     }
-    files.checkpoints.before_change(turn, &path);
     write_regular(&path, content.as_bytes()).map_err(|e| ToolOutput::err(format!("Couldn't write {shown}: {e}")))?;
     files.state.saw(&path, content.as_bytes());
     let lines = content.lines().count();
@@ -467,12 +377,12 @@ impl Tool for Edit {
         args::opt_text(args, "path").map(str::to_string)
     }
     fn call<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        let (files, args, cwd, turn) = (self.0.clone(), args.clone(), ctx.cwd.clone(), ctx.turn);
-        Box::pin(blocking(move || edit(&files, &args, &cwd, turn)))
+        let (files, args, cwd) = (self.0.clone(), args.clone(), ctx.cwd.clone());
+        Box::pin(blocking(move || edit(&files, &args, &cwd)))
     }
 }
 
-fn edit(files: &Files, args: &Value, cwd: &Path, turn: u32) -> Result<ToolOutput, ToolOutput> {
+fn edit(files: &Files, args: &Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
     let shown = args::path(args, "path")?;
     let old = args::text(args, "old_text")?;
     let new = args::text(args, "new_text")?;
@@ -553,7 +463,6 @@ fn edit(files: &Files, args: &Value, cwd: &Path, turn: u32) -> Result<ToolOutput
         }
     }
     changed.push_str(&text[kept..]);
-    files.checkpoints.before_change(turn, &path);
     write_regular(&path, changed.as_bytes()).map_err(|e| ToolOutput::err(format!("Couldn't write {shown}: {e}")))?;
     files.state.saw(&path, changed.as_bytes());
     let start_line = text[..found[0].0].matches('\n').count() + 1;
@@ -742,7 +651,7 @@ fn not_regular(shown: &str) -> String {
 /// `/dev/zero` never ends. On Linux the file is opened without waiting (which changes nothing for a regular file),
 /// and what was opened is checked before anything is read from it, so a file swapped for a pipe after it was looked
 /// at is caught too.
-fn open_regular(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(target_os = "linux")]
@@ -792,7 +701,7 @@ fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
 /// could reach a file nobody approved, so it is refused instead: on Linux the kernel refuses it as the file is
 /// opened (O_NOFOLLOW), elsewhere it is looked for just before. A pipe or a device is refused too, after opening it
 /// without waiting, and the file is only emptied once it is known to be a regular file.
-fn write_regular(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_regular(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

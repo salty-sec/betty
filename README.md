@@ -99,8 +99,10 @@ there yet, [your result is one of the most useful things you can send](CONTRIBUT
 - **Plan first.** In plan mode it only looks, then shows you a plan to accept.
 - **Keep going.** `/goal` works on, turn after turn, until the goal is judged met. It stops when the work goes in
   circles.
-- **Remember.** Sessions are saved, and can be resumed or rewound with the files put back. Lasting notes about you and
-  your project are plain Markdown files that you can read and edit.
+- **Remember.** Sessions are saved, and can be resumed. Lasting notes about you and your project are plain Markdown
+  files that you can read and edit.
+- **Undo.** Go back to before any request, and the files go back too, also what commands changed. What you changed
+  yourself is left alone.
 - **See its own web pages.** It opens the project's pages in a Firefox or Chromium of its own, takes pictures, reads
   the errors, clicks and types.
 - **Search the web**, through a SearXNG that you run.
@@ -150,7 +152,7 @@ in an engine doesn't end your session.
 | `/mode [name]` | Show how much Betty may do without asking, or change it: `default`, `accept_edits`, `plan`, `full_access`. |
 | `/plan` | Look and plan first. |
 | `/goal [text\|off]` | Work until the goal is met, judged after each turn (at most 10 turns). |
-| `/undo`, `/rewind [n]` | Go back to before your last request, or before request `n`, and put back the files that Betty's tools changed. |
+| `/undo`, `/rewind [n]` | Go back to before your last request, or before request `n`, and put the files back, also what commands changed. `/redo` takes that back. |
 | `/compact [focus]` | Replace the conversation so far with a summary, to make room. |
 | `/effort [level]` | How hard the model should think, for models with levels. |
 | `/server [start\|stop\|status]` | Look after the model server. |
@@ -168,6 +170,7 @@ session. `betty ask --resume last` carries on where you left off.
 | Set rules, folders and defaults | [settings.md](docs/settings.md) |
 | Know what is protected | [permissions-and-sandbox.md](docs/permissions-and-sandbox.md) |
 | Work with git, and in worktrees | [git.md](docs/git.md) |
+| Undo what the model did | [rewind.md](docs/rewind.md) |
 | See every tool | [tools.md](docs/tools.md), [checks.md](docs/checks.md), [pages.md](docs/pages.md), [web.md](docs/web.md), [vms.md](docs/vms.md), [python-and-serial.md](docs/python-and-serial.md), [memory.md](docs/memory.md) |
 | Add skills, hooks and MCP servers | [skills-and-hooks.md](docs/skills-and-hooks.md), [mcp.md](docs/mcp.md) |
 | Build an app on Betty | [protocol.md](docs/protocol.md): one JSON object per line, both ways |

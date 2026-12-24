@@ -238,7 +238,7 @@ The repository is a Cargo workspace: one repository holding several Rust package
 - `scripts/` holds the conformance run against llama.cpp's server and the tool that makes its test model.
 - `docs/` holds the design: `SPEC.md` (the agreed plan), `architecture.md` (how the code fits together), `engines.md`
   (setting up each engine), `tools.md` (Betty's tools), `permissions-and-sandbox.md`, `git.md`, `settings.md`,
-  `skills-and-hooks.md`, `mcp.md`, `models.md` (profiles, the checks and server care), `compatibility.md` (engines
+  `rewind.md`, `skills-and-hooks.md`, `mcp.md`, `models.md` (profiles, the checks and server care), `compatibility.md` (engines
   tried), `checks.md`, `memory.md`, `python-and-serial.md`, `web.md`, `pages.md`, `vms.md`, `protocol.md` (what an app
   reads and sends), `session-log.md`, `scripts.md`, and `decisions/` (why the big choices were made).
 

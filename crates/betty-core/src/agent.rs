@@ -214,6 +214,11 @@ pub struct Rewound {
     pub turn: u32,
     /// How many messages were removed.
     pub messages_removed: usize,
+    /// What was removed, for [`Agent::redo`].
+    removed: Vec<Message>,
+    requests: Vec<(usize, u32)>,
+    /// Where it was cut.
+    at: usize,
 }
 
 impl Agent {
@@ -450,9 +455,9 @@ impl Agent {
             Message::User { content, .. } => content.clone(),
             _ => Vec::new(),
         };
-        let removed = self.history.len() - index;
-        self.history.truncate(index);
-        self.requests.truncate(n - 1);
+        let gone = self.history.split_off(index);
+        let removed = gone.len();
+        let requests = self.requests.split_off(n - 1);
         if let Some(log) = &mut self.log {
             log.rewind(index);
         }
@@ -464,12 +469,41 @@ impl Agent {
         self.sink.emit(Event::Rewound {
             request: n,
             messages_removed: removed,
+            requests_removed: requests.len(),
         });
         Ok(Rewound {
             request,
             turn,
             messages_removed: removed,
+            removed: gone,
+            requests,
+            at: index,
         })
+    }
+
+    /// Take a rewind back: what it removed is in the conversation again. Only right after it, before anything else
+    /// was said; otherwise nothing happens and the answer is false.
+    pub fn redo(&mut self, back: Rewound) -> bool {
+        if self.history.len() != back.at || back.removed.is_empty() {
+            return false;
+        }
+        self.history.extend(back.removed);
+        self.requests.extend(back.requests);
+        self.turn_start = self.requests.last().map_or(self.history.len(), |(i, _)| *i);
+        self.recount = true;
+        self.trimmed_to = None;
+        if let Some(log) = &mut self.log {
+            log.reset("redone", &self.history);
+        }
+        true
+    }
+
+    /// The person's requests in the conversation, oldest first: the turn each started, and its text.
+    pub fn request_turns(&self) -> Vec<(u32, String)> {
+        self.requests
+            .iter()
+            .map(|(i, turn)| (*turn, self.history[*i].user_text()))
+            .collect()
     }
 
     /// The effort levels the model offers, and the one in use.
