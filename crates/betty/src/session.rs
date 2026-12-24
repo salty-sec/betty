@@ -16,7 +16,7 @@ use betty_core::{
     time::utc_now,
 };
 use betty_mcp::{McpClient, ServerConfig, connect_all};
-use betty_models::Client;
+use betty_models::{Client, told};
 use betty_tools::{
     GitOption, Toolbox, ToolboxOptions,
     git::Git,
@@ -232,6 +232,10 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         cwd: cwd.clone(),
         date,
     });
+    if args.jsonl {
+        system.push_str("\n\n");
+        system.push_str(&told::explained());
+    }
     for lines in args.append_prompt.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
         system.push_str("\n\n");
         system.push_str(lines);

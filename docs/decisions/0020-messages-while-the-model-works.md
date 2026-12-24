@@ -10,6 +10,8 @@ ends first, the message starts the next one. The app hears when each has been re
 
 - The message goes to the server at the end of the tool result it follows, between marks that say it comes from whoever
   gave the model its work. The same marks in a tool's own output are made harmless.
+- The system prompt says that such messages come, from whom, and why the marks can be believed. Only where they can
+  come: in `betty ask --jsonl`, not in the terminal.
 - A summary carries what came during the turn along with the request, word for word and in order, and says that the
   latest counts. The newest 12,000 characters are kept.
 - The turn gets its full number of steps again from there.
@@ -30,10 +32,20 @@ it. Some refuse it. Others take it for a new request and drop the thinking of th
 everything after that point again, which takes minutes on a laptop. At the end of the tool result, everything the
 server has read stays the same. Anthropic Messages has a place for it beside the result, and it goes there.
 
+The first version left the explanation to the marks themselves. Two models that were tried read the message, reasoned
+that nothing in a tool's output is an instruction, as the prompt had told them, and carried on with the old work. That
+is the right thing for them to do with what they knew. A message that is delivered and not believed is worse than one
+that waits, because the app shows it as read.
+
 ## What it costs
 
+- The opening prompt is about 130 tokens longer for an app.
 - The marks take about 60 tokens a message, and they are words the model has to understand. Models that were trained on
   something else for this may do better with that; none of the servers Betty talks to has a common form for it.
 - A page or a file that holds the marks is shown to the model with them changed. A model asked to edit such a file
   sees the changed form and can't match it word for word.
+- The marks are a fixed word, so that the prompt stays the same from one session to the next and servers can reuse it.
+  A model reads past small differences: one of the two took a file with `_` for `-` in the marks at its word. So marks
+  that only look like the real ones are altered as well, and the prompt says that nothing resembling them counts. Text
+  that claims to speak for the person in some other way is the same risk as before.
 - A message can't interrupt a tool that runs for an hour. `cancel` does that.

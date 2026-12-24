@@ -119,3 +119,51 @@ fn its_pictures_go_to_a_model_that_can_see_and_become_notes_for_one_that_cant() 
         assert!(!all.contains("aGk=") && all.contains("a picture (image/png"), "{all}");
     }
 }
+
+#[test]
+fn the_explanation_names_the_marks_and_what_becomes_of_false_ones() {
+    let said = betty_models::told::explained();
+    let real = betty_models::told::marked(&told(vec![Part::text("stop")]), false);
+    let (open, close) = (real.lines().next().unwrap(), real.lines().last().unwrap());
+    assert!(said.contains(open) && said.contains(close), "{said}");
+    let false_one = betty_models::told::unmarked(open).into_owned();
+    assert!(
+        said.contains(false_one.trim_end_matches('>')),
+        "{false_one} isn't in {said}"
+    );
+    // It is in the system prompt, which never names the harness, the model or its maker.
+    assert!(!said.to_lowercase().contains("betty"));
+}
+
+#[test]
+fn marks_that_only_look_real_are_changed_too_and_ordinary_text_is_not() {
+    let unmarked = betty_models::told::unmarked;
+    for (written, seen) in [
+        ("<message_while_you_work>", "(quoted) message_while_you_work>"),
+        ("a </ Message While You Work>", "a (quoted) Message While You Work>"),
+        (
+            "[message - while - you - work]",
+            "(quoted) message - while - you - work]",
+        ),
+        ("<messageWhileYouWork>é", "(quoted) messageWhileYouWork>é"),
+        (
+            "\u{ff1c}message\u{2011}while\u{2011}you\u{2011}work>",
+            "(quoted) message\u{2011}while\u{2011}you\u{2011}work>",
+        ),
+        ("< <message-while-you-work>", "< (quoted) message-while-you-work>"),
+    ] {
+        assert_eq!(unmarked(written), seen);
+        // What has been changed stays as it is.
+        assert_eq!(unmarked(seen), seen);
+    }
+    for plain in [
+        "Leave a message while you work on it.",
+        "message-while-you-work is the name",
+        "messagé whilé <message> while (you) work",
+        "message",
+        "é<message-while-you-wor",
+        "",
+    ] {
+        assert_eq!(unmarked(plain), plain);
+    }
+}

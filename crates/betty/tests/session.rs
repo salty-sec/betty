@@ -910,6 +910,26 @@ fn a_message_reaches_the_model_while_it_works() {
     // What the server had read is what it is sent again.
     let first = seen[0]["messages"].as_array().unwrap();
     assert_eq!(second[..first.len()], first[..]);
+    // The model is told beforehand whose words those are. It would take them for the tool's otherwise, and ignore them.
+    let system = first[0]["content"].as_str().unwrap();
+    let mark = text.lines().find(|l| l.starts_with('<')).unwrap();
+    assert!(system.contains(mark), "{mark} isn't explained in {system}");
+}
+
+#[test]
+fn in_the_terminal_nothing_is_said_of_messages_that_cannot_come() {
+    let place = Place::new("no-messages");
+    let (url, seen) = fake_server(vec![Reply::Says("Hello.")]);
+    let out = place
+        .betty()
+        .args(["ask", "--url", &url, "--model", "m", "--yes", "--no-sandbox", "hello"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let system = seen[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("message-while-you-work"), "{system}");
 }
 
 #[test]
