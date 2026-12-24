@@ -5,6 +5,8 @@
 //! - `betty mcp` serves Betty's own tools to another program over MCP; `betty mcp search`, `add`, `list` and the like
 //!   find MCP servers in a registry and look after the ones in the person's settings.
 //! - `betty sandbox` checks the sandbox and says what it allows, or runs a command inside it.
+//! - `betty worktree` looks after the worktrees that sessions work in, and `betty git` says how a folder's repository
+//!   stands (see docs/git.md).
 //! - `betty check` runs the conformance checks against a server and says which pass (see docs/models.md).
 //! - `betty profiles` lists the model profiles Betty can find.
 //! - `betty server start|stop|status` looks after a profile's model server.
@@ -15,6 +17,7 @@
 mod abilities;
 mod approve;
 mod front;
+mod git;
 mod mcp;
 mod models;
 mod session;
@@ -65,6 +68,10 @@ enum Command {
         /// Carry on a saved session: `last` (the newest one started in this folder), its id, or its log file.
         #[arg(long, value_name = "SESSION")]
         resume: Option<String>,
+        /// Work in a worktree of its own: a copy of the project on a new branch, apart from your folder. With a name
+        /// (--worktree=NAME), in the one called that, made if it isn't there. See docs/git.md.
+        #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
+        worktree: Option<Option<String>>,
         /// Keep session logs in this folder instead of ~/.local/share/betty/sessions.
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
@@ -95,6 +102,17 @@ enum Command {
         /// Run commands without the sandbox.
         #[arg(long)]
         no_sandbox: bool,
+    },
+    /// Look after the worktrees sessions work in (`betty ask --worktree`): list them, bring one's work into your own
+    /// folder, or delete one.
+    Worktree {
+        #[command(subcommand)]
+        command: git::WorktreeCommand,
+    },
+    /// Say how this folder's git repository stands, or commit what changed. Apps use it; you have git itself.
+    Git {
+        #[command(subcommand)]
+        command: git::GitCommand,
     },
     /// Check the sandbox and say what it allows; with a command after `--`, run it inside the sandbox.
     Sandbox {
@@ -215,6 +233,7 @@ async fn run(cli: Cli) -> ExitCode {
             no_sandbox,
             no_tools,
             resume,
+            worktree,
             log_dir,
             no_log,
             prompt_dir,
@@ -237,6 +256,7 @@ async fn run(cli: Cli) -> ExitCode {
                 no_sandbox,
                 yes,
                 resume,
+                worktree,
                 start_server,
             })
             .await
@@ -248,6 +268,8 @@ async fn run(cli: Cli) -> ExitCode {
             command: None,
             no_sandbox,
         } => session::serve_mcp(no_sandbox).await,
+        Command::Worktree { command } => git::worktree(command).await,
+        Command::Git { command } => git::git(command).await,
         Command::Sandbox { command } => session::sandbox(command).await,
         Command::Check {
             model,

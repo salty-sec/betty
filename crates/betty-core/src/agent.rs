@@ -11,7 +11,7 @@
 
 use crate::{
     cancel::Cancel,
-    event::{Discard, EndReason, Event, PROTOCOL_VERSION, Sink},
+    event::{Discard, EndReason, Event, PROTOCOL_VERSION, Sink, Worktree},
     hooks::{HookVerdict, Hooks, NoHooks},
     message::{IMAGE_CHARS, Message, Origin, Part, ToolCall, close_open_calls},
     model::{Delta, Model, ModelError, Request, Stop, ToolSpec},
@@ -157,6 +157,7 @@ pub struct Agent {
     limits: Limits,
     log: Option<SessionLog>,
     session: String,
+    worktree: Option<Worktree>,
     turns: u32,
     announced: bool,
     /// The prompt size the server reported for the last request.
@@ -233,6 +234,7 @@ impl Agent {
             limits: Limits::default(),
             log: None,
             session: String::new(),
+            worktree: None,
             turns: 0,
             announced: false,
             last_prompt_tokens: 0,
@@ -302,9 +304,15 @@ impl Agent {
         self
     }
 
+    /// The session works in a worktree of its own. Said in the `ready` event and in the log; give it before the log.
+    pub fn with_worktree(mut self, worktree: Option<Worktree>) -> Self {
+        self.worktree = worktree;
+        self
+    }
+
     /// Keep every message and model call in a session log. The log's id becomes the session's id.
     pub fn with_log(mut self, mut log: SessionLog) -> Self {
-        log.header(&self.ctx.cwd, self.model.name());
+        log.header(&self.ctx.cwd, self.model.name(), self.worktree.as_ref());
         if self.repaired_unlogged {
             // The conversation was carried on from this log and repaired; the log has to say so, or its message
             // count and the conversation's would differ and a later rewind would cut in the wrong place.
@@ -495,6 +503,7 @@ impl Agent {
             context: self.limits.context_tokens.filter(|c| *c > 0),
             efforts: self.model.efforts(),
             effort: self.model.effort().filter(|e| !e.is_empty()),
+            worktree: self.worktree.clone(),
         });
         if !self.duplicate_tools.is_empty() {
             self.sink.emit(Event::Notice {

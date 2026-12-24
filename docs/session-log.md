@@ -12,6 +12,8 @@ Each line is one record with a `t` field (seconds since the log was opened) and 
 
 - **`session`**, written first, and again each time the log is opened to carry a session on: the log `format`
   (currently 2), the session `id`, the working folder (`cwd`), the `model` name and when it `started`, as `YYYYMMDD-HHMMSS` in UTC.
+  A session in a worktree of its own also has `worktree`, as in the `ready` event (`protocol.md`); carrying it on opens
+  that worktree again.
 - **`message`**: one entry of the conversation, exactly as Betty keeps it (a user message, a model reply with its tool
   calls, or a tool result). Read in order, the messages are the whole conversation. A model reply can carry a
   `server_state` field: whatever the server asked to have sent back with that reply (Anthropic's signed thinking, or

@@ -169,8 +169,11 @@ fn describe(tool: &dyn Tool) -> Value {
         "inputSchema": spec.parameters,
         "annotations": {
             "readOnlyHint": !tool.changes_things(),
-            "destructiveHint": matches!(tool.kind(), ToolKind::Edit | ToolKind::Execute | ToolKind::Other),
-            "openWorldHint": matches!(tool.kind(), ToolKind::Network | ToolKind::Execute),
+            "destructiveHint": matches!(
+                tool.kind(),
+                ToolKind::Edit | ToolKind::Execute | ToolKind::Repository | ToolKind::Other
+            ),
+            "openWorldHint": matches!(tool.kind(), ToolKind::Network | ToolKind::Execute | ToolKind::Repository),
         }
     })
 }

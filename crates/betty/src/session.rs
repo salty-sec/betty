@@ -18,7 +18,8 @@ use betty_core::{
 use betty_mcp::{McpClient, ServerConfig, connect_all};
 use betty_models::Client;
 use betty_tools::{
-    Toolbox, ToolboxOptions,
+    GitOption, Toolbox, ToolboxOptions,
+    git::Git,
     hooks::CommandHooks,
     mcp_servers::Servers,
     permissions::{Mode, NoOneToApprove, Policy, Prompter},
@@ -27,6 +28,7 @@ use betty_tools::{
     skills::skill_folders,
     talk::PlanReviewer,
     toolbox,
+    worktrees::{self, Worktree},
 };
 use serde_json::Value;
 use std::io::Write as _;
@@ -59,6 +61,8 @@ pub struct AskArgs {
     pub no_sandbox: bool,
     pub yes: bool,
     pub resume: Option<String>,
+    /// Work in a worktree: the one with this name, or a new one.
+    pub worktree: Option<Option<String>>,
     /// Start the model's server if it isn't running, and leave it running.
     pub start_server: bool,
 }
@@ -130,6 +134,8 @@ struct Session {
     mcp_tools: Vec<String>,
     /// The goal being worked towards, set with `/goal` (see [`work_towards_goal`]).
     goal: Option<String>,
+    /// The worktree the session works in, when it has one of its own.
+    worktree: Option<Worktree>,
     /// Set when the person asked to quit (a second Ctrl-C, or SIGTERM or SIGHUP): the session ends cleanly.
     quit: Arc<Quit>,
 }
@@ -185,42 +191,13 @@ pub async fn ask(args: AskArgs) -> ExitCode {
     })));
     let context = client.profile().context;
     let max_reply = client.profile().max_reply;
-    let cwd = current_dir();
     let (date, stamp) = utc_now();
-    let mut system = assemble(&PromptSources {
-        folder: args.prompt_dir.clone(),
-        cwd: cwd.clone(),
-        date,
-    });
-    for lines in args.append_prompt.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
-        system.push_str("\n\n");
-        system.push_str(lines);
-    }
-    let mut loaded = settings::load(&cwd);
-    for file in &args.settings {
-        settings::add_given(&mut loaded, file);
-    }
-    let mut notices = loaded.notices.clone();
-    let s = &loaded.settings;
-    // The model server's key is Betty's, not the commands': keep it out of their environment.
-    betty_tools::sandbox::hide_variables(&[client.profile().api_key_env.clone()]);
-    if let Some(why) = client.profile().server_blocked() {
-        notices.push(why);
-    }
-    if let Some(keeper) = client.server()
-        && let Err(e) = keeper.start_if_auto().await
-    {
-        sink.emit(Event::Server {
-            state: ServerState::Failed,
-            message: format!("The model server couldn't be started: {e}"),
-        });
-    }
 
     // Where this session is saved: the log being carried on, or a new one named by the time. Worked out before the
-    // tools, because the notebook is kept beside it.
+    // tools, because the notebook is kept beside it, and before the folder, because the log may name a worktree.
     let log_dir = args.log_dir.clone().or_else(sessions_dir);
     let resume_path = match &args.resume {
-        Some(which) => match find_session(which, log_dir.as_deref(), &cwd) {
+        Some(which) => match find_session(which, log_dir.as_deref(), &current_dir()) {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("betty: {e}");
@@ -236,6 +213,49 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             .clone()
             .or_else(|| log_dir.as_ref().map(|d| d.join(format!("{stamp}.jsonl"))))
     };
+    let mut early = Vec::new();
+    let place = match place(&args.worktree, resume_path.as_deref(), &mut early).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("betty: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let cwd = current_dir();
+    let mut system = assemble(&PromptSources {
+        folder: args.prompt_dir.clone(),
+        cwd: cwd.clone(),
+        date,
+    });
+    for lines in args.append_prompt.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        system.push_str("\n\n");
+        system.push_str(lines);
+    }
+    if let Some(w) = &place.worktree {
+        system.push_str("\n\n");
+        system.push_str(&in_a_worktree(w));
+    }
+    // A worktree's settings, trust and notes are those of the person's folder that it was made from.
+    let mut loaded = settings::load(&place.home);
+    for file in &args.settings {
+        settings::add_given(&mut loaded, file);
+    }
+    let mut notices = early;
+    notices.extend(loaded.notices.iter().cloned());
+    let s = &loaded.settings;
+    // The model server's key is Betty's, not the commands': keep it out of their environment.
+    betty_tools::sandbox::hide_variables(&[client.profile().api_key_env.clone()]);
+    if let Some(why) = client.profile().server_blocked() {
+        notices.push(why);
+    }
+    if let Some(keeper) = client.server()
+        && let Err(e) = keeper.start_if_auto().await
+    {
+        sink.emit(Event::Server {
+            state: ServerState::Failed,
+            message: format!("The model server couldn't be started: {e}"),
+        });
+    }
 
     let input = Input::start(args.jsonl);
     let tty = std::io::stdin().is_terminal();
@@ -303,7 +323,10 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             mode,
             questioner,
             plan_reviewer: reviewer,
-            skill_folders: skill_folders(&cwd),
+            skill_folders: skill_folders(&place.home),
+            git: (betty_tools::git::installed() && !s.tools.disabled.iter().any(|d| d == "git")).then_some(GitOption {
+                known: place.repository.clone(),
+            }),
         });
         notices.extend(k.problems.iter().cloned());
         k.mode.set_sink(sink.clone());
@@ -311,6 +334,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
 
         let a = Abilities::build(AbilityOptions {
             project: &cwd,
+            notes: &place.home,
             settings: s,
             trusted: loaded.project_trusted,
             sandbox: k.sandbox.clone(),
@@ -345,7 +369,8 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         let rules = s.rules(&mut rules_notices);
         notices.extend(rules_notices);
         let policy = Policy::new(k.mode.clone(), rules, &tools, &cwd, Some(k.sandbox.clone()), prompter)
-            .ask_in_sandbox(s.permissions.sandboxed_commands.as_deref() == Some("ask"));
+            .ask_in_sandbox(s.permissions.sandboxed_commands.as_deref() == Some("ask"))
+            .own_branch(place.worktree.is_some());
         let status = k.sandbox.start().await;
         notices.push(match status {
             Status::Ready { how } => format!("sandbox: {how}"),
@@ -370,6 +395,12 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             ..ToolCtx::default()
         })
         .with_sink(sink.clone())
+        .with_worktree(place.worktree.as_ref().map(|w| betty_core::Worktree {
+            name: w.name.clone(),
+            branch: w.branch.clone(),
+            of: w.of.display().to_string(),
+            from: w.from.clone(),
+        }))
         .with_limits(Limits {
             context_tokens: (context > 0).then_some(context),
             max_reply,
@@ -507,6 +538,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         log_path,
         mcp_tools,
         goal: None,
+        worktree: place.worktree,
         quit,
     };
     session.agent.announce();
@@ -542,6 +574,131 @@ async fn end_session(session: &Session) {
     {
         let _ = writeln!(std::io::stderr(), "betty: couldn't stop the model server: {e}");
     }
+    if let Some(w) = &session.worktree {
+        // Out of it first, since it may go.
+        let _ = std::env::set_current_dir(&w.of);
+        if worktrees::tidy(w).await {
+            session.say(&format!(
+                "The worktree {} was removed: there is nothing in it that isn't in {}.",
+                w.name,
+                w.of.display()
+            ));
+        } else if w.path.exists() {
+            session.say(&format!(
+                "The work is in {}, on the branch {}. To bring it into your folder: betty worktree bring {}. To delete \
+                 it: betty worktree discard {}.",
+                w.path.display(),
+                w.branch,
+                w.name,
+                w.name
+            ));
+        }
+    }
+}
+
+/// Where a session works.
+struct Place {
+    /// Its own worktree, when it has one.
+    worktree: Option<Worktree>,
+    /// The folder whose settings, trust, skills and notes hold: the working folder, or for a worktree, the person's
+    /// folder that it was made from.
+    home: PathBuf,
+    /// The repository that is there as the session begins.
+    repository: Option<PathBuf>,
+}
+
+/// Go to the folder the session works in: a worktree when one is asked for, or when the session being carried on had
+/// one, and the current folder otherwise.
+async fn place(
+    asked: &Option<Option<String>>,
+    resume: Option<&Path>,
+    notices: &mut Vec<String>,
+) -> Result<Place, String> {
+    let here = current_dir();
+    let saved = resume.and_then(|p| load(p).ok()).and_then(|s| s.worktree);
+    let opened = match (asked, saved) {
+        (Some(name), saved) => {
+            let name = name.clone().or(saved.map(|w| w.name));
+            Some(worktrees::open(&here, name.as_deref()).await?)
+        }
+        (None, Some(w)) if worktrees::holding(&here).is_none() => {
+            match worktrees::open(Path::new(&w.of), Some(&w.name)).await {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    notices.push(format!(
+                        "this session had a worktree of its own, {}, which can't be opened ({e}); it goes on in {}",
+                        w.name,
+                        here.display()
+                    ));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some(o) = &opened {
+        std::env::set_current_dir(&o.folder).map_err(|e| format!("couldn't go to {}: {e}", o.folder.display()))?;
+        let w = &o.worktree;
+        let mut text = format!(
+            "working in the worktree {} on the branch {}: {}",
+            w.name,
+            w.branch,
+            w.path.display()
+        );
+        if o.new {
+            if o.copied > 0 {
+                text.push_str(&format!(
+                    "; {} file(s) named in .worktreeinclude were copied there",
+                    o.copied
+                ));
+            }
+            if o.left > 0 {
+                text.push_str(&format!(
+                    "; {} file(s) in {} aren't committed, so they aren't in it",
+                    o.left,
+                    w.of.display()
+                ));
+            }
+        }
+        notices.push(text);
+    }
+    let cwd = current_dir();
+    let worktree = match opened {
+        Some(o) => Some(o.worktree),
+        None => worktrees::holding(&cwd),
+    };
+    let home = worktree.as_ref().map_or_else(
+        || cwd.clone(),
+        |w| {
+            let below = betty_tools::paths::real(&cwd);
+            w.of.join(
+                below
+                    .strip_prefix(betty_tools::paths::real(&w.path))
+                    .unwrap_or(Path::new("")),
+            )
+        },
+    );
+    Ok(Place {
+        repository: Git::find(&cwd).await.ok().flatten().map(|r| r.common),
+        worktree,
+        home,
+    })
+}
+
+/// What a model that works in a worktree is told about it.
+fn in_a_worktree(w: &Worktree) -> String {
+    let from = w
+        .from
+        .as_deref()
+        .map(|b| format!(" from the branch {b}"))
+        .unwrap_or_default();
+    format!(
+        "The working folder is a git worktree made for this work{from}, on a branch of its own, {}. The user's own folder \
+         is {}: leave that one alone. Commit your work here as you finish parts of it, so that the user can take it over. \
+         Files that git ignores (installed dependencies, build output, .env files) may be missing here.",
+        w.branch,
+        w.of.display()
+    )
 }
 
 fn fresh_cancel(input: &Input) -> Cancel {
@@ -1112,6 +1269,8 @@ pub async fn serve_mcp(no_sandbox: bool) -> ExitCode {
         questioner: Arc::new(NoOneToAsk),
         plan_reviewer: Arc::new(NoReviewer),
         skill_folders: Vec::new(),
+        // It runs outside the sandbox, and there is nobody here to ask.
+        git: None,
     });
     // Nobody is there to ask, so commands are only served when they run in the sandbox (or the person said
     // --no-sandbox): an MCP client shows its own approvals, but they don't stand in for Betty's sandbox.

@@ -18,10 +18,12 @@
 //! 7. Otherwise it goes by what the call does: a command that only looks runs; any other command runs without
 //!    asking when it will run inside a working sandbox (the sandbox is the guard), and asks when it won't; with
 //!    `sandboxed_commands = "ask"`, every command asks; a change to a file inside the project runs in the
-//!    accept-edits mode and asks in the default mode; a change outside the project always asks; anything else asks.
+//!    accept-edits mode and asks in the default mode; a change outside the project always asks; a git command that
+//!    changes the repository asks, unless it only adds and commits on a branch of the session's own in the
+//!    accept-edits mode; anything else asks.
 
 use crate::{
-    args,
+    args, git_tool,
     mcp_servers::is_keys_file,
     paths,
     readonly::{hides_commands, only_looks, redirects_to_file, split_parts, words},
@@ -419,6 +421,8 @@ pub struct Policy {
     prompter: Arc<dyn Prompter>,
     /// Ask before every command, even one that will run inside the sandbox or only looks.
     ask_in_sandbox: bool,
+    /// The session works in a worktree of its own, on a branch made for it.
+    own_branch: bool,
 }
 
 impl Policy {
@@ -439,7 +443,15 @@ impl Policy {
             sandbox,
             prompter,
             ask_in_sandbox: false,
+            own_branch: false,
         }
+    }
+
+    /// The session works in a worktree of its own, on a branch made for it, so committing there changes nothing of
+    /// the person's: in the accept-edits mode it goes ahead without asking.
+    pub fn own_branch(mut self, own: bool) -> Self {
+        self.own_branch = own;
+        self
     }
 
     /// Ask before every command, even one that will run inside the sandbox or only looks
@@ -468,7 +480,7 @@ impl Policy {
     /// (in full outside it).
     fn subject_parts(&self, kind: ToolKind, subject: Option<&str>) -> Vec<String> {
         match (kind, subject) {
-            (ToolKind::Execute, Some(cmd)) => split_parts(cmd),
+            (ToolKind::Execute | ToolKind::Repository, Some(cmd)) => split_parts(cmd),
             (ToolKind::Edit | ToolKind::Read, Some(path)) => {
                 vec![paths::relative_to(&self.project, &paths::resolve(&self.project, path))]
             }
@@ -491,7 +503,7 @@ impl Policy {
             }
         };
         match (kind, subject) {
-            (ToolKind::Execute, Some(cmd)) => {
+            (ToolKind::Execute | ToolKind::Repository, Some(cmd)) => {
                 add(cmd.to_string());
                 let pieces = cmd
                     .split(['|', ';', '&', '\n', '(', ')', '`', '{', '}'])
@@ -521,15 +533,26 @@ impl Policy {
         out
     }
 
-    /// The first rule in `rules` that matches the call, against the loose subjects.
+    /// The first rule in `rules` that matches the call, against the loose subjects. A rule about git commands
+    /// written for `bash` (`bash(git push*)`) holds for the `git` tool too: these are deny and ask rules, and the
+    /// person meant the command, whichever tool runs it.
     fn matching(&self, rules: &[Rule], call: &ToolCall, subjects: &[String]) -> Option<Rule> {
+        let git = self
+            .tools
+            .get(&call.name)
+            .is_some_and(|t| t.kind() == ToolKind::Repository);
         rules
             .iter()
             .find(|r| {
                 if subjects.is_empty() {
                     r.matches(&call.name, None)
                 } else {
-                    subjects.iter().any(|s| r.matches(&call.name, Some(s)))
+                    subjects.iter().any(|s| {
+                        r.matches(&call.name, Some(s))
+                            || (git && r.pattern.is_some() && r.matches("bash", Some(s)))
+                            // `git(push*)` says as much as `git(git push*)`.
+                            || (git && s.strip_prefix("git ").is_some_and(|s| r.matches(&call.name, Some(s))))
+                    })
                 }
             })
             .cloned()
@@ -569,7 +592,7 @@ impl Policy {
         }
         // A rule on a command must match every part (`cargo test && rm -rf x` is two commands), and can't cover a
         // command that hides others inside it or is written in a way the split can't follow.
-        if kind == ToolKind::Execute && subject.is_some_and(hides_commands) {
+        if matches!(kind, ToolKind::Execute | ToolKind::Repository) && subject.is_some_and(hides_commands) {
             return false;
         }
         let parts = self.subject_parts(kind, subject);
@@ -577,8 +600,14 @@ impl Policy {
             return self.rules.allow.iter().any(|r| r.matches(&call.name, None));
         }
         parts.iter().all(|p| {
-            self.rules.allow.iter().any(|r| r.matches(&call.name, Some(p)))
-                || session.iter().any(|r| r.covers_part(&call.name, p))
+            let short = p.strip_prefix("git ").filter(|_| kind == ToolKind::Repository);
+            self.rules
+                .allow
+                .iter()
+                .any(|r| r.matches(&call.name, Some(p)) || short.is_some_and(|s| r.matches(&call.name, Some(s))))
+                || (session.iter().any(|r| r.covers_part(&call.name, p))
+                    // Yes to `git commit` isn't yes to `git commit --amend`.
+                    && (kind != ToolKind::Repository || git_tool::session_prefix(p).is_some()))
         })
     }
 
@@ -592,7 +621,8 @@ impl Policy {
             return Verdict::Allow;
         }
         if mode == Mode::Plan {
-            let command_looks = kind == ToolKind::Execute && subject.as_deref().is_some_and(only_looks);
+            let command_looks =
+                matches!(kind, ToolKind::Execute | ToolKind::Repository) && subject.as_deref().is_some_and(only_looks);
             if command_looks && self.ask_in_sandbox {
                 return Verdict::Ask("your settings ask first for every command".into());
             }
@@ -649,6 +679,18 @@ impl Policy {
                     Verdict::Ask("it changes a file".into())
                 }
             }
+            ToolKind::Repository => {
+                let command = subject.as_deref().unwrap_or("");
+                if self.ask_in_sandbox {
+                    Verdict::Ask("your settings ask first for every command".into())
+                } else if only_looks(command)
+                    || (self.own_branch && mode == Mode::AcceptEdits && git_tool::only_saves(command))
+                {
+                    Verdict::Allow
+                } else {
+                    Verdict::Ask(git_tool::why_ask(command))
+                }
+            }
             ToolKind::Network => Verdict::Ask("it reaches out to the network".into()),
             ToolKind::Other => Verdict::Ask("it may change something".into()),
         }
@@ -661,6 +703,13 @@ impl Policy {
         let tool = call.name.to_lowercase();
         Some(match (kind, subject.as_deref()) {
             (ToolKind::Execute, Some(cmd)) => match command_prefix(cmd) {
+                Some(words) => SessionRule::Prefix { tool, words },
+                None => SessionRule::Exact {
+                    tool,
+                    command: cmd.trim().to_string(),
+                },
+            },
+            (ToolKind::Repository, Some(cmd)) => match git_tool::session_prefix(cmd) {
                 Some(words) => SessionRule::Prefix { tool, words },
                 None => SessionRule::Exact {
                     tool,
@@ -868,7 +917,7 @@ fn describe(call: &ToolCall, kind: ToolKind, subject: Option<&str>) -> (String, 
             }
             (format!("run Python ({} lines)", lines.len()), Some(shown))
         }
-        (ToolKind::Execute, _) => (format!("run: {}", subject.unwrap_or("")), None),
+        (ToolKind::Execute | ToolKind::Repository, _) => (format!("run: {}", subject.unwrap_or("")), None),
         (ToolKind::Network, "vm_internet") => {
             let on = args::opt_bool(args, "on").unwrap_or(false);
             let name = args::opt_text(args, "name").unwrap_or("");

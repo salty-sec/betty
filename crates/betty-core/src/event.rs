@@ -42,6 +42,18 @@ pub enum EndReason {
     Error,
 }
 
+/// A session's own worktree: another folder of the person's repository, on a branch of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Worktree {
+    pub name: String,
+    pub branch: String,
+    /// The person's folder it was made from.
+    pub of: String,
+    /// The branch that folder was on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -63,6 +75,9 @@ pub enum Event {
         efforts: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// The worktree of its own that the session works in, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<Worktree>,
     },
     /// A turn began with the user's words.
     TurnStart { turn: u32, text: String },

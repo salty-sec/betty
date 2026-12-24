@@ -443,6 +443,177 @@ fn rewind_puts_files_back_and_resume_carries_the_session_on() {
     assert!(sent.contains("Hello again."));
 }
 
+/// The project of a [`Place`] as a git repository with one commit.
+fn with_git(place: &Place) {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(place.project())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Sam"]);
+    git(&["config", "user.email", "sam@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "Start", "--allow-empty"]);
+}
+
+fn said(events: &[Value]) -> Vec<String> {
+    of_type(events, "notice")
+        .iter()
+        .filter_map(|n| n["message"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn a_session_in_a_worktree_leaves_the_project_alone_and_is_carried_on_there() {
+    let place = Place::new("worktree");
+    std::fs::write(place.project().join("a.txt"), "one\n").unwrap();
+    // The project's own settings hold in its worktrees, trust included.
+    std::fs::create_dir_all(place.project().join(".betty")).unwrap();
+    std::fs::write(
+        place.project().join(".betty/settings.toml"),
+        "[permissions]\nallow = [\"write(b.txt)\"]\n",
+    )
+    .unwrap();
+    with_git(&place);
+    let project = place.project().canonicalize().unwrap();
+    place.user_settings(&format!(
+        "trusted_projects = [{:?}]\n",
+        place.project().display().to_string()
+    ));
+    let (url, seen) = fake_server(vec![
+        Reply::Calls(vec![("write", json!({"path": "b.txt", "content": "bee\n"}))]),
+        Reply::Calls(vec![("git", json!({"command": "add -A && commit -m 'Add b'"}))]),
+        Reply::Says("Done."),
+    ]);
+    let (events, err, code) = place.ask(
+        &url,
+        &["--worktree=add-b", "--mode", "accept_edits"],
+        &[request("add b.txt")],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let ready = &of_type(&events, "ready")[0];
+    assert_eq!(ready["worktree"]["branch"], "agent/add-b");
+    assert_eq!(ready["worktree"]["of"], project.display().to_string());
+    // Nobody was asked: the write is allowed by the project's rule, and the commit is on a branch of its own.
+    assert!(of_type(&events, "approval_request").is_empty(), "{events:?}");
+    assert!(
+        of_type(&events, "tool_result").iter().all(|r| r["ok"] == true),
+        "{events:?}"
+    );
+    assert!(!place.project().join("b.txt").exists());
+    let system = seen.lock().unwrap()[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(system.contains("on a branch of its own, agent/add-b"), "{system}");
+    assert!(
+        said(&events).iter().any(|s| s.contains("betty worktree bring add-b")),
+        "{:?}",
+        said(&events)
+    );
+
+    // Carried on from the project's folder, it goes back to its worktree.
+    let id = ready["session"].as_str().unwrap().to_string();
+    let (url, _) = fake_server(vec![
+        Reply::Calls(vec![("read", json!({"path": "b.txt"}))]),
+        Reply::Says("Still there."),
+    ]);
+    let (events, err, code) = place.ask(&url, &["--resume", &id], &[request("look at b.txt")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(of_type(&events, "ready")[0]["worktree"]["name"], "add-b");
+    assert!(
+        of_type(&events, "tool_result")[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("bee")
+    );
+
+    // The app's side: how it stands, and bringing it in.
+    let app = |args: &[&str]| -> Value {
+        let out = place.betty().args(args).output().unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let list = app(&["worktree", "list", "--json"]);
+    assert_eq!(list["worktrees"][0]["ahead"], 1, "{list}");
+    assert_eq!(
+        app(&["worktree", "bring", "add-b", "--json"])["brought"]["into"],
+        "main"
+    );
+    assert_eq!(std::fs::read_to_string(place.project().join("b.txt")).unwrap(), "bee\n");
+    assert_eq!(app(&["git", "state", "--json"])["state"]["uncommitted"], 0);
+    let nothing = app(&["worktree", "bring", "add-b", "--json"]);
+    assert!(
+        nothing["error"]["why"].as_str().unwrap().contains("has all of it"),
+        "{nothing}"
+    );
+
+    // Now that it was brought in, the worktree goes with the next session that ends in it.
+    let (url, _) = fake_server(vec![Reply::Says("Bye.")]);
+    let (events, _, _) = place.ask(&url, &["--resume", &id], &[request("thanks")]);
+    assert!(
+        said(&events).iter().any(|s| s.contains("was removed")),
+        "{:?}",
+        said(&events)
+    );
+    assert_eq!(app(&["worktree", "list", "--json"])["worktrees"], json!([]));
+}
+
+#[test]
+fn git_commands_that_change_the_repository_ask_and_the_persons_rules_hold() {
+    let place = Place::new("git-rules");
+    with_git(&place);
+    place.user_settings("[permissions]\ndeny = [\"bash(git push*)\"]\nallow = [\"git(switch *)\"]\n");
+    let (url, _) = fake_server(vec![
+        Reply::Calls(vec![("git", json!({"command": "status"}))]),
+        Reply::Calls(vec![("git", json!({"command": "switch -c topic"}))]),
+        Reply::Calls(vec![("git", json!({"command": "commit --allow-empty -m x"}))]),
+        Reply::Calls(vec![("git", json!({"command": "commit --allow-empty -m y"}))]),
+        Reply::Calls(vec![("git", json!({"command": "reset --hard HEAD~1"}))]),
+        Reply::Calls(vec![("git", json!({"command": "push origin topic"}))]),
+        Reply::Says("Done."),
+    ]);
+    let (events, err, code) = place.ask(
+        &url,
+        &["--no-log"],
+        &[
+            request("go"),
+            json!({"type": "approval", "id": "call_3_0", "answer": "session"}),
+            json!({"type": "approval", "id": "call_5_0", "answer": "no"}),
+        ],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let asked = of_type(&events, "approval_request");
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0]["summary"], "run: git commit --allow-empty -m x");
+    assert!(asked[0]["session"].as_str().unwrap().contains("`git commit`"));
+    assert!(
+        asked[1]["why"].as_str().unwrap().contains("throw away changes"),
+        "{}",
+        asked[1]
+    );
+    let ok: Vec<bool> = of_type(&events, "tool_result")
+        .iter()
+        .map(|r| r["ok"] == true)
+        .collect();
+    assert_eq!(ok, [true, true, true, true, false, false]);
+    assert!(
+        of_type(&events, "tool_result")[5]["output"]
+            .as_str()
+            .unwrap()
+            .contains("git push*")
+    );
+}
+
 #[test]
 fn a_hook_can_block_a_command() {
     let place = Place::new("hooks");

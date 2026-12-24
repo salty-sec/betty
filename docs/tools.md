@@ -3,7 +3,7 @@
 These are the tools Betty gives the model in `betty ask`, in the order the model sees them. The order never changes
 during a session, so that a local server's cache of what it has already read keeps matching. Each description the
 model reads is kept short on purpose: on local hardware, every word of the opening prompt is time spent before the
-model can answer (the twelve tools come to about 1,400 tokens together with the system prompt).
+model can answer (the thirteen tools below come to about 1,500 tokens together with the system prompt).
 
 Tools from MCP servers come after these, named `mcp__<server>__<tool>` (see `mcp.md`).
 
@@ -73,8 +73,8 @@ sockets are refused too.
   writing over someone else's work. A change is noticed by the file's length, its inode, the time it last changed and a
   hash of its content, so it is caught even where the file system keeps times only to the second.
 - **Undo.** Before a tool first changes a file in a turn, the file's old content is kept in memory. Going back to an
-  earlier request with `/rewind` or `/undo` puts the files back as they were. Changes made by commands can't be put
-  back this way, because Betty can't see inside a command; the rewind says so.
+  earlier request with `/rewind` or `/undo` puts the files back as they were. Changes made by commands (`git` included) can't be
+  put back this way, because Betty can't see inside a command; the rewind says so.
 
 ## Searching
 
@@ -104,6 +104,16 @@ script), the model is told the question went unanswered. Only talks, so plan mod
 **`exit_plan_mode`** hands a finished plan to the person in plan mode. They can let the work start, either asking
 before each change (the default mode) or letting changes to files in the project go ahead (the accept-edits mode), or
 send the model back to keep planning, with what to change. Outside plan mode it says there is nothing to leave.
+
+## The repository
+
+**`git`** runs the git commands that change the repository (`add`, `commit`, `switch`, `merge`, `push` and the like),
+which a command in the sandbox can't, because `.git` is read-only there. Its one argument, `command`, is what comes
+after `git` in a terminal; several commands can follow each other with `&&`. There is no shell behind it, only a list of
+subcommands is let through, and options that start a program are refused. Changes things, and asks first except in a
+worktree of the session's own. It is offered when git is installed. `git.md` explains it, and the worktrees.
+
+## Skills
 
 **`skill`** loads a skill's instructions. It is only offered when skills are found, and its description lists each
 skill's name and what it is for. See `skills-and-hooks.md`.
