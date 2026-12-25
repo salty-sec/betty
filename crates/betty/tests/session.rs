@@ -7,7 +7,8 @@ use std::{
     net::TcpListener,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 
 /// One scripted reply: text, or tool calls (name, arguments).
@@ -933,9 +934,13 @@ fn mcp_answers_initialize_and_lists_the_tools() {
 struct Live {
     child: std::process::Child,
     input: std::process::ChildStdin,
-    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+    lines: mpsc::Receiver<Value>,
     events: Vec<Value>,
 }
+
+/// How long a test waits for Betty's next event before it fails. Betty waits for as long as she has nothing to do, so
+/// a test that waited for an event that never comes would wait with her for ever.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 impl Live {
     fn start(place: &Place, url: &str) -> Live {
@@ -947,9 +952,16 @@ impl Live {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let _ = send.send(serde_json::from_str(&line.unwrap()).unwrap());
+            }
+        });
         Live {
             input: child.stdin.take().unwrap(),
-            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+            lines,
             child,
             events: Vec::new(),
         }
@@ -958,19 +970,26 @@ impl Live {
         writeln!(self.input, "{line}").unwrap();
     }
     fn until(&mut self, kind: &str) -> Value {
-        for line in self.lines.by_ref() {
-            let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        while let Ok(v) = self.lines.recv_timeout(PATIENCE) {
             self.events.push(v.clone());
             if v["type"] == kind {
                 return v;
             }
         }
+        let _ = self.child.kill();
         panic!("no {kind} came: {:#?}", self.events);
     }
     fn end(mut self) -> Vec<Value> {
         drop(self.input);
-        for line in self.lines.by_ref() {
-            self.events.push(serde_json::from_str(&line.unwrap()).unwrap());
+        loop {
+            match self.lines.recv_timeout(PATIENCE) {
+                Ok(v) => self.events.push(v),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    panic!("Betty didn't end with her input: {:#?}", self.events);
+                }
+            }
         }
         self.child.wait().unwrap();
         self.events
@@ -1073,7 +1092,14 @@ fn a_message_that_came_during_a_failed_turn_goes_with_the_next_thing_sent() {
     let (url, seen) = fake_server(vec![Reply::Refuses(go.clone()), Reply::Says("Going on.")]);
     let mut live = Live::start(&place, &url);
     live.send(request("build it"));
+    // Betty looks for messages before each request to the model. Only once the server has this one can a message come
+    // too late to be part of it.
     live.until("turn_start");
+    let started = Instant::now();
+    while seen.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < PATIENCE, "the model server was never asked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     live.send(message("1", "and in blue"));
     std::thread::sleep(std::time::Duration::from_millis(300));
     std::fs::write(&go, "").unwrap();
