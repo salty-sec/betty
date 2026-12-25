@@ -73,6 +73,43 @@ async fn a_log_reads_back_as_the_same_conversation() {
 }
 
 #[test]
+fn sessions_that_start_in_the_same_second_get_logs_of_their_own() {
+    let dir = temp_dir("same-second");
+    std::fs::create_dir_all(&dir).unwrap();
+    // One that was already there, as every version of Betty names them.
+    let first = dir.join("20261225-010434.jsonl");
+    std::fs::write(&first, "the first session\n").unwrap();
+
+    let start = std::sync::Barrier::new(8);
+    let mut logs: Vec<(String, PathBuf)> = std::thread::scope(|s| {
+        let sessions: Vec<_> = (0..8)
+            .map(|n| {
+                let (dir, start) = (&dir, &start);
+                s.spawn(move || {
+                    start.wait();
+                    let mut log = SessionLog::create(dir, "20261225-010434").unwrap();
+                    log.message(&Message::user(format!("session {n}")));
+                    let saved = load(&log.path).unwrap();
+                    assert_eq!(saved.messages, [Message::user(format!("session {n}"))]);
+                    (log.id, log.path)
+                })
+            })
+            .collect();
+        sessions.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    logs.sort();
+    let ids: Vec<&str> = logs.iter().map(|(id, _)| id.as_str()).collect();
+    let expected: Vec<String> = (2..=9).map(|n| format!("20261225-010434-{n}")).collect();
+    assert_eq!(ids, expected);
+    for (id, path) in &logs {
+        assert_eq!(path, &dir.join(format!("{id}.jsonl")));
+        assert_eq!(load(path).unwrap().messages.len(), 1, "{id} holds only what it wrote");
+    }
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "the first session\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_torn_last_line_is_skipped_not_fatal() {
     let dir = temp_dir("torn");
     std::fs::create_dir_all(&dir).unwrap();

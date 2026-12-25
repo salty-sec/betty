@@ -73,7 +73,9 @@ checks (`conformance`) run fixed requests through the same client against a live
    Then it reads the settings (the user's, then the project's, taking only the stricter parts of a project the user hasn't
    said they trust).
 2. It starts the reader of standard input and picks the person's side: the terminal, JSON lines for an app, or nobody
-   (run from a script, where approvals are refused and questions go unanswered).
+   (run from a script, where approvals are refused and questions go unanswered). Then it makes a new session's log
+   file, which settles the session's id: the notebook and the record of changes are kept beside the log under the same
+   name (`decisions/0021-every-session-has-a-log-of-its-own.md`).
 3. It builds the toolbox (`betty_tools::toolbox`): the sandbox, the mode, the background jobs, the
    todo list and the tools that share them, in a fixed order. Then milestone 4's tools and hooks
    (`crates/betty/src/abilities.rs`), each only where it can work here, and the lasting notes' indexes at the end of

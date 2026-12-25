@@ -35,7 +35,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -51,10 +51,32 @@ pub struct SessionLog {
 }
 
 impl SessionLog {
-    /// A new log at `<dir>/<id>.jsonl`. The folder is made if needed.
+    /// A new log in `dir`, in a file no other session has. It is `<id>.jsonl`, or, when that name is taken, the first
+    /// free one of `<id>-2.jsonl`, `<id>-3.jsonl` and so on: ids are start times to the second, and several sessions
+    /// can start in the same second. The log's `id` says which it became. The folder is made if needed.
     pub fn create(dir: &Path, id: &str) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        Self::open(&dir.join(format!("{id}.jsonl")))
+        let mut name = id.to_string();
+        let mut n = 1u32;
+        loop {
+            let path = dir.join(format!("{name}.jsonl"));
+            // Looking for the name and taking it is one step, so two processes can't both get it.
+            match File::options().create_new(true).append(true).open(&path) {
+                Ok(file) => {
+                    return Ok(SessionLog {
+                        file,
+                        opened: Instant::now(),
+                        id: name,
+                        path,
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    n += 1;
+                    name = format!("{id}-{n}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// An existing log, added to (or a new one at that path). The id is the file name without `.jsonl`.

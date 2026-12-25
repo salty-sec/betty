@@ -198,8 +198,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
     let max_reply = client.profile().max_reply;
     let (date, stamp) = utc_now();
 
-    // Where this session is saved: the log being carried on, or a new one named by the time. Worked out before the
-    // tools, because the notebook is kept beside it, and before the folder, because the log may name a worktree.
+    // The log being carried on, if one is. Found before the folder, because it may name a worktree.
     let log_dir = args.log_dir.clone().or_else(sessions_dir);
     let resume_path = match &args.resume {
         Some(which) => match find_session(which, log_dir.as_deref(), &current_dir()) {
@@ -210,13 +209,6 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             }
         },
         None => None,
-    };
-    let planned_log = if args.no_log {
-        None
-    } else {
-        resume_path
-            .clone()
-            .or_else(|| log_dir.as_ref().map(|d| d.join(format!("{stamp}.jsonl"))))
     };
     let mut early = Vec::new();
     let place = match place(&args.worktree, resume_path.as_deref(), &mut early).await {
@@ -310,6 +302,28 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         s.start_mode(&mut notices)
     };
 
+    // A new session's log: where the conversation is kept, so it can be carried on later. Its file is made before the
+    // tools, because the notebook and the record of changes are kept beside it under the same name, and the name is
+    // only this session's once the file is there. (Another session may have started in the same second.)
+    let mut new_log = None;
+    if !args.no_log
+        && resume_path.is_none()
+        && let Some(dir) = &log_dir
+    {
+        match SessionLog::create(dir, &stamp) {
+            Ok(log) => new_log = Some(log),
+            Err(e) => notices.push(format!(
+                "couldn't start a session log in {}: {e}; carrying on without one",
+                dir.display()
+            )),
+        }
+    }
+    let id = new_log.as_ref().map_or(stamp, |log| log.id.clone());
+    let saved_in = match &new_log {
+        Some(log) => Some(log.path.clone()),
+        None => resume_path.clone().filter(|_| !args.no_log),
+    };
+
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     let mut kit = None;
     let mut mcp_tools = Vec::new();
@@ -347,7 +361,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             settings: s,
             trusted: loaded.project_trusted,
             sandbox: k.sandbox.clone(),
-            notebook_file: planned_log.as_ref().map(|p| p.with_extension("notebook.md")),
+            notebook_file: saved_in.as_ref().map(|p| p.with_extension("notebook.md")),
             sink: sink.clone(),
         });
         notices.extend(a.notices.iter().cloned());
@@ -398,7 +412,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         && s.rewind.files != Some(false)
         && let Some(data) = betty_tools::git::data_dir()
     {
-        match Rewind::new(&cwd, &data, planned_log.as_ref().map(|p| p.with_extension("changes"))) {
+        match Rewind::new(&cwd, &data, saved_in.as_ref().map(|p| p.with_extension("changes"))) {
             Ok(r) => rewind = Some(r),
             Err(e) => notices.push(format!(
                 "no copies of files are kept, so /rewind can't put them back: {e}"
@@ -454,7 +468,7 @@ pub async fn ask(args: AskArgs) -> ExitCode {
     let toolbox = match kit {
         Some((k, policy)) => {
             agent = agent.with_approver(Arc::new(policy));
-            let hooks = CommandHooks::new(s.hooks.clone(), cwd.clone(), stamp.clone(), sink.clone());
+            let hooks = CommandHooks::new(s.hooks.clone(), cwd.clone(), id.clone(), sink.clone());
             notices.extend(hooks.problems());
             // The person's own hooks first, then the checks and the notebook.
             let mut list = HookList::default();
@@ -477,7 +491,6 @@ pub async fn ask(args: AskArgs) -> ExitCode {
         None => None,
     };
 
-    // The session log: where the conversation is kept, so it can be carried on later.
     let mut log_path = None;
     if let Some(path) = resume_path {
         {
@@ -508,22 +521,12 @@ pub async fn ask(args: AskArgs) -> ExitCode {
                 }
             }
         }
-    } else if !args.no_log
-        && let Some(dir) = &log_dir
-    {
-        match SessionLog::create(dir, &stamp) {
-            Ok(log) => {
-                log_path = Some(log.path.clone());
-                agent = agent.with_log(log);
-            }
-            Err(e) => notices.push(format!(
-                "couldn't start a session log in {}: {e}; carrying on without one",
-                dir.display()
-            )),
-        }
+    } else if let Some(log) = new_log {
+        log_path = Some(log.path.clone());
+        agent = agent.with_log(log);
     }
     if log_path.is_none() {
-        agent = agent.with_session_id(stamp.clone());
+        agent = agent.with_session_id(id);
     }
 
     // Ctrl-C stops the turn that is running; a second Ctrl-C while it is stopping ends the session, cleanly, so
