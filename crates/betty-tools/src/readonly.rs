@@ -144,7 +144,6 @@ const ANY_OPTION_IS_SAFE: &[&str] = &[
     "hexdump",
     "od",
     "strings",
-    "nm",
     "objdump",
     "readelf",
     "zcat",
@@ -683,6 +682,14 @@ fn short_has(arg: &str, letters: &[char]) -> bool {
     arg.starts_with('-') && !arg.starts_with("--") && arg[1..].chars().any(|c| letters.contains(&c))
 }
 
+/// The long option `name` in any way it can be written: in full, shortened (many programs take the start of a long
+/// option for the whole of it, so `--out` is `--output`), with a value (`--output=x`), or as the start of a longer one
+/// (`--vacuum` stands for `--vacuum-size` and the rest).
+fn long_is(arg: &str, name: &str) -> bool {
+    let given = arg.split('=').next().unwrap_or(arg);
+    given.starts_with(name) || (given.len() > 2 && name.starts_with(given))
+}
+
 /// The words that aren't options, skipping the value after each option in `with_value`.
 fn operands<'a>(args: &[&'a str], with_value: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
@@ -713,7 +720,7 @@ fn arguments_only_look(program: &str, args: &[&str]) -> bool {
             )
         }),
         "sed" => sed_only_prints(args),
-        "sort" => !opts.any(|a| short_has(a, &['o']) || a.starts_with("--output") || a.starts_with("--compress")),
+        "sort" => !opts.any(|a| short_has(a, &['o']) || long_is(a, "--output") || long_is(a, "--compress-program")),
         "uniq" => operands(args, &["-f", "-s", "-w"]).len() <= 1,
         "xxd" => {
             let with_value = [
@@ -732,20 +739,20 @@ fn arguments_only_look(program: &str, args: &[&str]) -> bool {
             ];
             !opts.any(|a| short_has(a, &['r']) || a == "-revert") && operands(args, &with_value).len() <= 1
         }
-        "tree" => !opts.any(|a| short_has(a, &['o']) || a.starts_with("--output")),
-        "rg" => !opts.any(|a| a == "--pre" || a.starts_with("--pre=")),
-        "ag" => !opts.any(|a| a.starts_with("--pager")),
-        "fd" => !opts.any(|a| short_has(a, &['x', 'X']) || a.starts_with("--exec")),
+        "tree" => !opts.any(|a| short_has(a, &['o']) || long_is(a, "--output")),
+        // ripgrep takes long options only in full, and `--pretty` and `--pre-glob` do no harm.
+        "rg" => !opts.any(|a| a == "--pre" || a.starts_with("--pre=") || long_is(a, "--hostname-bin")),
+        "ag" => !opts.any(|a| long_is(a, "--pager")),
+        "fd" => !opts.any(|a| short_has(a, &['x', 'X']) || long_is(a, "--exec")),
+        // A plugin is a library, whose code runs when it is loaded.
+        "nm" => !opts.any(|a| long_is(a, "--plugin")),
         "yq" => !opts.any(|a| {
-            short_has(a, &['i', 's'])
-                || a.starts_with("--inplace")
-                || a.starts_with("--in-place")
-                || a.starts_with("--split")
+            short_has(a, &['i', 's']) || long_is(a, "--inplace") || long_is(a, "--in-place") || long_is(a, "--split")
         }),
-        "file" => !opts.any(|a| short_has(a, &['C']) || a.starts_with("--compile")),
+        "file" => !opts.any(|a| short_has(a, &['C']) || long_is(a, "--compile")),
         "printf" => args.first() != Some(&"-v"),
         "test" | "[" => !args.iter().any(|a| matches!(*a, "-v" | "-R")),
-        "date" => !opts.any(|a| a.starts_with("--set") || date_sets(a)),
+        "date" => !opts.any(|a| long_is(a, "--set") || date_sets(a)),
         "hostname" => args.iter().all(|a| {
             matches!(
                 *a,
@@ -791,7 +798,9 @@ fn arguments_only_look(program: &str, args: &[&str]) -> bool {
                 "--update-catalog",
             ]
             .iter()
-            .any(|w| a.starts_with(w))
+            .any(|w| long_is(a, w))
+            // It writes the place it got to into that file. `--cursor` only says where to begin.
+                || a.starts_with("--cursor-")
         }),
         _ => {
             if READERS.contains(&program) {
@@ -854,14 +863,18 @@ fn git_only_looks(args: &[&str]) -> bool {
     let rest = &args[start + 1..];
     // Arguments that write a file, run a program or open a pager, whatever the subcommand.
     let harmful = rest.iter().take_while(|a| **a != "--").any(|a| {
-        a.starts_with("--output")
-            || a.starts_with("--open-files-in-pager")
-            || a.starts_with("--ext-diff")
-            || a.starts_with("--textconv")
-            || a.starts_with("--filters")
-            || a.starts_with("--config-env")
-            || a.starts_with("--exec")
-            || (sub == "grep" && short_has(a, &['O']))
+        // `--text` and `--filter=` are options of their own.
+        let own = *a == "--text" || a.starts_with("--filter=");
+        let refused = [
+            "--output",
+            "--open-files-in-pager",
+            "--ext-diff",
+            "--textconv",
+            "--filters",
+            "--config-env",
+            "--exec",
+        ];
+        (!own && refused.iter().any(|name| long_is(a, name))) || (sub == "grep" && short_has(a, &['O']))
     });
     if harmful {
         return false;
@@ -1167,6 +1180,17 @@ mod tests {
             "date -u +%F",
             "cat a 2>&1 >/dev/null",
             "head -5 f\ntail -5 f",
+            "git log --text -p",
+            "git rev-list --filter=blob:none HEAD",
+            "git diff --exit-code --color",
+            "git log --oneline --topo-order",
+            "sort --check a",
+            "rg --pretty --pre-glob '*.gz' foo",
+            "journalctl --since today --system --reverse --until now",
+            "journalctl --cursor=x --unit ssh",
+            "file --checking-printout f",
+            "nm --print-size a.o",
+            "date --rfc-3339=s",
         ] {
             assert!(only_looks(c), "{c:?} should count as only looking");
         }
@@ -1289,6 +1313,26 @@ mod tests {
             "git grep -nO foo",
             "git grep --open-files-in-pager=vim foo",
             "git diff --ext-diff",
+            // Shortened, which git, sort and the rest take for the whole option.
+            "git grep --open-files=./prog foo",
+            "git grep --op=./prog foo",
+            "git grep --open-files-in-p foo",
+            "git diff --out=/tmp/x",
+            "git log --ext",
+            "git cat-file --filter HEAD:x",
+            "sort --out=x a",
+            "sort --o x a",
+            "sort --comp=./prog a",
+            "file --comp -m x",
+            "date --se=12:00",
+            "ag --pag=./prog foo",
+            "journalctl --vac=1",
+            "journalctl --rot",
+            "journalctl --cursor-file=x",
+            "journalctl --cursor-f x",
+            "rg --hostname-bin=./prog foo",
+            "nm --plugin ./x.so a.o",
+            "nm --plug=./x.so a.o",
             "git log --textconv -p",
             "git cat-file --filters HEAD:x",
             "git reflog expire --all",
