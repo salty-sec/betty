@@ -1758,7 +1758,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             system: "",
             messages: &messages,
             tools: &[],
-            turn_start: 0,
+            thinking_from: 0,
             max_tokens: Some(16),
         };
         c.complete(req, &|_| {}).await.map(|r| r.text)

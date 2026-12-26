@@ -143,7 +143,7 @@ it to ask, for example, whether a goal has been met.
 ## The interfaces
 
 - **`Model`**: `complete(request, on_delta) -> Reply`, and the effort levels it offers, which can change between calls. The request holds the system prompt, the conversation, the
-  tools, where the current turn began (thinking from earlier turns isn't sent back) and the reply limit. The clients
+  tools, from where on the model's thinking goes back with its replies, and the reply limit. The clients
   in `betty-models` implement it for OpenAI chat completions, Anthropic Messages and OpenAI Responses, and the
   scripted model in `betty_core::script` implements it for tests.
 - **`Tool`**: a spec (name, description, argument schema), whether it changes things, what kind of thing it does

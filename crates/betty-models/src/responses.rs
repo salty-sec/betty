@@ -114,7 +114,7 @@ pub fn input(req: &Request<'_>, vision: bool) -> Vec<Value> {
                 server_state,
                 ..
             } => {
-                if i >= req.turn_start
+                if i >= req.thinking_from
                     && let Some(kept) = server_state
                         .as_ref()
                         .and_then(|s| s.get(STATE_KEY))
@@ -374,7 +374,7 @@ mod tests {
             system: "sys",
             messages: &history,
             tools: &tools,
-            turn_start: 0,
+            thinking_from: 0,
             max_tokens: Some(64),
         };
         let profile = Profile::builtin("openai").unwrap();

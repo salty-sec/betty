@@ -185,7 +185,7 @@ async fn call(
         system,
         messages,
         tools,
-        turn_start: messages
+        thinking_from: messages
             .iter()
             .rposition(|m| matches!(m, Message::User { .. }))
             .unwrap_or(0),
@@ -658,7 +658,7 @@ async fn stop_midway(client: &Client) -> (Outcome, String) {
         system: SYSTEM,
         messages: &msgs,
         tools: &[],
-        turn_start: 0,
+        thinking_from: 0,
         max_tokens: Some(2_000),
     };
     let opts = streamed(true);

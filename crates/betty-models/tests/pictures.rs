@@ -48,7 +48,7 @@ fn body(api: Api, vision: bool) -> Value {
         system: "sys",
         messages: &msgs,
         tools: &[],
-        turn_start: 0,
+        thinking_from: 0,
         max_tokens: Some(100),
     };
     let p = profile(api, vision);
@@ -128,7 +128,7 @@ fn requests_without_pictures_are_unchanged() {
         system: "",
         messages: &msgs,
         tools: &[],
-        turn_start: 0,
+        thinking_from: 0,
         max_tokens: None,
     };
     let b = chat::body(&profile(Api::Chat, true), &req, &CallOptions::default(), false);
@@ -154,7 +154,7 @@ fn effort_can_change_during_a_session() {
         system: "",
         messages: &msgs,
         tools: &[],
-        turn_start: 0,
+        thinking_from: 0,
         max_tokens: None,
     };
     assert!(

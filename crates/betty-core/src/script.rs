@@ -15,7 +15,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -141,7 +144,7 @@ pub struct SeenRequest {
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<String>,
-    pub turn_start: usize,
+    pub thinking_from: usize,
     pub max_tokens: Option<u32>,
 }
 
@@ -149,6 +152,7 @@ pub struct SeenRequest {
 pub struct ScriptedModel {
     replies: Mutex<VecDeque<ScriptReply>>,
     seen: Mutex<Vec<SeenRequest>>,
+    keeps_thinking: AtomicBool,
 }
 
 impl ScriptedModel {
@@ -156,7 +160,13 @@ impl ScriptedModel {
         Arc::new(ScriptedModel {
             replies: Mutex::new(replies.into()),
             seen: Mutex::new(Vec::new()),
+            keeps_thinking: AtomicBool::new(false),
         })
+    }
+
+    /// Be a model whose thinking from earlier turns is sent back.
+    pub fn keep_thinking(&self) {
+        self.keeps_thinking.store(true, Ordering::Relaxed);
     }
 
     /// Every request the model has been sent so far.
@@ -175,6 +185,10 @@ impl Model for ScriptedModel {
         "script"
     }
 
+    fn keeps_thinking(&self) -> bool {
+        self.keeps_thinking.load(Ordering::Relaxed)
+    }
+
     fn complete<'a>(
         &'a self,
         req: Request<'a>,
@@ -185,7 +199,7 @@ impl Model for ScriptedModel {
                 system: req.system.to_string(),
                 messages: req.messages.to_vec(),
                 tools: req.tools.iter().map(|t| t.name.clone()).collect(),
-                turn_start: req.turn_start,
+                thinking_from: req.thinking_from,
                 max_tokens: req.max_tokens,
             });
         }

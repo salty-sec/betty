@@ -166,7 +166,7 @@ async fn ask(
         system: "Be brief.",
         messages: history,
         tools,
-        turn_start: 0,
+        thinking_from: 0,
         max_tokens: Some(1000),
     };
     let r = client.call(req, &CallOptions::default(), &on_delta).await;
@@ -596,7 +596,7 @@ async fn parallel_tool_calls_turned_off_is_said_out_loud() {
             system: "",
             messages: &[Message::user("hi")],
             tools: &write_tool(),
-            turn_start: 0,
+            thinking_from: 0,
             max_tokens: None,
         },
         &CallOptions::default(),

@@ -240,7 +240,7 @@ api = "chat"
 base_url = "http://127.0.0.1:8080/v1"
 model = ""                # needed when the server has several models
 context = 65536           # the same number the server was started with
-send_thinking = true      # let the model see its own earlier thinking within a turn
+send_thinking = true      # let the model see its own earlier thinking
 # vision = true           # if the model can read pictures
 # api_key_env = "MY_KEY"  # the environment variable that holds the server's key, if it wants one
 ```

@@ -274,7 +274,7 @@ impl Message {
 
     /// Roughly how many characters this message adds to a request, in characters rather than bytes (so text in
     /// scripts that need several bytes a character isn't counted several times over). `with_thinking` says whether
-    /// the reply's thinking is sent: it is only sent back within the turn that wrote it.
+    /// the reply's thinking is sent, which it isn't always (see [`Request::thinking_from`](crate::Request)).
     pub fn approx_chars_sent(&self, with_thinking: bool) -> usize {
         let chars = |s: &str| s.chars().count();
         match self {

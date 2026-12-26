@@ -132,11 +132,18 @@ one, ignores it; its profile turns this off so Betty doesn't rely on it.
 **`parallel_tool_calls`** (default: true). Allow several tool calls in one reply. Betty sends the setting either
 way (`parallel_tool_calls: false` when it is off), because servers allow several calls unless told not to.
 
-**`send_thinking`** (default: false). Send the model's thinking from the current turn back to the server with each
-request, as `reasoning_content` in chat completions. Models that think between tool calls do better when they can see
+**`send_thinking`** (default: false). Send the model's thinking back to the server with each request, as `reasoning_content` in chat completions. Models that think between tool calls do better when they can see
 their earlier thinking, and local servers' chat templates use it, so the local profiles turn this on. Some cloud APIs
-reject the field, so it is off unless a profile turns it on. Thinking from earlier turns is never sent back: it was
-for the model's own use at the time, and sending it again only costs reading time.
+reject the field, so it is off unless a profile turns it on.
+
+**`keep_thinking`** (default: true in chat completions when `send_thinking` is on, false in the other two APIs). Send
+the thinking from earlier turns back as well, not only that of the turn being worked on. A server keeps what it has
+read of a conversation and reads on from there, but only as far as the new request is the same as the last. Leaving
+the thinking out when a new turn begins changes the conversation from the first reply of the turn before, so the
+server would read that whole turn again, which takes a minute or more for a long turn on a modest computer. The
+thinking takes room in the context, so Betty stops sending it once the conversation has to be shortened. What the model
+sees of it is up to its chat template: many leave out the thinking from before the last request, and with those this
+setting changes nothing. Set it to `false` for a model that does worse when it sees its old thinking.
 
 **`think_open_in_prompt`** (default: false). For models whose chat template opens a `<think>` block at the end of the
 prompt itself, so the reply starts inside it and only the closing `</think>` appears. Betty then treats everything up
