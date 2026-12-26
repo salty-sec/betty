@@ -218,7 +218,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(Cli::parse()))
+    let code = runtime.block_on(run(Cli::parse()));
+    // Everything a command had to finish is finished. Dropped in the usual way, the runtime would also wait for the
+    // thread that reads standard input, which ends only when the terminal or the app says something more.
+    runtime.shutdown_background();
+    code
 }
 
 async fn run(cli: Cli) -> ExitCode {
@@ -365,7 +369,7 @@ async fn run_script(args: ScriptArgs) -> ExitCode {
     });
     let (model, tools) = script.build();
     let sink: Arc<dyn betty_core::Sink> = if args.jsonl {
-        Arc::new(show::JsonLines)
+        Arc::new(show::JsonLines::default())
     } else {
         Arc::new(show::Terminal::default())
     };

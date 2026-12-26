@@ -185,8 +185,11 @@ pub async fn ask(args: AskArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let mut app = None;
     let sink: Arc<dyn Sink> = if args.jsonl {
-        Arc::new(show::JsonLines)
+        let lines = Arc::new(show::JsonLines::default());
+        app = Some(lines.clone());
+        lines
     } else {
         Arc::new(show::Terminal::default())
     };
@@ -531,7 +534,8 @@ pub async fn ask(args: AskArgs) -> ExitCode {
 
     // Ctrl-C stops the turn that is running; a second Ctrl-C while it is stopping ends the session, cleanly, so
     // background commands, the browser and VMs are stopped; a third leaves at once. SIGTERM and SIGHUP (the
-    // terminal closing) end the session cleanly too.
+    // terminal closing) end the session cleanly too, and so does an app that is gone: nobody sees what happens any
+    // more, and nobody could stop it.
     let quit = Arc::new(Quit::default());
     let watched = input.current.clone();
     let q = quit.clone();
@@ -582,6 +586,22 @@ pub async fn ask(args: AskArgs) -> ExitCode {
                 }
             });
         }
+    }
+
+    if let Some(app) = app {
+        let watched = input.current.clone();
+        let q = quit.clone();
+        tokio::spawn(async move {
+            // Again and again: a turn may be just about to start.
+            loop {
+                app.nobody_reads().await;
+                if let Ok(c) = watched.lock() {
+                    c.cancel();
+                }
+                q.ask();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
     }
 
     let mut session = Session {

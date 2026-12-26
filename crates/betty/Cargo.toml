@@ -27,5 +27,8 @@ serde_json.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "io-std", "sync"] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["poll"] }
+
 [lints]
 workspace = true

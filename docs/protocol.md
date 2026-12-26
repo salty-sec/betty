@@ -155,7 +155,9 @@ nothing gets done until it runs again; the same request can be made then.
 
 With `--jsonl`, Betty reads standard input one line at a time for the whole session. Each line is one JSON object
 with a `type`. A line that isn't a JSON object is taken as a request in plain words. When standard input ends, Betty
-finishes the turn that is running and ends the session.
+finishes the turn that is running and ends the session. When nobody reads her standard output any more, because the
+app has ended or the connection it came over was lost, she stops that turn and ends the session within a few seconds:
+nobody would see what she does. The conversation is in the session's log and can be carried on.
 
 **`request`**: something for the model to do.
 
