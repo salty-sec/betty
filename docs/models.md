@@ -275,7 +275,7 @@ The settings, all optional:
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `start` | none | The command line that starts the server. It runs with `sh -c` in `dir`, so `~`, `$VARIABLES`, `&&` and `.` work. Without one, Betty can't start the server, and the table only says how to wait for it. |
-| `stop` | none | A command line that stops the server. Without one, Betty stops a server it started by sending SIGTERM to the server's process group, then SIGKILL after `stop_grace`. A server Betty didn't start can only be stopped with a `stop` command. |
+| `stop` | none | A command line that stops the server. Without one, Betty stops a server it started by sending SIGTERM to the server's process group, then SIGKILL after `stop_grace`. A server Betty didn't start can only be stopped with a `stop` command. Betty then waits, for up to `stop_grace`, until nothing answers at its address any more. |
 | `dir` | your home folder | The folder the commands run in. `~` stands for your home folder. |
 | `health` | see below | How to tell that the server is ready: a path on the server (`/health`), a path under `base_url` (`models`), a full URL, or `tcp`, which only checks that something accepts a connection. Ready means an HTTP 2xx answer, unless it is JSON that says `"loading": true` or `"status": "loading"`. The profile's key goes with the check only when it is on the same server as `base_url`. |
 | `start_timeout` | 300 | Seconds to wait for the server to become ready after starting it. If it isn't ready by then, Betty stops the server it started, because a server that never became ready is only holding memory. |
