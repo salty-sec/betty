@@ -21,6 +21,7 @@ jobs:
   check:
     name: Format, lint, test (stable Rust, Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -60,6 +61,7 @@ jobs:
   oldest-rust:
     name: Build and test on the oldest supported Rust (1.88)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
@@ -71,6 +73,7 @@ jobs:
   conformance:
     name: Conformance checks against llama.cpp's server (tiny test model)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

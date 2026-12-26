@@ -2323,7 +2323,8 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         );
         // The next one works.
         assert_eq!(ask(&c).await.unwrap(), "hello");
-        let _ = c.server().unwrap().shutdown().await;
+        // A session like this one leaves its server running at the end.
+        c.server().unwrap().stop().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

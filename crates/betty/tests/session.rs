@@ -7,7 +7,8 @@ use std::{
     net::TcpListener,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 
 /// One scripted reply: text, or tool calls (name, arguments).
@@ -457,6 +458,128 @@ fn rewind_puts_files_back_and_resume_carries_the_session_on() {
 }
 
 #[test]
+fn sessions_started_in_the_same_second_are_kept_apart() {
+    let place = Place::new("same-second");
+    let logs = place.root.join("data/betty/sessions");
+    let read = |name: String| std::fs::read_to_string(logs.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    // Started together just after a second begins, they nearly always share it. On a slow machine they may not, so
+    // that is tried again until two did.
+    for round in 0..20 {
+        let words: Vec<String> = ["giraffe", "walrus", "pelican"]
+            .iter()
+            .map(|w| format!("{w}{round}"))
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_nanos(
+            1_000_000_000 - u64::from(now.subsec_nanos()),
+        ));
+        let ids: Vec<String> = std::thread::scope(|s| {
+            let sessions: Vec<_> = words
+                .iter()
+                .map(|word| {
+                    let place = &place;
+                    s.spawn(move || {
+                        let (url, _) = fake_server(vec![
+                            Reply::Calls(vec![
+                                ("notebook", json!({"action": "write", "text": word})),
+                                ("write", json!({"path": format!("{word}.txt"), "content": word})),
+                            ]),
+                            Reply::Says("Noted."),
+                        ]);
+                        let (events, err, code) =
+                            place.ask(&url, &["--yes"], &[request(&format!("the word is {word}"))]);
+                        assert_eq!(code, Some(0), "{err}");
+                        of_type(&events, "ready")[0]["session"].as_str().unwrap().to_string()
+                    })
+                })
+                .collect();
+            sessions.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+
+        // The log, the notebook and the record of changes each hold one session's words and nobody else's.
+        for (id, word) in ids.iter().zip(&words) {
+            let log = read(format!("{id}.jsonl"));
+            assert_eq!(log.matches("\"session\":{").count(), 1, "{log}");
+            assert!(log.contains(&format!("the word is {word}")), "{log}");
+            assert!(words.iter().all(|w| w == word || !log.contains(w.as_str())), "{log}");
+            assert_eq!(read(format!("{id}.notebook.md")).trim(), word);
+            let changes = read(format!("{id}.changes"));
+            assert_eq!(changes.matches("\"request\"").count(), 1, "{changes}");
+        }
+        let second = |id: &str| id[.."YYYYMMDD-HHMMSS".len()].to_string();
+        let Some(n) = (0..3).find(|&n| ids[n].len() > second(&ids[n]).len()) else {
+            continue;
+        };
+
+        // One whose name had to be told apart is carried on by its id, and it is that conversation.
+        let (url, seen) = fake_server(vec![Reply::Says("It is what you said.")]);
+        let (events, err, code) = place.ask(&url, &["--resume", &ids[n]], &[request("what was the word?")]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(of_type(&events, "ready")[0]["session"], ids[n].as_str());
+        let sent = seen.lock().unwrap()[0]["messages"].to_string();
+        for w in &words {
+            assert_eq!(sent.contains(&format!("the word is {w}")), *w == words[n], "{sent}");
+        }
+        // That made it the newest, so `last` is that one too.
+        let (url, _) = fake_server(vec![Reply::Says("Still.")]);
+        let (events, err, code) = place.ask(&url, &["--resume", "last"], &[request("sure?")]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(of_type(&events, "ready")[0]["session"], ids[n].as_str());
+        return;
+    }
+    panic!("no two sessions started in the same second in twenty tries");
+}
+
+#[test]
+fn a_log_with_an_old_name_is_carried_on() {
+    let place = Place::new("old-name");
+    let logs = place.root.join("data/betty/sessions");
+    std::fs::create_dir_all(&logs).unwrap();
+    // Two logs from the same second: one named as Betty always has, and one that found that name taken.
+    let write = |id: &str, word: &str, age: u64| {
+        let path = logs.join(format!("{id}.jsonl"));
+        let records = [
+            json!({"t": 0, "session": {"format": 2, "id": id, "cwd": place.project(), "model": "m",
+                                       "started": "20261220-035650"}}),
+            json!({"t": 1, "message": {"role": "user", "content": [{"type": "text", "text": word}]}}),
+            json!({"t": 2, "message": {"role": "assistant", "text": "Noted."}}),
+        ];
+        std::fs::write(&path, records.map(|r| format!("{r}\n")).concat()).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        path
+    };
+    let old = write("20261220-035650", "giraffe", 60);
+    write("20261220-035650-2", "walrus", 120);
+
+    // By its id, as the newest, and by its path.
+    for (n, which) in ["20261220-035650", "last", old.to_str().unwrap()].iter().enumerate() {
+        let (url, seen) = fake_server(vec![Reply::Says("Giraffe.")]);
+        let (events, err, code) = place.ask(&url, &["--resume", which], &[request("what was the word?")]);
+        assert_eq!(code, Some(0), "{which}: {err}");
+        assert_eq!(of_type(&events, "ready")[0]["session"], "20261220-035650", "{which}");
+        let sent = seen.lock().unwrap()[0]["messages"].to_string();
+        assert!(sent.contains("giraffe") && !sent.contains("walrus"), "{which}: {sent}");
+        // It went on in the same file.
+        let log = std::fs::read_to_string(&old).unwrap();
+        assert_eq!(log.matches("what was the word?").count(), n + 1, "{which}");
+    }
+    let count = std::fs::read_dir(&logs)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "jsonl"))
+        .count();
+    assert_eq!(count, 2, "no new log was started");
+}
+
+#[test]
 fn a_session_carried_on_goes_back_to_before_what_its_commands_did() {
     let place = Place::new("rewind-commands");
     let file = |name: &str| std::fs::read_to_string(place.project().join(name)).ok();
@@ -811,9 +934,13 @@ fn mcp_answers_initialize_and_lists_the_tools() {
 struct Live {
     child: std::process::Child,
     input: std::process::ChildStdin,
-    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+    lines: mpsc::Receiver<Value>,
     events: Vec<Value>,
 }
+
+/// How long a test waits for Betty's next event before it fails. Betty waits for as long as she has nothing to do, so
+/// a test that waited for an event that never comes would wait with her for ever.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 impl Live {
     fn start(place: &Place, url: &str) -> Live {
@@ -825,9 +952,16 @@ impl Live {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let _ = send.send(serde_json::from_str(&line.unwrap()).unwrap());
+            }
+        });
         Live {
             input: child.stdin.take().unwrap(),
-            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+            lines,
             child,
             events: Vec::new(),
         }
@@ -836,19 +970,26 @@ impl Live {
         writeln!(self.input, "{line}").unwrap();
     }
     fn until(&mut self, kind: &str) -> Value {
-        for line in self.lines.by_ref() {
-            let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        while let Ok(v) = self.lines.recv_timeout(PATIENCE) {
             self.events.push(v.clone());
             if v["type"] == kind {
                 return v;
             }
         }
+        let _ = self.child.kill();
         panic!("no {kind} came: {:#?}", self.events);
     }
     fn end(mut self) -> Vec<Value> {
         drop(self.input);
-        for line in self.lines.by_ref() {
-            self.events.push(serde_json::from_str(&line.unwrap()).unwrap());
+        loop {
+            match self.lines.recv_timeout(PATIENCE) {
+                Ok(v) => self.events.push(v),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    panic!("Betty didn't end with her input: {:#?}", self.events);
+                }
+            }
         }
         self.child.wait().unwrap();
         self.events
@@ -951,7 +1092,14 @@ fn a_message_that_came_during_a_failed_turn_goes_with_the_next_thing_sent() {
     let (url, seen) = fake_server(vec![Reply::Refuses(go.clone()), Reply::Says("Going on.")]);
     let mut live = Live::start(&place, &url);
     live.send(request("build it"));
+    // Betty looks for messages before each request to the model. Only once the server has this one can a message come
+    // too late to be part of it.
     live.until("turn_start");
+    let started = Instant::now();
+    while seen.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < PATIENCE, "the model server was never asked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     live.send(message("1", "and in blue"));
     std::thread::sleep(std::time::Duration::from_millis(300));
     std::fs::write(&go, "").unwrap();

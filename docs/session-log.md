@@ -3,7 +3,10 @@
 `betty ask` keeps a log of every session, in `~/.local/share/betty/sessions/` (or `$XDG_DATA_HOME/betty/sessions/`),
 unless it is told otherwise: `--log-dir DIR` puts the logs somewhere else and `--no-log` keeps none. `betty script`
 writes one only when given `--log-dir DIR`. Betty writes the log as the session goes: one JSON object per line, in a
-file named after the session, such as `20261220-035650.jsonl`. The log is how a session can be read back,
+file named after the session, such as `20261220-035650.jsonl`. The name is the time the session started, in UTC. When
+several sessions start in the same second, the first to claim the name gets it and the others become
+`20261220-035650-2`, `20261220-035650-3` and so on, so every session has a file of its own
+(`decisions/0021-every-session-has-a-log-of-its-own.md`). The log is how a session can be read back,
 carried on later and measured afterwards. Each record is written in one go, so a crash loses at most the line
 being written, and a log carried on after such a torn line starts its new records on a fresh line rather than running
 on from the torn one.
