@@ -108,7 +108,7 @@ pub fn messages(profile: &Profile, req: &Request<'_>) -> Vec<Value> {
                     json!(text)
                 };
                 msg.insert("content".into(), content);
-                if profile.send_thinking && i >= req.turn_start && !thinking.is_empty() {
+                if profile.send_thinking && i >= req.thinking_from && !thinking.is_empty() {
                     msg.insert("reasoning_content".into(), json!(thinking));
                 }
                 if !calls.is_empty() {
@@ -361,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_calls_go_back_byte_for_byte_and_thinking_only_from_this_turn() {
+    fn tool_calls_go_back_byte_for_byte_and_thinking_from_where_it_is_wanted() {
         let raw = "{\"path\": \"a.txt\",   \"content\": \"x\"}";
         let history = vec![
             Message::user("first"),
@@ -395,7 +395,7 @@ mod tests {
             system: "Be brief.",
             messages: &history,
             tools: &tools,
-            turn_start: 2,
+            thinking_from: 2,
             max_tokens: Some(100),
         };
         let mut p = profile();
@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(msgs[0], json!({"role": "system", "content": "Be brief."}));
         assert!(
             msgs[2].get("reasoning_content").is_none(),
-            "thinking from an earlier turn isn't sent"
+            "thinking from before isn't sent"
         );
         assert_eq!(msgs[4]["reasoning_content"], "new thoughts");
         assert_eq!(msgs[4]["content"], Value::Null);
@@ -444,7 +444,7 @@ mod tests {
             system: "",
             messages: &history,
             tools: &tools,
-            turn_start: 0,
+            thinking_from: 0,
             max_tokens: None,
         };
         let opts = CallOptions {

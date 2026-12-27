@@ -511,35 +511,63 @@ fn xml_calls(text: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
             }
             let value = value.strip_prefix('\n').unwrap_or(value);
             let value = value.strip_suffix('\n').unwrap_or(value);
-            let kind = schema
-                .and_then(|p| p.get(key))
-                .and_then(|p| p.get("type"))
-                .and_then(Value::as_str);
-            args.insert(key.to_string(), typed(value, kind));
+            let kinds = schema.and_then(|p| p.get(key)).map(kinds).unwrap_or_default();
+            args.insert(key.to_string(), typed(value, &kinds));
         }
         calls.push(ToolCall::new("", name, Value::Object(args)));
     }
     calls
 }
 
-/// A parameter's text, typed by what the tool's schema says it is.
-fn typed(value: &str, kind: Option<&str>) -> Value {
-    let parsed = || serde_json::from_str::<Value>(value.trim()).ok();
-    match kind {
-        Some("string") => Value::String(value.to_string()),
-        Some("integer" | "number") => parsed()
-            .filter(Value::is_number)
-            .unwrap_or_else(|| Value::String(value.to_string())),
-        Some("boolean") => match value.trim().to_ascii_lowercase().as_str() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            _ => Value::String(value.to_string()),
-        },
-        Some("object" | "array" | "null") => parsed().unwrap_or_else(|| Value::String(value.to_string())),
-        _ => parsed()
-            .filter(|v| !v.is_string())
-            .unwrap_or_else(|| Value::String(value.to_string())),
+/// The kinds of value a parameter's schema allows: its `type` (one, or a list), or those of its `anyOf` or `oneOf`,
+/// which is how an optional value is often written. Empty when the schema doesn't say.
+fn kinds(schema: &Value) -> Vec<&str> {
+    match schema.get("type") {
+        Some(Value::String(one)) => vec![one],
+        Some(Value::Array(several)) => several.iter().filter_map(Value::as_str).collect(),
+        _ => {
+            let choices = ["anyOf", "oneOf"]
+                .iter()
+                .find_map(|k| schema.get(k))
+                .and_then(Value::as_array);
+            let all: Vec<Vec<&str>> = choices.into_iter().flatten().map(kinds).collect();
+            // One choice that doesn't say what it is leaves everything open.
+            if all.iter().any(Vec::is_empty) {
+                vec![]
+            } else {
+                all.concat()
+            }
+        }
     }
+}
+
+/// A parameter's text as a value of one of the kinds the tool's schema allows. Text stays text wherever it may be
+/// text; it is read as something else only where it can't be, or where the schema doesn't say.
+fn typed(value: &str, kinds: &[&str]) -> Value {
+    let text = || Value::String(value.to_string());
+    let bare = value.trim();
+    let parsed = serde_json::from_str::<Value>(bare).ok();
+    let may_be = |kind: &str| kinds.contains(&kind);
+    if kinds.is_empty() {
+        return parsed.filter(|v| !v.is_string()).unwrap_or_else(text);
+    }
+    if may_be("null") && bare == "null" {
+        return Value::Null;
+    }
+    if may_be("string") {
+        return text();
+    }
+    if may_be("boolean") && ["true", "false"].contains(&bare.to_ascii_lowercase().as_str()) {
+        return Value::Bool(bare.eq_ignore_ascii_case("true"));
+    }
+    parsed
+        .filter(|v| match v {
+            Value::Number(_) => may_be("integer") || may_be("number"),
+            // A list or an object of the wrong kind says more as it is than as text.
+            Value::Object(_) | Value::Array(_) => may_be("object") || may_be("array"),
+            _ => false,
+        })
+        .unwrap_or_else(text)
 }
 
 /// A reply that is nothing but one call object naming a known tool.
@@ -712,6 +740,35 @@ mod tests {
         let text = "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"half of";
         let (_, calls) = extract_calls(text, &tools()).unwrap();
         assert!(calls[0].args_broken());
+    }
+
+    #[test]
+    fn optional_text_stays_text() {
+        let schema = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let read = |value: &str, s: &Value| typed(value, &kinds(s));
+        for optional in [
+            schema(r#"{"anyOf": [{"type": "string"}, {"type": "null"}], "default": null}"#),
+            schema(r#"{"oneOf": [{"type": "null"}, {"type": "string"}]}"#),
+            schema(r#"{"type": ["string", "null"]}"#),
+        ] {
+            assert_eq!(read("12345", &optional), "12345");
+            assert_eq!(read("true", &optional), "true");
+            assert_eq!(read("{\"a\": 1}", &optional), "{\"a\": 1}");
+            assert_eq!(read("null", &optional), Value::Null);
+        }
+        let number = schema(r#"{"anyOf": [{"type": "integer"}, {"type": "null"}]}"#);
+        assert_eq!(read("5", &number), 5);
+        assert_eq!(read("None of them", &number), "None of them");
+        let list = schema(r#"{"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]}"#);
+        assert_eq!(read("[\"a\"]", &list), json!(["a"]));
+        // Nothing said, or something this doesn't follow: read it as what it looks like, as before.
+        for open in [
+            schema("{}"),
+            schema(r##"{"anyOf": [{"$ref": "#/x"}, {"type": "null"}]}"##),
+        ] {
+            assert_eq!(read("5", &open), 5);
+            assert_eq!(read("five", &open), "five");
+        }
     }
 
     #[test]

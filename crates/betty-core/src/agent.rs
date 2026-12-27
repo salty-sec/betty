@@ -202,6 +202,9 @@ pub struct Agent {
     /// sends it, and so does a compaction or a question to the side, so the server sees the same thinking and
     /// server state as on the last call and its cached prefix still matches.
     turn_start: usize,
+    /// From where on thinking is still sent to a model that keeps it ([`Model::keeps_thinking`]): it goes when the
+    /// conversation is shortened, which breaks the server's cached prefix anyway.
+    kept_from: usize,
     /// The person's request for the current turn, exactly as it came (text and pictures), so a summary made partway
     /// through the turn carries it word for word however many times the conversation is compacted.
     open_request: Vec<Part>,
@@ -283,6 +286,7 @@ impl Agent {
             recount: false,
             requests: Vec::new(),
             turn_start: 0,
+            kept_from: 0,
             open_request: Vec::new(),
             told: Vec::new(),
             mail: None,
@@ -442,6 +446,7 @@ impl Agent {
             }
         }
         self.turn_start = self.requests.last().map_or(self.history.len(), |(i, _)| *i);
+        self.kept_from = 0;
         self.last_prompt_tokens = 0;
         self.sent_len = 0;
         self.recount = true;
@@ -510,6 +515,7 @@ impl Agent {
         self.recount = true;
         self.sent_len = self.sent_len.min(index);
         self.turn_start = self.turn_start.min(index);
+        self.kept_from = self.kept_from.min(index);
         self.trimmed_to = None;
         self.compact_futile = false;
         self.sink.emit(Event::Rewound {
@@ -678,7 +684,7 @@ impl Agent {
                     system: &self.system,
                     messages: &self.history,
                     tools: &self.specs,
-                    turn_start: self.turn_start,
+                    thinking_from: self.thinking_from(),
                     max_tokens: Some(max_tokens),
                 };
                 let result = tokio::select! {
@@ -849,7 +855,7 @@ impl Agent {
             system: &self.system,
             messages: &messages,
             tools: &self.specs,
-            turn_start: self.turn_start.min(self.history.len()),
+            thinking_from: self.thinking_from().min(self.history.len()),
             max_tokens: Some(limit),
         };
         let quiet = |_: Delta| {};
@@ -1177,8 +1183,8 @@ impl Agent {
 
     /// The prompt's size in tokens as the next request would send it: the server's own count from the last call
     /// plus an estimate (about four characters a token) for what has been added since. Before the first call, or
-    /// after the conversation changed in place, it is estimated from scratch. Thinking from before the current turn
-    /// isn't counted, because it isn't sent back.
+    /// after the conversation changed in place, it is estimated from scratch. Thinking that isn't sent back isn't
+    /// counted.
     pub fn prompt_estimate(&self) -> u64 {
         let fresh = self.last_prompt_tokens == 0 || self.recount;
         let start = if fresh {
@@ -1189,7 +1195,7 @@ impl Agent {
         let added: usize = self.history[start..]
             .iter()
             .enumerate()
-            .map(|(k, m)| m.approx_chars_sent(start + k >= self.turn_start))
+            .map(|(k, m)| m.approx_chars_sent(start + k >= self.thinking_from()))
             .sum();
         let base = if fresh {
             self.opening_tokens() as u64
@@ -1197,6 +1203,40 @@ impl Agent {
             self.last_prompt_tokens
         };
         base + (added as f64 * self.density / 4.0).ceil() as u64
+    }
+
+    /// From where on in the conversation the model's thinking goes back with its replies.
+    fn thinking_from(&self) -> usize {
+        if self.model.keeps_thinking() {
+            self.kept_from.min(self.turn_start)
+        } else {
+            self.turn_start
+        }
+    }
+
+    /// About how many tokens the thinking from before this turn takes, where it is sent.
+    fn old_thinking(&self) -> u64 {
+        let old = self.thinking_from()..self.turn_start.min(self.history.len());
+        let chars: usize = self.history[old]
+            .iter()
+            .map(|m| m.approx_chars_sent(true) - m.approx_chars_sent(false))
+            .sum();
+        (chars as f64 * self.density / 4.0) as u64
+    }
+
+    /// Stop sending the thinking from before this turn. Returns about how many tokens that saves.
+    fn drop_old_thinking(&mut self) -> u64 {
+        let saved = self.old_thinking();
+        self.kept_from = self.turn_start;
+        self.recount |= saved > 0;
+        saved
+    }
+
+    /// The conversation's size in characters, as it is sent.
+    fn chars_sent(&self) -> usize {
+        let from = self.thinking_from();
+        let sent = self.history.iter().enumerate();
+        sent.map(|(k, m)| m.approx_chars_sent(k >= from)).sum()
     }
 
     /// Whether Betty may shorten this conversation by itself: the context's size is known, and trimming or
@@ -1217,7 +1257,7 @@ impl Agent {
         });
         // What was added since the last count is what was estimated too low.
         self.density = (self.density * 1.25).min(2.0);
-        let before: usize = self.history.iter().map(Message::approx_chars).sum();
+        let before = self.chars_sent();
         if refused == 1 {
             self.trimmed_to = None;
             let context = self.limits.context_tokens.unwrap_or(0);
@@ -1233,10 +1273,10 @@ impl Agent {
                 }
             }
         }
-        if refused > 1 || self.history.iter().map(Message::approx_chars).sum::<usize>() >= before {
+        if refused > 1 || self.chars_sent() >= before {
             self.leave_out_older(true).await;
         }
-        self.history.iter().map(Message::approx_chars).sum::<usize>() < before
+        self.chars_sent() < before
     }
 
     /// The room to set aside for a summary (thinking and all) in a context of this size.
@@ -1270,8 +1310,11 @@ impl Agent {
             let due = self.trimmed_to.is_none_or(|t| estimate >= t + tokens_at(gap));
             // Only a sweep that cut something broke the server's cache; one that found nothing to cut tries again
             // on the next step, when this step's results have become old output.
-            if share(estimate) >= at && due && self.trim_sweep(Some(tokens_at(target)), false) > 0 {
-                self.trimmed_to = Some(self.prompt_estimate());
+            if share(estimate) >= at && due {
+                let thinking = self.old_thinking() > 0;
+                if self.trim_sweep(Some(tokens_at(target)), false) > 0 || thinking {
+                    self.trimmed_to = Some(self.prompt_estimate());
+                }
             }
         }
 
@@ -1350,8 +1393,8 @@ impl Agent {
         self.trim_sweep(None, false)
     }
 
-    /// Cut long tool results down to `trim_keep` characters, oldest first, until the prompt is estimated at
-    /// `target` tokens or under (all of them, with no target). The latest reply's results are what the model is
+    /// Stop sending the thinking from earlier turns, then cut long tool results down to `trim_keep` characters, oldest
+    /// first, until the prompt is estimated at `target` tokens or under (all of them, with no target). The latest reply's results are what the model is
     /// working with right now, so they are left whole unless `include_latest`. A sweep that cut anything is reported
     /// as a `trimmed` event and written to the session log as a `reset`, so a carried-on session sees the same
     /// shortened conversation. Returns how many results were cut.
@@ -1366,6 +1409,7 @@ impl Agent {
                 .unwrap_or(0)
         };
         let estimate = self.prompt_estimate();
+        let estimate = estimate.saturating_sub(self.drop_old_thinking());
         let (results, saved) = clip_results(&mut self.history[..end], keep, estimate, target);
         if results > 0 {
             self.recount = true;
@@ -1392,22 +1436,25 @@ impl Agent {
         done
     }
 
-    /// The conversation as the compaction request sends it, where the current turn starts in it, its estimated size
-    /// in tokens, and whether it had to be shortened. It is the conversation as it stands, so the server reads only
-    /// the request for the summary, unless that would leave less than `room` tokens for the summary. Then a copy is
-    /// shortened: tool results are cut down, oldest first, and if that isn't enough the oldest exchanges, or the oldest
-    /// steps of one long turn, are left out.
+    /// The conversation as the compaction request sends it, from where on it carries the model's thinking, its
+    /// estimated size in tokens, and whether it had to be shortened. It is the conversation as it stands, so the server
+    /// reads only the request for the summary, unless that would leave less than `room` tokens for the summary. Then a
+    /// copy is shortened: the thinking from earlier turns goes, tool results are cut down, oldest first, and if that
+    /// isn't enough the oldest exchanges, or the oldest steps of one long turn, are left out.
     fn compaction_messages(&self, estimate: u64, room: u64) -> (Vec<Message>, usize, u64, bool) {
         let mut messages = self.history.clone();
         let Some(context) = self.limits.context_tokens.filter(|c| *c > 0) else {
-            return (messages, self.turn_start, estimate, false);
+            return (messages, self.thinking_from(), estimate, false);
         };
         let need = COMPACT_ASK_TOKENS + room + u64::from(self.limits.reply_margin);
         let limit = context.saturating_sub(need);
         if estimate <= limit {
-            return (messages, self.turn_start, estimate, false);
+            return (messages, self.thinking_from(), estimate, false);
         }
-        let mut tokens = estimate;
+        let mut tokens = estimate.saturating_sub(self.old_thinking());
+        if tokens <= limit {
+            return (messages, self.turn_start, tokens, false);
+        }
         let mut changed = false;
         let first = self.limits.trim_keep.max(200);
         for keep in [first, first.min(300)] {
@@ -1420,7 +1467,7 @@ impl Agent {
         }
         // Leave out the oldest exchanges, each up to the next user message, so the copy still starts where a
         // conversation can start and every call keeps its result.
-        let mut turn_start = self.turn_start;
+        let mut thinking_from = self.turn_start;
         while tokens > limit {
             let next =
                 |m: &[Message], from: usize, f: fn(&Message) -> bool| m.iter().skip(from).position(f).map(|p| p + from);
@@ -1437,16 +1484,16 @@ impl Agent {
             let chars: usize = messages[cut.clone()]
                 .iter()
                 .enumerate()
-                .map(|(k, m)| m.approx_chars_sent(cut.start + k >= turn_start))
+                .map(|(k, m)| m.approx_chars_sent(cut.start + k >= thinking_from))
                 .sum();
             if cut.start == 0 {
-                turn_start = turn_start.saturating_sub(cut.end);
+                thinking_from = thinking_from.saturating_sub(cut.end);
             }
             messages.drain(cut);
             tokens = tokens.saturating_sub((chars as f64 * self.density / 4.0) as u64);
             changed = true;
         }
-        (messages, turn_start, tokens, changed)
+        (messages, thinking_from, tokens, changed)
     }
 
     async fn compact_inner(
@@ -1471,7 +1518,7 @@ impl Agent {
         // sends less of the conversation and so leaves twice the room.
         for attempt in 1..=2 {
             let room = context.map_or(0, |c| (Self::summary_room(c) * attempt).min(c / 2));
-            let (messages, turn_start, sent, shortened) = self.compaction_messages(before, room);
+            let (messages, thinking_from, sent, shortened) = self.compaction_messages(before, room);
             let mut ask = ask.clone();
             if shortened {
                 ask.push_str(&format!("\n\n{COMPACT_SHORTENED}"));
@@ -1479,7 +1526,7 @@ impl Agent {
             if attempt > 1 {
                 ask.push_str(&format!("\n\n{COMPACT_AGAIN}"));
             }
-            match self.ask_for_summary(cancel, messages, turn_start, sent, ask).await {
+            match self.ask_for_summary(cancel, messages, thinking_from, sent, ask).await {
                 Asked::Stopped => {
                     self.stopped_compacting();
                     return Ok(false);
@@ -1538,7 +1585,7 @@ impl Agent {
         &mut self,
         cancel: &Cancel,
         mut messages: Vec<Message>,
-        turn_start: usize,
+        thinking_from: usize,
         sent: u64,
         ask: String,
     ) -> Asked {
@@ -1553,14 +1600,14 @@ impl Agent {
                 sink.emit(Event::Thinking { delta });
             }
         };
-        // The same turn start as the last request, so the server sees the same thinking and server state it saw
-        // then: anything else breaks its cached prefix, and Anthropic refuses a tool-use reply stripped of its
+        // Thinking from the same place on as in the last request, so the server sees the same thinking and server
+        // state it saw then: anything else breaks its cached prefix, and Anthropic refuses a tool-use reply stripped of its
         // signed thinking.
         let req = Request {
             system: &self.system,
             messages: &messages,
             tools: &self.specs,
-            turn_start,
+            thinking_from,
             max_tokens: Some(room),
         };
         let result = tokio::select! {
@@ -1593,6 +1640,7 @@ impl Agent {
             return false;
         };
         let before = self.prompt_estimate();
+        self.drop_old_thinking();
         let budget = (context / 2).saturating_sub(self.opening_tokens() as u64 + COMPACT_ASK_TOKENS);
         let size =
             |m: &Message, k: usize| (m.approx_chars_sent(k >= self.turn_start) as f64 * self.density / 4.0) as u64;
@@ -1630,6 +1678,7 @@ impl Agent {
             .await;
         if let Some(at) = keeps_turn {
             self.turn_start = at;
+            self.kept_from = at;
         }
         matches!(ok, Ok(true))
     }
@@ -1703,6 +1752,7 @@ impl Agent {
         self.recount = true;
         self.sent_len = 0;
         self.turn_start = 0;
+        self.kept_from = 0;
         self.trimmed_to = None;
         if let Some(log) = &mut self.log {
             log.reset("compacted", &self.history);

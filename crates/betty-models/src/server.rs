@@ -469,6 +469,23 @@ impl ServerKeeper {
         ok
     }
 
+    /// Whether anything is there at the server's address, also one that is still loading or on its way out. Unlike
+    /// [`healthy`](Self::healthy), this doesn't count as the server being seen at work.
+    async fn still_there(&self) -> bool {
+        match &self.health {
+            Health::Tcp(addr) => {
+                let connect = tokio::net::TcpStream::connect(addr.as_str());
+                matches!(tokio::time::timeout(PROBE_TIMEOUT, connect).await, Ok(Ok(_)))
+            }
+            // Something that takes the connection and then doesn't answer is there too. A proxy in front of it says
+            // 502 or 504 once it is gone.
+            Health::Get { url, .. } => match self.http.get(url).timeout(PROBE_TIMEOUT).send().await {
+                Ok(resp) => !matches!(resp.status().as_u16(), 502 | 504),
+                Err(e) => !e.is_connect(),
+            },
+        }
+    }
+
     /// What the server is doing now.
     pub async fn status(&self) -> ServerStatus {
         let answering = self.healthy().await;
@@ -811,6 +828,20 @@ impl ServerKeeper {
                 Ok(())
             }
         } else {
+            // Nothing here says which process it is, only whether it still answers. A stop command that merely asks
+            // it to end returns before it has: starting it again now would find the old one and take it for ready.
+            let deadline = Instant::now() + grace;
+            let mut there = self.still_there().await;
+            while there && Instant::now() < deadline {
+                tokio::time::sleep(POLL).await;
+                there = self.still_there().await;
+            }
+            if there {
+                done.push(format!(
+                    "but something still answers at its address after {} seconds",
+                    grace.as_secs()
+                ));
+            }
             Ok(())
         };
         self.finish_stop();
@@ -1727,7 +1758,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             system: "",
             messages: &messages,
             tools: &[],
-            turn_start: 0,
+            thinking_from: 0,
             max_tokens: Some(16),
         };
         c.complete(req, &|_| {}).await.map(|r| r.text)
@@ -1743,6 +1774,69 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             Ok(stat) => !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'),
             Err(_) => false,
         }
+    }
+
+    /// The stand-in server, started by hand: it takes a moment to end when it is asked to.
+    fn started_by_hand(dir: &Path, port: u16) -> std::process::Child {
+        let slow = format!(
+            "import os, signal, threading, time\n\
+             def bye(*_): threading.Thread(target=lambda: (time.sleep(1), os._exit(0))).start()\n\
+             signal.signal(signal.SIGTERM, bye)\n{FAKE}"
+        );
+        std::fs::write(dir.join("slow.py"), slow).unwrap();
+        let child = std::process::Command::new("python3")
+            .args(["slow.py", &port.to_string()])
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::fs::write(dir.join("pid"), child.id().to_string()).unwrap();
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_waits_for_a_server_started_by_hand_to_be_gone() {
+        if !have_python() {
+            return;
+        }
+        let (dir, port) = setup("by-hand");
+        let mut old = started_by_hand(&dir, port);
+        let p = profile(
+            &dir,
+            port,
+            &format!("{}stop = \"kill $(cat pid) || true\"\n", start_line(port)),
+        );
+        let (c, _) = client(p);
+        let server = c.server().unwrap();
+        server.restart().await.unwrap();
+        old.wait().unwrap();
+        // The one that answers now is the new one.
+        assert!(server.started_by_betty());
+        assert_eq!(ask(&c).await.unwrap(), "hello");
+        server.stop().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_command_that_stops_nothing_is_told() {
+        if !have_python() {
+            return;
+        }
+        let (dir, port) = setup("not-stopped");
+        let mut old = started_by_hand(&dir, port);
+        let p = profile(&dir, port, "stop = \"true\"\n");
+        let (c, _) = client(p);
+        let said = c.server().unwrap().stop().await.unwrap();
+        assert!(said.contains("still answers at its address"), "{said}");
+        old.kill().unwrap();
+        old.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

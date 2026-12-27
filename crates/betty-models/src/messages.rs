@@ -8,8 +8,8 @@
 //!
 //! - **Thinking signatures.** When a model thinks before calling a tool, Anthropic's API wants that thinking sent back,
 //!   with the signature it came with, on the next request of the same turn. Betty keeps the thinking blocks exactly as
-//!   they arrived in the reply's `server_state` and sends them back untouched. Thinking from earlier turns isn't sent;
-//!   the API drops it anyway.
+//!   they arrived in the reply's `server_state` and sends them back untouched. Thinking from earlier turns isn't sent
+//!   unless the profile says so (`keep_thinking`).
 //! - **Prompt caching.** Anthropic's cloud API caches only what a request marks with `cache_control`. With
 //!   `cache_marks` on, Betty marks the system prompt, the last tool and the newest message, so each request reads the
 //!   conversation so far from cache. Local servers cache by themselves and need no marks.
@@ -186,7 +186,7 @@ pub fn messages(req: &Request<'_>, vision: bool) -> Vec<Value> {
                 ..
             } => {
                 let mut blocks = Vec::new();
-                if i >= req.turn_start
+                if i >= req.thinking_from
                     && let Some(kept) = server_state
                         .as_ref()
                         .and_then(|s| s.get(STATE_KEY))
@@ -474,7 +474,7 @@ mod tests {
             system: "sys",
             messages: &history,
             tools: &tools,
-            turn_start: 0,
+            thinking_from: 0,
             max_tokens: Some(50),
         };
         let mut profile = Profile::builtin("anthropic").unwrap();
@@ -508,7 +508,7 @@ mod tests {
             system: "",
             messages: &history,
             tools: &tools,
-            turn_start: 0,
+            thinking_from: 0,
             max_tokens: Some(max),
         };
         let opts = CallOptions::default();

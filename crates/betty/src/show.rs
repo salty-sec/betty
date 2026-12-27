@@ -6,18 +6,66 @@
 use betty_core::{Event, LeftAlone, PutBack, Sink, tool::clip_middle};
 use std::{
     io::Write,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
+use tokio::sync::Notify;
 
 /// One JSON object per event, one per line, on standard output.
-pub struct JsonLines;
+#[derive(Default)]
+pub struct JsonLines {
+    /// Told whenever an event couldn't be written.
+    lost: Arc<Notify>,
+}
+
+impl JsonLines {
+    /// Waits until nobody reads the events any more: the app has ended, or the connection it came over was lost. It
+    /// finds out within a second, also while there is nothing to tell the app. Waited for again, it returns again.
+    pub fn nobody_reads(&self) -> impl Future<Output = ()> + Send + use<> {
+        let lost = self.lost.clone();
+        async move {
+            loop {
+                tokio::select! {
+                    () = lost.notified() => return,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                if reader_gone() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Whether the other end of standard output is closed.
+#[cfg(unix)]
+fn reader_gone() -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+    let out = std::io::stdout();
+    // Asked for nothing, poll still tells of an end that is closed.
+    let mut fds = [PollFd::new(out.as_fd(), PollFlags::empty())];
+    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|n| n > 0)
+        && fds[0]
+            .revents()
+            .is_some_and(|r| r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP))
+}
+
+#[cfg(not(unix))]
+fn reader_gone() -> bool {
+    false
+}
 
 impl Sink for JsonLines {
     fn emit(&self, event: Event) {
         if let Ok(line) = serde_json::to_string(&event) {
             let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
+            if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+                self.lost.notify_one();
+            }
         }
     }
 }

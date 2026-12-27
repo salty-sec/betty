@@ -298,15 +298,15 @@ async fn the_compaction_request_matches_the_last_request_plus_what_followed() {
     a.turn("read it", &Cancel::new()).await.unwrap();
     let seen = model.seen();
     let (last, compaction) = (&seen[1], &seen[2]);
-    assert_eq!(last.turn_start, 2);
+    assert_eq!(last.thinking_from, 2);
     assert_eq!(
-        compaction.turn_start, last.turn_start,
+        compaction.thinking_from, last.thinking_from,
         "the same thinking is sent as last time"
     );
     assert_eq!(&compaction.messages[..last.messages.len()], &last.messages[..]);
     // What followed the last request: the reply, its result, then the request for the summary.
     assert_eq!(compaction.messages.len(), last.messages.len() + 3);
-    assert_eq!(seen[3].turn_start, 0);
+    assert_eq!(seen[3].thinking_from, 0);
 }
 
 // 4. More than one compaction in a turn.
@@ -803,7 +803,7 @@ async fn a_question_to_the_side_leaves_the_conversation_and_log_alone() {
     let seen = model.seen();
     let (last, aside) = (&seen[1], &seen[2]);
     assert_eq!(aside.tools, last.tools, "the same tools, so the cached prefix matches");
-    assert_eq!(aside.turn_start, last.turn_start);
+    assert_eq!(aside.thinking_from, last.thinking_from);
     assert_eq!(&aside.messages[..before.len()], &before[..]);
     assert!(matches!(
         aside.messages.last(),
@@ -840,4 +840,66 @@ async fn a_question_to_the_side_can_be_stopped() {
     assert!(a.ask_aside("done?", 100, &cancel).await.is_err());
     assert!(cancel.is_cancelled());
     assert_eq!(a.history().len(), 2);
+}
+
+// Thinking from earlier turns, for a model that keeps it.
+
+fn thinks(reply: ScriptReply, thinking: &str) -> ScriptReply {
+    ScriptReply {
+        thinking: thinking.into(),
+        ..reply
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_its_thinking_gets_the_same_conversation_in_the_next_turn() {
+    let replies = || {
+        vec![
+            thinks(probe_call(json!({})), "look first"),
+            ScriptReply::says("one"),
+            ScriptReply::says("two"),
+        ]
+    };
+    for keeps in [true, false] {
+        let (mut a, model, _) = agent(replies(), vec![Probe::new("contents")]);
+        if keeps {
+            model.keep_thinking();
+        }
+        a.turn("first", &Cancel::new()).await.unwrap();
+        a.turn("second", &Cancel::new()).await.unwrap();
+        let from: Vec<usize> = model.seen().iter().map(|s| s.thinking_from).collect();
+        assert_eq!(from, if keeps { [0, 0, 0] } else { [0, 0, 4] });
+    }
+}
+
+#[tokio::test]
+async fn old_thinking_goes_first_when_room_is_needed_and_stays_away() {
+    let long = "thought ".repeat(3_000);
+    let output = "x".repeat(4_000);
+    let replies = vec![
+        // About 6,000 tokens of thinking and 1,000 of output.
+        thinks(probe_call(json!({})), &long),
+        with_prompt(ScriptReply::says("one"), 7_200),
+        with_prompt(probe_call(json!({"n": 2})), 7_300),
+        ScriptReply::says("two"),
+        ScriptReply::says("three"),
+    ];
+    let (a, model, sink) = agent(replies, vec![Probe::new(&output)]);
+    model.keep_thinking();
+    let mut a = a.with_limits(Limits {
+        context_tokens: Some(16_000),
+        trim_at: Some(0.5),
+        ..Limits::default()
+    });
+    a.turn("first", &Cancel::new()).await.unwrap();
+    a.turn("second", &Cancel::new()).await.unwrap();
+    assert!(a.prompt_estimate() < 4_000, "{}", a.prompt_estimate());
+    a.turn("third", &Cancel::new()).await.unwrap();
+    let seen = model.seen();
+    let from: Vec<usize> = seen.iter().map(|s| s.thinking_from).collect();
+    // Past the limit in the middle of the second turn: only that turn's thinking is sent from there on.
+    assert_eq!(from, [0, 0, 0, 4, 4]);
+    // That made room enough, so no output was cut.
+    assert!(tool_outputs(&seen[4].messages).iter().all(|o| o.len() == output.len()));
+    assert!(!sink.events().iter().any(|e| matches!(e, Event::Trimmed { .. })));
 }

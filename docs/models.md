@@ -132,11 +132,18 @@ one, ignores it; its profile turns this off so Betty doesn't rely on it.
 **`parallel_tool_calls`** (default: true). Allow several tool calls in one reply. Betty sends the setting either
 way (`parallel_tool_calls: false` when it is off), because servers allow several calls unless told not to.
 
-**`send_thinking`** (default: false). Send the model's thinking from the current turn back to the server with each
-request, as `reasoning_content` in chat completions. Models that think between tool calls do better when they can see
+**`send_thinking`** (default: false). Send the model's thinking back to the server with each request, as `reasoning_content` in chat completions. Models that think between tool calls do better when they can see
 their earlier thinking, and local servers' chat templates use it, so the local profiles turn this on. Some cloud APIs
-reject the field, so it is off unless a profile turns it on. Thinking from earlier turns is never sent back: it was
-for the model's own use at the time, and sending it again only costs reading time.
+reject the field, so it is off unless a profile turns it on.
+
+**`keep_thinking`** (default: true in chat completions when `send_thinking` is on, false in the other two APIs). Send
+the thinking from earlier turns back as well, not only that of the turn being worked on. A server keeps what it has
+read of a conversation and reads on from there, but only as far as the new request is the same as the last. Leaving
+the thinking out when a new turn begins changes the conversation from the first reply of the turn before, so the
+server would read that whole turn again, which takes a minute or more for a long turn on a modest computer. The
+thinking takes room in the context, so Betty stops sending it once the conversation has to be shortened. What the model
+sees of it is up to its chat template: many leave out the thinking from before the last request, and with those this
+setting changes nothing. Set it to `false` for a model that does worse when it sees its old thinking.
 
 **`think_open_in_prompt`** (default: false). For models whose chat template opens a `<think>` block at the end of the
 prompt itself, so the reply starts inside it and only the closing `</think>` appears. Betty then treats everything up
@@ -275,7 +282,7 @@ The settings, all optional:
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `start` | none | The command line that starts the server. It runs with `sh -c` in `dir`, so `~`, `$VARIABLES`, `&&` and `.` work. Without one, Betty can't start the server, and the table only says how to wait for it. |
-| `stop` | none | A command line that stops the server. Without one, Betty stops a server it started by sending SIGTERM to the server's process group, then SIGKILL after `stop_grace`. A server Betty didn't start can only be stopped with a `stop` command. |
+| `stop` | none | A command line that stops the server. Without one, Betty stops a server it started by sending SIGTERM to the server's process group, then SIGKILL after `stop_grace`. A server Betty didn't start can only be stopped with a `stop` command. Betty then waits, for up to `stop_grace`, until nothing answers at its address any more. |
 | `dir` | your home folder | The folder the commands run in. `~` stands for your home folder. |
 | `health` | see below | How to tell that the server is ready: a path on the server (`/health`), a path under `base_url` (`models`), a full URL, or `tcp`, which only checks that something accepts a connection. Ready means an HTTP 2xx answer, unless it is JSON that says `"loading": true` or `"status": "loading"`. The profile's key goes with the check only when it is on the same server as `base_url`. |
 | `start_timeout` | 300 | Seconds to wait for the server to become ready after starting it. If it isn't ready by then, Betty stops the server it started, because a server that never became ready is only holding memory. |

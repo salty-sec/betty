@@ -100,7 +100,7 @@ async fn a_message_reaches_the_model_with_its_next_step() {
     assert!(last.came_while_working() && !last.is_request());
     assert_eq!(last.user_text(), "8 stop and hand it over");
     // The thinking of the turn so far still goes back: this is no new request.
-    assert_eq!(seen[2].turn_start, 0);
+    assert_eq!(seen[2].thinking_from, 0);
     assert_eq!(a.requests(), ["build it"]);
 
     let events = sink.events();

@@ -1057,6 +1057,61 @@ fn a_message_reaches_the_model_while_it_works() {
     assert!(system.contains(mark), "{mark} isn't explained in {system}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_session_told_to_end_does_so_while_its_input_is_open() {
+    let place = Place::new("told-to-end");
+    let mut child = place
+        .betty()
+        .args(["ask", "--url", "http://127.0.0.1:9/v1", "--model", "m", "--jsonl"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(events.any(|l| l.unwrap().contains("\"ready\"")));
+    let told = Command::new("kill").arg(child.id().to_string()).status().unwrap();
+    assert!(told.success());
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(started.elapsed() < PATIENCE, "it waits for more input");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_app_that_is_gone_ends_the_session_and_what_it_runs() {
+    let place = Place::new("app-gone");
+    let work = json!({"command": "while :; do echo step >> steps.txt; sleep 0.05; done", "timeout": 60});
+    let (url, seen) = fake_server(vec![Reply::Calls(vec![("bash", work)]), Reply::Says("Done.")]);
+    let mut child = place
+        .betty()
+        .args(["ask", "--url", &url, "--model", "m", "--jsonl", "--yes"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Its input stays open: over a lost connection nothing says that no more is coming.
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{}", request("work")).unwrap();
+    let mut events = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(events.any(|l| l.unwrap().contains("\"tool_call\"")));
+    drop(events);
+
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(started.elapsed() < PATIENCE, "it went on without its app");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let steps = || std::fs::read_to_string(place.project().join("steps.txt")).unwrap_or_default();
+    let then = steps();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(steps(), then, "the command went on");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the model was asked again");
+}
+
 #[test]
 fn in_the_terminal_nothing_is_said_of_messages_that_cannot_come() {
     let place = Place::new("no-messages");

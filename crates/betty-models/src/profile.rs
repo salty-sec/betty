@@ -98,11 +98,16 @@ pub struct Profile {
     /// Send `parallel_tool_calls: true`, allowing several tool calls in one reply.
     #[serde(default = "yes")]
     pub parallel_tool_calls: bool,
-    /// Send the model's thinking from the current turn back to the server (as `reasoning_content` in chat
-    /// completions). Models that think between tool calls do better with it, and local servers' chat templates use
+    /// Send the model's thinking back to the server with its replies (as `reasoning_content` in chat completions).
+    /// Models that think between tool calls do better with it, and local servers' chat templates use
     /// it; some cloud APIs reject the field, so it is off unless a profile turns it on.
     #[serde(default)]
     pub send_thinking: bool,
+    /// Send thinking from earlier turns too, not only from the current one, until the conversation has to be
+    /// shortened. When it isn't set, it is on in chat completions for a profile that sends thinking, and off in the
+    /// other two APIs. See [`Profile::keeps_thinking`].
+    #[serde(default)]
+    pub keep_thinking: Option<bool>,
     /// The model's chat template opens a `<think>` block at the end of the prompt itself, so the reply starts inside
     /// it and only the closing `</think>` appears in the text.
     #[serde(default)]
@@ -483,6 +488,15 @@ impl Profile {
         host == "localhost" || host == "::1" || host.starts_with("127.") || host == "0.0.0.0"
     }
 
+    /// Whether thinking from earlier turns is sent as well. A local server reads again whatever comes after the first
+    /// change in the prompt, and leaving that thinking out is such a change, a whole turn back.
+    pub fn keeps_thinking(&self) -> bool {
+        match self.api {
+            Api::Chat => self.send_thinking && self.keep_thinking.unwrap_or(true),
+            Api::Messages | Api::Responses => self.keep_thinking.unwrap_or(false),
+        }
+    }
+
     fn check(&self) -> Result<(), ProfileError> {
         let url = self.base_url.trim();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -590,6 +604,23 @@ pub(crate) fn merge(body: &mut Map<String, Value>, extra: &Map<String, Value>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn thinking_is_kept_where_it_is_sent_unless_the_profile_says_otherwise() {
+        let keeps = |api: &str, more: &str| {
+            let text =
+                format!("name = \"x\"\napi = \"{api}\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n{more}");
+            Profile::from_toml(&text, "test").unwrap().keeps_thinking()
+        };
+        assert!(!keeps("chat", ""));
+        assert!(keeps("chat", "send_thinking = true"));
+        assert!(!keeps("chat", "send_thinking = true\nkeep_thinking = false"));
+        assert!(!keeps("chat", "keep_thinking = true"));
+        for api in ["messages", "responses"] {
+            assert!(!keeps(api, "send_thinking = true"));
+            assert!(keeps(api, "keep_thinking = true"));
+        }
+    }
 
     #[test]
     fn every_builtin_profile_parses() {

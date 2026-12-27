@@ -500,8 +500,8 @@ async fn each_turn_says_where_it_began() {
     run.agent.turn("first", &Cancel::new()).await.unwrap();
     run.agent.turn("second", &Cancel::new()).await.unwrap();
     let seen = run.model.seen();
-    assert_eq!(seen[0].turn_start, 0);
-    assert_eq!(seen[1].turn_start, 2, "thinking before this point isn't sent back");
+    assert_eq!(seen[0].thinking_from, 0);
+    assert_eq!(seen[1].thinking_from, 2, "thinking before this point isn't sent back");
     let ends: Vec<u32> = run
         .sink
         .events()

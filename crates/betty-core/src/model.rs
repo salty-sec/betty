@@ -26,9 +26,9 @@ pub struct Request<'a> {
     pub system: &'a str,
     pub messages: &'a [Message],
     pub tools: &'a [ToolSpec],
-    /// Where the current turn began in `messages`. Thinking from earlier turns is not sent back: it was for the
-    /// model's own use at the time, and sending it again only costs reading time.
-    pub turn_start: usize,
+    /// From where on in `messages` the model's thinking goes back with its replies. It is where the current turn
+    /// began, or earlier for a model that keeps its thinking ([`Model::keeps_thinking`]).
+    pub thinking_from: usize,
     /// The longest reply to ask for. The loop sizes it to the room left in the context window, so a long reply
     /// stops cleanly at a known limit instead of running into the end of the context.
     pub max_tokens: Option<u32>,
@@ -175,6 +175,13 @@ pub trait Model: Send + Sync {
         req: Request<'a>,
         on_delta: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<Reply, ModelError>>;
+
+    /// Whether thinking from earlier turns goes back too. Leaving it out at each new turn changes the prompt from the
+    /// first reply of the turn before, and a server that caches prompts then reads that whole turn again. The loop
+    /// leaves it out all the same once the conversation has to get shorter.
+    fn keeps_thinking(&self) -> bool {
+        false
+    }
 
     /// The effort levels this model offers (such as low, medium and high), in the order to show them. Empty when it
     /// offers none.

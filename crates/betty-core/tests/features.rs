@@ -283,7 +283,7 @@ async fn compaction_replaces_the_conversation_with_a_summary_and_keeps_the_reque
     let summary = seen[2].messages[0].user_text();
     assert!(summary.contains("SUMMARY: read the file"));
     assert!(summary.contains("fix the parser in src/parse.rs"));
-    assert_eq!(seen[2].turn_start, 0);
+    assert_eq!(seen[2].thinking_from, 0);
     assert!(sink.events().iter().any(|e| matches!(e, Event::Compacted { .. })));
     assert_eq!(hooks.compacted.lock().unwrap().len(), 1);
 }

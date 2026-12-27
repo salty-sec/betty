@@ -29,7 +29,7 @@ fn request(messages: &[Message]) -> Request<'_> {
         system: "",
         messages,
         tools: &[],
-        turn_start: 0,
+        thinking_from: 0,
         max_tokens: None,
     }
 }

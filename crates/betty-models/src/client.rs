@@ -494,6 +494,10 @@ impl Model for Client {
         Box::pin(async move { self.call(req, &CallOptions::default(), on_delta).await })
     }
 
+    fn keeps_thinking(&self) -> bool {
+        self.profile.keeps_thinking()
+    }
+
     fn efforts(&self) -> Vec<String> {
         self.profile.effort_names()
     }
